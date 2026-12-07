@@ -213,7 +213,7 @@ pub fn render_account_popover(
                     )
                 })
                 // Stored accounts list
-                .children(shell.accounts.iter().cloned().map(|acct| {
+                .children(shell.accounts.iter().map(|acct| {
                     let is_active = shell
                         .active_account
                         .as_ref()

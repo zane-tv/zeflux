@@ -283,7 +283,6 @@ pub fn render_rail(
                                             .subscriptions
                                             .iter()
                                             .take(visible_limit)
-                                            .cloned()
                                             .map(|sub| {
                                                 let initial = sub
                                                     .name
@@ -480,7 +479,7 @@ pub fn render_rail(
                                                 .child(s.no_playlists_yet),
                                         )
                                     })
-                                    .children(shell.playlists.iter().take(8).cloned().map(|pl| {
+                                    .children(shell.playlists.iter().take(8).map(|pl| {
                                         let pl_id = pl.id.clone();
                                         let count = pl.item_count;
                                         div()
@@ -507,7 +506,7 @@ pub fn render_rail(
                                                     .line_clamp(1)
                                                     .text_size(px(12.5))
                                                     .text_color(palette.text_secondary)
-                                                    .child(pl.name),
+                                                    .child(pl.name.clone()),
                                             )
                                             .child(
                                                 div()

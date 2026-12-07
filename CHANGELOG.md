@@ -7,6 +7,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [Unreleased]
 
 ### Added
+- **2-Section Queue & Smart Autoplay (`Up Next`):** Compact `Your Queue (N)` with a sleek 1-line Crossfade bar and `Autoplay` (`Auto-Mix` / `Related`) recommendations featuring ON/OFF toggle persistence, trailing `+` promote-to-queue, infinite scroll, and seamless automatic end-of-queue handoff.
 - **Cross-Platform CI/CD & Multi-OS Releases:** Native GitHub Actions CI (`macos-15`, `ubuntu-24.04`, `windows-latest`) and tagged Release workflow packaging macOS Apple Silicon & Intel `.dmg`, Windows x64 `.exe` & `.zip` (with native icon and version metadata), and Linux x64 `.deb` & `.tar.gz`.
 - **True Video Fullscreen (`F` / Double-Click):** Dedicated edge-to-edge video-only fullscreen mode hiding all app chrome with an auto-fading built-in timeline scrubber, mute toggle, and `Esc` / `F` / double-click exit.
 - **Startup Runtime Health Check:** Non-intrusive startup detection for `ffmpeg` and `yt-dlp` with exact per-OS install commands when missing.

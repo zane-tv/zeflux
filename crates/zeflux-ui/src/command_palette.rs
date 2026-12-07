@@ -399,7 +399,7 @@ pub fn render_command_palette(
                         // Live YouTube/Music search results (Acoustic Circle for Music, 16:9 for Video + Infinite Scroll)
                         .when(!is_url && !shell.cmd_search_results.is_empty(), |list| {
                             let s = shell.strings();
-                            list.children(shell.cmd_search_results.iter().cloned().enumerate().map(
+                            list.children(shell.cmd_search_results.iter().enumerate().map(
                                 |(idx, item)| {
                                     let active = selected == idx;
                                     let is_audio_res = item.is_music || music_only;
@@ -904,7 +904,7 @@ pub fn render_playlist_picker(
                                 .child("Create \"Favorites\" & Save"),
                         )
                     })
-                    .children(shell.playlists.iter().cloned().map(|pl| {
+                    .children(shell.playlists.iter().map(|pl| {
                         let pid = pl.id.clone();
                         let item_add = item.clone();
                         div()
@@ -927,7 +927,7 @@ pub fn render_playlist_picker(
                                 div()
                                     .text_size(px(12.5))
                                     .text_color(palette.text_primary)
-                                    .child(pl.name),
+                                    .child(pl.name.clone()),
                             )
                             .child(
                                 div()

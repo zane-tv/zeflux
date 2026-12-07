@@ -60,6 +60,7 @@ pub enum IconKind {
     ChevronDown,
     ChevronUp,
     ThumbUp,
+    Plus,
 }
 
 /// Render a vector icon at exact `icon_size` pixels in `color`.
@@ -926,6 +927,15 @@ pub fn paint_icon(window: &mut Window, bounds: Bounds<Pixels>, kind: IconKind, c
             b.line_to(pt(0.78, 0.44));
             b.line_to(pt(0.72, 0.82));
             b.line_to(pt(0.34, 0.82));
+            paint_stroke(window, b);
+        }
+        IconKind::Plus => {
+            // Crisp symmetric `+` stroke (Add to Queue)
+            let mut b = PathBuilder::stroke(sw);
+            b.move_to(pt(0.50, 0.22));
+            b.line_to(pt(0.50, 0.78));
+            b.move_to(pt(0.22, 0.50));
+            b.line_to(pt(0.78, 0.50));
             paint_stroke(window, b);
         }
     }

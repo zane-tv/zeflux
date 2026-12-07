@@ -227,6 +227,20 @@ pub struct UiStrings {
     pub local_file_no_comments: &'static str,
     pub missing_deps_prefix: &'static str,
     pub missing_deps_install: &'static str,
+
+    // 2-Section Queue + Smart Autoplay Up Next (#248)
+    pub your_queue: &'static str,
+    pub clear: &'static str,
+    pub queue_empty: &'static str,
+    pub autoplay: &'static str,
+    pub autoplay_on: &'static str,
+    pub autoplay_off: &'static str,
+    pub autoplay_auto_mix: &'static str,
+    pub autoplay_related: &'static str,
+    pub autoplay_loading: &'static str,
+    pub autoplay_empty: &'static str,
+    pub autoplay_paused_hint: &'static str,
+    pub added_to_queue: &'static str,
 }
 
 pub const EN: UiStrings = UiStrings {
@@ -445,6 +459,19 @@ pub const EN: UiStrings = UiStrings {
     local_file_no_comments: "Comments are unavailable for local files.",
     missing_deps_prefix: "Missing",
     missing_deps_install: "Install:",
+
+    your_queue: "Your Queue",
+    clear: "Clear",
+    queue_empty: "Queue is empty",
+    autoplay: "Autoplay",
+    autoplay_on: "On",
+    autoplay_off: "Off",
+    autoplay_auto_mix: "Auto-Mix",
+    autoplay_related: "Related",
+    autoplay_loading: "Finding similar tracks…",
+    autoplay_empty: "No suggestions yet.",
+    autoplay_paused_hint: "Autoplay is off",
+    added_to_queue: "Added to queue",
 };
 
 pub const VI: UiStrings = UiStrings {
@@ -663,6 +690,19 @@ pub const VI: UiStrings = UiStrings {
     local_file_no_comments: "Không hỗ trợ bình luận cho tệp trên máy.",
     missing_deps_prefix: "Thiếu",
     missing_deps_install: "Cài đặt:",
+
+    your_queue: "Hàng đợi của bạn",
+    clear: "Xóa",
+    queue_empty: "Hàng đợi trống",
+    autoplay: "Tự động phát tiếp",
+    autoplay_on: "Bật",
+    autoplay_off: "Tắt",
+    autoplay_auto_mix: "Tự động trộn",
+    autoplay_related: "Liên quan",
+    autoplay_loading: "Đang tìm gợi ý phù hợp…",
+    autoplay_empty: "Chưa có gợi ý nào.",
+    autoplay_paused_hint: "Đã tắt tự động phát tiếp",
+    added_to_queue: "Đã thêm vào hàng đợi",
 };
 
 #[inline]

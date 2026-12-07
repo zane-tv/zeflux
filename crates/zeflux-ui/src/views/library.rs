@@ -491,7 +491,7 @@ fn render_downloads_tab(
         .border_color(palette.border_hairline)
         .flex()
         .flex_col()
-        .children(shell.downloads.iter().cloned().enumerate().map(move |(idx, job)| {
+        .children(shell.downloads.iter().enumerate().map(move |(idx, job)| {
             let job_id_cancel = job.id.clone();
             let job_id_del = job.id.clone();
             let job_play = job.clone();
@@ -957,7 +957,6 @@ fn render_playlists_tab(
                             shell
                                 .playlists
                                 .iter()
-                                .cloned()
                                 .map(|pl| {
                                     let active = selected_id.as_deref() == Some(pl.id.as_str());
                                     let pid = pl.id.clone();
@@ -1035,7 +1034,7 @@ fn render_playlists_tab(
                             let pl_len = shell.selected_playlist_items.len();
                             let s = shell.strings();
                             let pal_copy = *palette;
-                            shell.selected_playlist_items.iter().cloned().enumerate().map(
+                            shell.selected_playlist_items.iter().enumerate().map(
                             move |(idx, item)| {
                                 let play_item = item.clone();
                                 let ctx_item = item.clone();
@@ -1156,7 +1155,7 @@ fn render_playlists_tab(
                                                     .text_size(px(13.0))
                                                     .font_weight(FontWeight::MEDIUM)
                                                     .text_color(palette.text_primary)
-                                                    .child(item.title),
+                                                    .child(item.title.clone()),
                                             )
                                             .child(
                                                 div()
@@ -1165,7 +1164,7 @@ fn render_playlists_tab(
                                                     .line_clamp(1)
                                                     .text_size(px(11.5))
                                                     .text_color(palette.text_muted)
-                                                    .child(item.channel),
+                                                    .child(item.channel.clone()),
                                             ),
                                     )
                                     .child(

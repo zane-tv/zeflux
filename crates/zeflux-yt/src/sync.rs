@@ -4,7 +4,7 @@ use crate::http::{
 };
 use crate::innertube::{
     extract_continuation_token, is_valid_video_id, parse_duration_text, parse_music_response_json,
-    parse_web_response_json, select_best_16_9_thumbnail,
+    parse_web_response_json, select_best_16_9_thumbnail, UpNextPage,
 };
 use crate::text::sanitize_display_text;
 use anyhow::{anyhow, Context, Result};
@@ -86,6 +86,47 @@ pub fn filter_inbox_items(
             })
         })
         .collect()
+}
+
+/// Parse YouTube Music `/youtubei/v1/next` (`playlistId = RDAMVM<video_id>` or continuation)
+/// into a paginated `UpNextPage` with `nextRadioContinuationData` / `nextContinuationData`
+/// (falling back to `seed:<last_id>` if items exist so infinite scroll never stalls).
+pub fn parse_music_radio_up_next_json(
+    root: &Value,
+    seed_video_id: &str,
+    limit: usize,
+) -> UpNextPage {
+    let items = parse_radio_next_json(root, seed_video_id, limit);
+    let continuation = extract_radio_continuation_token(root)
+        .or_else(|| items.last().map(|m| format!("seed:{}", m.id)));
+    UpNextPage {
+        items,
+        continuation,
+    }
+}
+
+fn extract_radio_continuation_token(val: &Value) -> Option<String> {
+    match val {
+        Value::Object(map) => {
+            for ptr in [
+                "/nextRadioContinuationData/continuation",
+                "/nextContinuationData/continuation",
+                "/continuationItemRenderer/continuationEndpoint/continuationCommand/token",
+            ] {
+                if let Some(tok) = val
+                    .pointer(ptr)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    return Some(tok.to_string());
+                }
+            }
+            map.values().find_map(extract_radio_continuation_token)
+        }
+        Value::Array(arr) => arr.iter().find_map(extract_radio_continuation_token),
+        _ => None,
+    }
 }
 
 /// Parse YouTube Music `/youtubei/v1/next` (`playlistId = RDAMVM<video_id>`) JSON
@@ -653,20 +694,70 @@ impl AccountSyncClient {
         limit: usize,
         auth: Option<&AuthManager>,
     ) -> Result<Vec<MediaItem>> {
-        let vid = video_id.trim();
-        if !is_valid_video_id(vid) {
-            return Ok(Vec::new());
-        }
+        Ok(self
+            .fetch_radio_up_next(video_id, None, limit, auth)
+            .await?
+            .items)
+    }
+
+    /// Fetch paginated YouTube Music Auto-Mix recommendations (`RDAMVM<video_id>` or
+    /// `nextRadioContinuationData` / `seed:<vid>` continuation).
+    pub async fn fetch_radio_up_next(
+        &self,
+        video_id: &str,
+        continuation: Option<&str>,
+        limit: usize,
+        auth: Option<&AuthManager>,
+    ) -> Result<UpNextPage> {
+        let effective_limit = limit.clamp(1, 50);
+        let seed_vid = video_id.trim();
+
+        let (body, exclude_id) = match continuation.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(tok) => {
+                if let Some(next_seed) = tok.strip_prefix("seed:") {
+                    let clean_seed = next_seed.trim();
+                    if !is_valid_video_id(clean_seed) {
+                        return Ok(UpNextPage::default());
+                    }
+                    (
+                        json!({
+                            "context": Self::web_remix_context(),
+                            "videoId": clean_seed,
+                            "playlistId": format!("RDAMVM{clean_seed}"),
+                            "isAudioOnly": true
+                        }),
+                        clean_seed.to_string(),
+                    )
+                } else {
+                    (
+                        json!({
+                            "context": Self::web_remix_context(),
+                            "continuation": tok,
+                            "isAudioOnly": true
+                        }),
+                        seed_vid.to_string(),
+                    )
+                }
+            }
+            None => {
+                if !is_valid_video_id(seed_vid) {
+                    return Ok(UpNextPage::default());
+                }
+                (
+                    json!({
+                        "context": Self::web_remix_context(),
+                        "videoId": seed_vid,
+                        "playlistId": format!("RDAMVM{seed_vid}"),
+                        "isAudioOnly": true
+                    }),
+                    seed_vid.to_string(),
+                )
+            }
+        };
+
         let headers = auth
             .map(|a| a.auth_headers_for_origin(YOUTUBE_MUSIC_ORIGIN))
             .unwrap_or_default();
-
-        let body = json!({
-            "context": Self::web_remix_context(),
-            "videoId": vid,
-            "playlistId": format!("RDAMVM{vid}"),
-            "isAudioOnly": true
-        });
 
         let resp = self
             .http
@@ -689,7 +780,11 @@ impl AccountSyncClient {
         let val: Value = read_bounded_json(resp, MAX_RESPONSE_BYTES)
             .await
             .context("InnerTube WEB_REMIX next radio JSON decode failed")?;
-        Ok(parse_radio_next_json(&val, vid, limit))
+        Ok(parse_music_radio_up_next_json(
+            &val,
+            &exclude_id,
+            effective_limit,
+        ))
     }
 
     async fn browse_web_auth(
@@ -1410,5 +1505,69 @@ mod tests {
             .add_to_youtube_playlist(&auth, "-bad-playlist", "dQw4w9WgXcQ")
             .await
             .unwrap());
+    }
+
+    #[test]
+    fn parses_music_radio_up_next_continuation_and_seed_fallback() {
+        let with_cont = json!({
+            "contents": {
+                "playlistPanelRenderer": {
+                    "contents": [
+                        {
+                            "playlistPanelVideoRenderer": {
+                                "videoId": "seedTrack01",
+                                "title": { "runs": [{ "text": "Seed Track" }] },
+                                "lengthText": { "runs": [{ "text": "3:00" }] }
+                            }
+                        },
+                        {
+                            "playlistPanelVideoRenderer": {
+                                "videoId": "nextTrack02",
+                                "title": { "runs": [{ "text": "Midnight Echo" }] },
+                                "shortBylineText": { "runs": [{ "text": "Nils Frahm • 2024" }] },
+                                "lengthText": { "runs": [{ "text": "4:12" }] },
+                                "thumbnail": {
+                                    "thumbnails": [{ "url": "https://lh3.googleusercontent.com/art=w120-h120", "width": 120, "height": 120 }]
+                                }
+                            }
+                        }
+                    ],
+                    "continuations": [{
+                        "nextRadioContinuationData": {
+                            "continuation": "radio-cont-page-2"
+                        }
+                    }]
+                }
+            }
+        });
+
+        let p1 = parse_music_radio_up_next_json(&with_cont, "seedTrack01", 20);
+        assert_eq!(p1.items.len(), 1);
+        assert_eq!(p1.items[0].id, "nextTrack02");
+        assert_eq!(p1.items[0].channel, "Nils Frahm");
+        assert_eq!(p1.items[0].duration_sec, 252.0);
+        assert!(p1.items[0].is_music);
+        assert_eq!(p1.continuation.as_deref(), Some("radio-cont-page-2"));
+
+        // Without explicit continuation, falls back cleanly to `seed:<last_id>`.
+        let no_cont = json!({
+            "contents": {
+                "playlistPanelRenderer": {
+                    "contents": [
+                        {
+                            "playlistPanelVideoRenderer": {
+                                "videoId": "nextTrack03",
+                                "title": { "runs": [{ "text": "Dawn Theme" }] },
+                                "lengthText": { "runs": [{ "text": "2:05" }] }
+                            }
+                        }
+                    ]
+                }
+            }
+        });
+        let p2 = parse_music_radio_up_next_json(&no_cont, "seedTrack01", 20);
+        assert_eq!(p2.items.len(), 1);
+        assert_eq!(p2.items[0].duration_sec, 125.0);
+        assert_eq!(p2.continuation.as_deref(), Some("seed:nextTrack03"));
     }
 }

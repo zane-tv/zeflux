@@ -46,9 +46,9 @@ pub use http::{
 };
 pub use innertube::{
     canonical_16_9_thumbnail, extract_continuation_token, is_letterboxed_4_3_thumbnail,
-    is_valid_video_id, parse_duration_text, parse_view_count, parse_youtube_url,
-    select_best_16_9_thumbnail, upgrade_thumbnail_url, InnerTubeClient, PagedFeed,
-    ParsedYouTubeUrl,
+    is_valid_video_id, parse_duration_text, parse_view_count, parse_watch_next_up_next_json,
+    parse_youtube_url, select_best_16_9_thumbnail, upgrade_thumbnail_url, InnerTubeClient,
+    PagedFeed, ParsedYouTubeUrl, UpNextPage,
 };
 pub use local::{
     is_audio_file, is_supported_media_file, is_video_file, local_item_from_path_fallback,
@@ -64,8 +64,9 @@ pub use sponsorblock::{
 };
 pub use sync::{
     filter_inbox_items, is_youtube_short, merge_guide_and_channel_subscriptions,
-    parse_account_subscriptions_json, parse_guide_subscriptions_json, parse_radio_next_json,
-    parse_remote_playlists_json, AccountSyncClient, InboxItem, RemotePlaylist,
+    parse_account_subscriptions_json, parse_guide_subscriptions_json,
+    parse_music_radio_up_next_json, parse_radio_next_json, parse_remote_playlists_json,
+    AccountSyncClient, InboxItem, RemotePlaylist,
 };
 pub use text::{decode_html_entities, sanitize_display_text, sanitize_multiline_text};
 pub use ytdlp::{
@@ -353,6 +354,57 @@ impl ZefluxYt {
         let auth_mgr = self.auth.read().clone();
         self.sync
             .fetch_radio_queue(video_id, limit, auth_mgr.as_ref())
+            .await
+    }
+
+    /// Fetch paginated Smart Up Next / Autoplay recommendations for the active track:
+    /// - `prefer_music == true` (Music / Audio Studio): YouTube Music Auto-Mix Radio
+    ///   (`RDAMVM<video_id>` + `nextRadioContinuationData` / `seed:<vid>` continuation),
+    ///   gracefully falling back to Watch Next if Music Radio returns empty for non-music videos.
+    /// - `prefer_music == false` (Video / Watch / Cinema): InnerTube WEB `/next` Watch Next
+    ///   `secondaryResults` (`lockupViewModel` + `compactVideoRenderer` + `continuationItemRenderer`).
+    pub async fn fetch_up_next_recommendations(
+        &self,
+        video_id: &str,
+        prefer_music: bool,
+        continuation: Option<&str>,
+        limit: usize,
+    ) -> Result<UpNextPage> {
+        let effective_limit = limit.clamp(1, 50);
+        if prefer_music {
+            let auth_mgr = self.auth.read().clone();
+            let music_res = self
+                .sync
+                .fetch_radio_up_next(video_id, continuation, effective_limit, auth_mgr.as_ref())
+                .await;
+            match music_res {
+                Ok(page) if !page.items.is_empty() || continuation.is_some() => return Ok(page),
+                Ok(_) | Err(_) if continuation.is_none() => {
+                    // Fallback to Watch Next when a non-music video is played in Audio Studio.
+                    let headers = self.auth_headers(YOUTUBE_ORIGIN);
+                    return self
+                        .innertube
+                        .fetch_watch_next_up_next_with_headers(
+                            video_id,
+                            None,
+                            effective_limit,
+                            &headers,
+                        )
+                        .await;
+                }
+                Ok(page) => return Ok(page),
+                Err(err) => return Err(err),
+            }
+        }
+
+        let headers = self.auth_headers(YOUTUBE_ORIGIN);
+        self.innertube
+            .fetch_watch_next_up_next_with_headers(
+                video_id,
+                continuation,
+                effective_limit,
+                &headers,
+            )
             .await
     }
 
@@ -1138,5 +1190,77 @@ mod tests {
         assert!(is_valid_image_bytes(&bytes), "expected valid JPEG/PNG/WebP");
         let _ = std::fs::remove_file(&saved);
         println!("HD Thumbnail OK: {} bytes downloaded & verified", meta.len());
+    }
+
+    #[tokio::test]
+    #[ignore = "live read-only Smart Up Next & Autoplay recommendations smoke test"]
+    async fn live_up_next_recommendations_readonly() {
+        let yt = ZefluxYt::new();
+
+        // 1. Video Watch Next (prefer_music = false) + page 2 continuation
+        let vid_p1 = yt
+            .fetch_up_next_recommendations("dQw4w9WgXcQ", false, None, 20)
+            .await
+            .expect("video up next p1");
+        assert!(!vid_p1.items.is_empty(), "expected Watch Next video items");
+        assert!(
+            vid_p1.items.iter().all(|i| i.id != "dQw4w9WgXcQ"),
+            "seed video must be excluded"
+        );
+        let with_dur = vid_p1.items.iter().filter(|i| i.duration_sec > 0.0).count();
+        assert!(with_dur > 0, "expected parsed durations > 0");
+        assert!(vid_p1.continuation.is_some(), "expected Watch Next continuation");
+
+        let vid_p2 = yt
+            .fetch_up_next_recommendations(
+                "dQw4w9WgXcQ",
+                false,
+                vid_p1.continuation.as_deref(),
+                20,
+            )
+            .await
+            .expect("video up next p2");
+        assert!(!vid_p2.items.is_empty(), "expected Watch Next page 2 items");
+        println!(
+            "Watch Next OK: p1={} (with_dur={}), p2={}, first='{}' ({}s), has_next={}",
+            vid_p1.items.len(),
+            with_dur,
+            vid_p2.items.len(),
+            vid_p1.items[0].title,
+            vid_p1.items[0].duration_sec,
+            vid_p2.continuation.is_some()
+        );
+
+        // 2. Music Auto-Mix (prefer_music = true) + page 2 continuation
+        let mus_p1 = yt
+            .fetch_up_next_recommendations("luXZuPTJ3f8", true, None, 20)
+            .await
+            .expect("music up next p1");
+        assert!(!mus_p1.items.is_empty(), "expected Music Auto-Mix tracks");
+        assert!(mus_p1.items.iter().all(|i| i.is_music && i.id != "luXZuPTJ3f8"));
+        assert!(
+            mus_p1.items.iter().any(|i| i.duration_sec > 0.0),
+            "expected Music track durations > 0"
+        );
+        assert!(mus_p1.continuation.is_some(), "expected Music radio continuation");
+
+        let mus_p2 = yt
+            .fetch_up_next_recommendations(
+                "luXZuPTJ3f8",
+                true,
+                mus_p1.continuation.as_deref(),
+                20,
+            )
+            .await
+            .expect("music up next p2");
+        assert!(!mus_p2.items.is_empty(), "expected Music page 2 tracks");
+        println!(
+            "Music Auto-Mix OK: p1={}, p2={}, first='{}' ({}s), has_next={}",
+            mus_p1.items.len(),
+            mus_p2.items.len(),
+            mus_p1.items[0].title,
+            mus_p1.items[0].duration_sec,
+            mus_p2.continuation.is_some()
+        );
     }
 }

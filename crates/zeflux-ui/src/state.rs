@@ -34,7 +34,7 @@ use zeflux_gpu::{
 use zeflux_media::{MediaEngine, PlaybackState, PlayerSnapshot};
 use zeflux_yt::{
     parse_youtube_url, reveal_in_finder, AuthManager, DeviceCodePollStatus, DeviceCodeSession,
-    DownloadManager, InboxItem, OAuthClientConfig, RemotePlaylist, ZefluxYt,
+    DownloadManager, InboxItem, OAuthClientConfig, RemotePlaylist, UpNextPage, ZefluxYt,
 };
 
 /// Active top-level navigation route in the desktop shell.
@@ -140,9 +140,12 @@ impl SettingsTab {
     }
 }
 
-/// Strict LRU/FIFO caps for long-lived UI metadata caches (#206).
+/// Strict LRU/FIFO caps for long-lived UI metadata caches (#206, #248).
 pub const MAX_VIDEO_DETAILS_CACHE: usize = 32;
 pub const MAX_CHANNEL_PAGE_CACHE: usize = 16;
+pub const MAX_AUTOPLAY_CACHE: usize = 24;
+pub const MAX_AUTOPLAY_RECENT_IDS: usize = 40;
+const AUTOPLAY_ENABLED_PREF_KEY: &str = "autoplay_enabled";
 
 /// Cached video details + paginated Top/Newest comments for a single YouTube `video_id`.
 #[derive(Clone, Debug, Default)]
@@ -485,6 +488,18 @@ pub struct ZefluxAppShell {
     pub active_audio_stream: Option<StreamFormat>,
     pub queue: Vec<MediaItem>,
     pub queue_index: Option<usize>,
+    // Smart Autoplay Up Next (#248)
+    pub autoplay_enabled: bool,
+    pub autoplay_suggestions: Vec<MediaItem>,
+    pub autoplay_continuation: Option<String>,
+    pub autoplay_seed_video_id: Option<String>,
+    pub autoplay_prefer_music: bool,
+    pub autoplay_loading: bool,
+    pub autoplay_loading_more: bool,
+    pub autoplay_generation: u64,
+    pub autoplay_recent_ids: VecDeque<String>,
+    pub autoplay_cache: HashMap<(String, bool), UpNextPage>,
+    pub autoplay_cache_order: VecDeque<(String, bool)>,
     pub playback_mode: PlaybackMode,
     pub visualizer_mode: VisualizerMode,
     pub eco_policy: EcoRenderPolicy,
@@ -628,6 +643,12 @@ impl ZefluxAppShell {
 
         let prefs = services.store.load_preferences().unwrap_or_default();
         let settings = services.store.load_app_settings().unwrap_or_default();
+        let autoplay_enabled = services
+            .store
+            .get_pref_raw::<bool>(AUTOPLAY_ENABLED_PREF_KEY)
+            .ok()
+            .flatten()
+            .unwrap_or(true);
         services.auth.set_incognito(settings.incognito_mode);
         let accounts = services.auth.list_accounts().unwrap_or_default();
         let active_account = services.auth.active_account();
@@ -750,6 +771,17 @@ impl ZefluxAppShell {
             active_audio_stream: None,
             queue: Vec::new(),
             queue_index: None,
+            autoplay_enabled,
+            autoplay_suggestions: Vec::new(),
+            autoplay_continuation: None,
+            autoplay_seed_video_id: None,
+            autoplay_prefer_music: false,
+            autoplay_loading: false,
+            autoplay_loading_more: false,
+            autoplay_generation: 0,
+            autoplay_recent_ids: VecDeque::new(),
+            autoplay_cache: HashMap::new(),
+            autoplay_cache_order: VecDeque::new(),
             playback_mode: PlaybackMode::CinemaVideo,
             visualizer_mode: prefs.visualizer_mode,
             eco_policy: prefs.eco_policy,
@@ -981,6 +1013,8 @@ impl ZefluxAppShell {
             .set_target(Self::inspector_tab_slot(tab));
         if tab == InspectorTab::Info {
             self.ensure_video_info_loaded(cx);
+        } else if tab == InspectorTab::Queue {
+            self.ensure_autoplay_loaded(cx);
         }
         self.ensure_tick_loop(cx);
         cx.notify();
@@ -1705,6 +1739,8 @@ impl ZefluxAppShell {
             .set_target(if self.inspector_open { 340.0 } else { 0.0 });
         if self.inspector_open && self.inspector_tab == InspectorTab::Info {
             self.ensure_video_info_loaded(cx);
+        } else if self.inspector_open && self.inspector_tab == InspectorTab::Queue {
+            self.ensure_autoplay_loaded(cx);
         }
         self.ensure_tick_loop(cx);
         cx.notify();
@@ -1843,6 +1879,8 @@ impl ZefluxAppShell {
         self.video_details_order.clear();
         self.channel_page_cache.clear();
         self.channel_page_order.clear();
+        self.autoplay_cache.clear();
+        self.autoplay_cache_order.clear();
         self.db_size_bytes = self.services.store.db_size_bytes();
         self.set_notice("Cache cleared", cx);
     }
@@ -2806,8 +2844,25 @@ impl ZefluxAppShell {
         // Record history in SQLite
         let _ = self.services.store.record_history(&item, 0.0);
         self.history = self.services.store.list_history(50).unwrap_or_default();
+        self.record_autoplay_played(&item);
         if self.inspector_open && self.inspector_tab == InspectorTab::Info {
             self.ensure_video_info_loaded(cx);
+        }
+        if self.autoplay_enabled {
+            let prefer_music = item.is_music || preferred_mode == PlaybackMode::AudioStudio;
+            let vid_opt = item.source.youtube_id().map(ToString::to_string);
+            if let Some(vid) = vid_opt {
+                let needs_refresh = self.autoplay_seed_video_id.as_deref() != Some(vid.as_str())
+                    || self.autoplay_prefer_music != prefer_music
+                    || self.autoplay_suggestions.len() < 6;
+                if needs_refresh {
+                    self.fetch_autoplay_for_seed(vid, prefer_music, false, cx);
+                }
+            } else {
+                self.autoplay_suggestions.clear();
+                self.autoplay_continuation = None;
+                self.autoplay_seed_video_id = None;
+            }
         }
 
         if open_stage {
@@ -4030,18 +4085,327 @@ impl ZefluxAppShell {
     }
 
     pub fn play_next(&mut self, cx: &mut Context<Self>) {
+        if let Some(next_idx) = self
+            .queue_index
+            .filter(|&i| i + 1 < self.queue.len())
+            .map(|i| i + 1)
+        {
+            if let Some(item) = self.queue.get(next_idx).cloned() {
+                self.queue_index = Some(next_idx);
+                let mode = self.playback_mode;
+                self.play_item(item, mode, self.route == ActiveRoute::Stage, cx);
+                return;
+            }
+        }
+        // Seamless Autoplay handoff at end of queue (#248)
+        if self.try_autoplay_handoff(cx) {
+            return;
+        }
         if self.queue.is_empty() {
             return;
         }
-        let next_idx = match self.queue_index {
-            Some(i) if i + 1 < self.queue.len() => i + 1,
-            _ => 0,
-        };
-        if let Some(item) = self.queue.get(next_idx).cloned() {
-            self.queue_index = Some(next_idx);
+        if let Some(item) = self.queue.first().cloned() {
+            self.queue_index = Some(0);
             let mode = self.playback_mode;
             self.play_item(item, mode, self.route == ActiveRoute::Stage, cx);
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // Smart Autoplay Up Next (`Your Queue` + `Autoplay` Section, #248)
+    // -------------------------------------------------------------------------
+
+    fn record_autoplay_played(&mut self, item: &MediaItem) {
+        self.autoplay_suggestions.retain(|s| {
+            s.id != item.id
+                && item
+                    .source
+                    .youtube_id()
+                    .is_none_or(|vid| s.source.youtube_id() != Some(vid))
+        });
+        let key = item
+            .source
+            .youtube_id()
+            .map(ToString::to_string)
+            .unwrap_or_else(|| item.id.clone());
+        if !key.is_empty() {
+            self.autoplay_recent_ids.retain(|k| k != &key);
+            while self.autoplay_recent_ids.len() >= MAX_AUTOPLAY_RECENT_IDS {
+                self.autoplay_recent_ids.pop_front();
+            }
+            self.autoplay_recent_ids.push_back(key);
+        }
+    }
+
+    fn cache_autoplay_page(&mut self, key: (String, bool), page: UpNextPage) {
+        if !self.autoplay_cache.contains_key(&key) {
+            while self.autoplay_cache.len() >= MAX_AUTOPLAY_CACHE {
+                let Some(oldest) = self.autoplay_cache_order.pop_front() else {
+                    break;
+                };
+                self.autoplay_cache.remove(&oldest);
+            }
+            self.autoplay_cache_order.push_back(key.clone());
+        }
+        self.autoplay_cache.insert(key, page);
+    }
+
+    pub fn toggle_autoplay(&mut self, cx: &mut Context<Self>) {
+        self.autoplay_enabled = !self.autoplay_enabled;
+        let _ = self
+            .services
+            .store
+            .set_pref_raw(AUTOPLAY_ENABLED_PREF_KEY, &self.autoplay_enabled);
+        if self.autoplay_enabled {
+            self.ensure_autoplay_loaded(cx);
+        }
+        cx.notify();
+    }
+
+    /// Ensure Autoplay suggestions are populated for the active YouTube track when enabled.
+    pub fn ensure_autoplay_loaded(&mut self, cx: &mut Context<Self>) {
+        if !self.autoplay_enabled {
+            return;
+        }
+        let Some(item) = self.current_item.clone() else {
+            return;
+        };
+        let Some(vid) = item.source.youtube_id().map(ToString::to_string) else {
+            return;
+        };
+        let prefer_music = item.is_music || self.playback_mode == PlaybackMode::AudioStudio;
+        if self.autoplay_seed_video_id.as_deref() == Some(vid.as_str())
+            && self.autoplay_prefer_music == prefer_music
+            && (!self.autoplay_suggestions.is_empty() || self.autoplay_loading)
+        {
+            return;
+        }
+        self.fetch_autoplay_for_seed(vid, prefer_music, false, cx);
+    }
+
+    /// Refresh Autoplay recommendations for the active track (`force == true` bypasses cache).
+    pub fn refresh_autoplay_suggestions(&mut self, force: bool, cx: &mut Context<Self>) {
+        let Some(item) = self.current_item.clone() else {
+            return;
+        };
+        let Some(vid) = item.source.youtube_id().map(ToString::to_string) else {
+            return;
+        };
+        let prefer_music = item.is_music || self.playback_mode == PlaybackMode::AudioStudio;
+        self.fetch_autoplay_for_seed(vid, prefer_music, force, cx);
+    }
+
+    fn fetch_autoplay_for_seed(
+        &mut self,
+        video_id: String,
+        prefer_music: bool,
+        force: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.autoplay_seed_video_id = Some(video_id.clone());
+        self.autoplay_prefer_music = prefer_music;
+
+        if !force {
+            if let Some(cached) = self
+                .autoplay_cache
+                .get(&(video_id.clone(), prefer_music))
+                .cloned()
+            {
+                let filtered = dedup_autoplay_items(
+                    cached.items,
+                    self.current_item.as_ref(),
+                    &self.queue,
+                    &self.autoplay_recent_ids,
+                    &[],
+                );
+                let warm_urls: Vec<String> = filtered
+                    .iter()
+                    .filter_map(Self::effective_thumbnail_url)
+                    .take(10)
+                    .collect();
+                self.autoplay_suggestions = filtered;
+                self.autoplay_continuation = cached.continuation;
+                self.autoplay_loading = false;
+                self.autoplay_loading_more = false;
+                for url in warm_urls {
+                    self.ensure_thumbnail(&url, cx);
+                }
+                cx.notify();
+                return;
+            }
+        }
+
+        self.autoplay_generation = self.autoplay_generation.wrapping_add(1);
+        let gen_id = self.autoplay_generation;
+        self.autoplay_loading = true;
+        self.autoplay_loading_more = false;
+        cx.notify();
+
+        let yt = self.services.yt.clone();
+        let vid_req = video_id.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.services.runtime.spawn(async move {
+            let res = yt
+                .fetch_up_next_recommendations(&vid_req, prefer_music, None, 20)
+                .await;
+            let _ = tx.send(res);
+        });
+
+        cx.spawn(async move |this, cx| {
+            if let Ok(result) = rx.await {
+                let _ = this.update(cx, |shell, cx| {
+                    if shell.autoplay_generation != gen_id {
+                        return;
+                    }
+                    shell.autoplay_loading = false;
+                    if let Ok(page) = result {
+                        shell.cache_autoplay_page((video_id, prefer_music), page.clone());
+                        let filtered = dedup_autoplay_items(
+                            page.items,
+                            shell.current_item.as_ref(),
+                            &shell.queue,
+                            &shell.autoplay_recent_ids,
+                            &[],
+                        );
+                        let warm_urls: Vec<String> = filtered
+                            .iter()
+                            .filter_map(Self::effective_thumbnail_url)
+                            .take(10)
+                            .collect();
+                        shell.autoplay_suggestions = filtered;
+                        shell.autoplay_continuation = page.continuation;
+                        for url in warm_urls {
+                            shell.ensure_thumbnail(&url, cx);
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Infinite-scroll / `Load more` pagination for Autoplay recommendations (#248).
+    pub fn load_more_autoplay_suggestions(&mut self, cx: &mut Context<Self>) {
+        if !self.autoplay_enabled || self.autoplay_loading || self.autoplay_loading_more {
+            return;
+        }
+        let Some(seed_vid) = self
+            .autoplay_seed_video_id
+            .clone()
+            .or_else(|| {
+                self.current_item
+                    .as_ref()
+                    .and_then(|i| i.source.youtube_id())
+                    .map(ToString::to_string)
+            })
+        else {
+            return;
+        };
+        let prefer_music = self.autoplay_prefer_music;
+        // Use explicit continuation token if available; otherwise seed next batch from last suggestion
+        let continuation = self.autoplay_continuation.clone().or_else(|| {
+            self.autoplay_suggestions
+                .last()
+                .and_then(|i| i.source.youtube_id())
+                .map(|last_vid| format!("seed:{last_vid}"))
+        });
+        let Some(cont_tok) = continuation else {
+            return;
+        };
+
+        self.autoplay_loading_more = true;
+        let gen_id = self.autoplay_generation;
+        cx.notify();
+
+        let yt = self.services.yt.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.services.runtime.spawn(async move {
+            let res = yt
+                .fetch_up_next_recommendations(&seed_vid, prefer_music, Some(&cont_tok), 20)
+                .await;
+            let _ = tx.send(res);
+        });
+
+        cx.spawn(async move |this, cx| {
+            if let Ok(result) = rx.await {
+                let _ = this.update(cx, |shell, cx| {
+                    if shell.autoplay_generation != gen_id {
+                        return;
+                    }
+                    shell.autoplay_loading_more = false;
+                    if let Ok(page) = result {
+                        let new_items = dedup_autoplay_items(
+                            page.items,
+                            shell.current_item.as_ref(),
+                            &shell.queue,
+                            &shell.autoplay_recent_ids,
+                            &shell.autoplay_suggestions,
+                        );
+                        let warm_urls: Vec<String> = new_items
+                            .iter()
+                            .filter_map(Self::effective_thumbnail_url)
+                            .take(10)
+                            .collect();
+                        shell.autoplay_suggestions.extend(new_items);
+                        shell.autoplay_continuation = page.continuation;
+                        for url in warm_urls {
+                            shell.ensure_thumbnail(&url, cx);
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Promote a suggested Autoplay track into `Your Queue` via trailing `+` button (#248).
+    pub fn promote_autoplay_to_queue(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if promote_suggestion_to_queue(&mut self.autoplay_suggestions, &mut self.queue, idx) {
+            self.set_notice(self.strings().added_to_queue, cx);
+            if self.autoplay_suggestions.len() < 6 {
+                self.load_more_autoplay_suggestions(cx);
+            }
+            cx.notify();
+        }
+    }
+
+    /// Play a clicked Autoplay suggestion immediately, preserving Music vs Video mode (#248).
+    pub fn play_autoplay_suggestion(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if idx >= self.autoplay_suggestions.len() {
+            return;
+        }
+        let item = self.autoplay_suggestions.remove(idx);
+        let mode = if item.is_music || self.autoplay_prefer_music {
+            PlaybackMode::AudioStudio
+        } else {
+            PlaybackMode::CinemaVideo
+        };
+        let open_stage = self.route == ActiveRoute::Stage || mode == PlaybackMode::CinemaVideo;
+        self.play_item(item, mode, open_stage, cx);
+    }
+
+    /// Seamless end-of-queue Autoplay handoff: pop first suggestion -> push into queue -> play (#248).
+    fn try_autoplay_handoff(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some((next_item, next_idx)) = pop_next_autoplay_handoff(
+            self.autoplay_enabled,
+            &mut self.autoplay_suggestions,
+            &mut self.queue,
+        ) else {
+            return false;
+        };
+        self.queue_index = Some(next_idx);
+        let mode = if next_item.is_music || self.playback_mode == PlaybackMode::AudioStudio {
+            PlaybackMode::AudioStudio
+        } else {
+            PlaybackMode::CinemaVideo
+        };
+        self.play_item(next_item, mode, self.route == ActiveRoute::Stage, cx);
+        if self.autoplay_suggestions.len() < 6 {
+            self.load_more_autoplay_suggestions(cx);
+        }
+        true
     }
 
     pub fn play_prev(&mut self, cx: &mut Context<Self>) {
@@ -4118,6 +4482,9 @@ impl ZefluxAppShell {
             self.pending_exit_os_fullscreen = true;
         }
         self.playback_mode = mode;
+        if self.autoplay_enabled {
+            self.ensure_autoplay_loaded(cx);
+        }
         self.stage_mode_spring.set_target(match mode {
             PlaybackMode::CinemaVideo => 0.0,
             PlaybackMode::AudioStudio => 1.0,
@@ -6123,7 +6490,7 @@ impl ZefluxAppShell {
             }
         }
 
-        // 5. Loop active track cleanly OR auto-advance queue when track ends
+        // 5. Loop active track cleanly OR auto-advance queue / Smart Autoplay when track ends (#248)
         let just_ended = prev_state != PlaybackState::Ended
             && (self.snapshot.state == PlaybackState::Ended || self.services.media.is_finished());
         if just_ended {
@@ -6133,9 +6500,19 @@ impl ZefluxAppShell {
                 self.paused_since = None;
                 self.snapshot = self.services.media.snapshot();
                 dirty = true;
-            } else if self.queue.len() > 1 {
-                self.play_next(cx);
-                dirty = true;
+            } else {
+                let has_next_in_queue = self
+                    .queue_index
+                    .is_some_and(|i| i + 1 < self.queue.len());
+                if has_next_in_queue {
+                    self.play_next(cx);
+                    dirty = true;
+                } else if self.try_autoplay_handoff(cx) {
+                    dirty = true;
+                } else if self.queue.len() > 1 {
+                    self.play_next(cx);
+                    dirty = true;
+                }
             }
         }
 
@@ -6792,9 +7169,197 @@ pub fn missing_deps_install_hint(missing: &[&str], lang: AppLanguage) -> String 
     format!("{} {list} · {} {cmd}", s.missing_deps_prefix, s.missing_deps_install)
 }
 
+/// Format Queue / Autoplay row subtitle cleanly — strictly omitting `· 0:00` when duration is unknown (#248).
+pub fn format_queue_subtitle(channel: &str, duration_sec: f64) -> String {
+    let ch = channel.trim();
+    if duration_sec.is_finite() && duration_sec > 0.5 {
+        let dur = zeflux_core::model::format_duration(duration_sec);
+        if ch.is_empty() {
+            dur
+        } else {
+            format!("{ch} · {dur}")
+        }
+    } else {
+        ch.to_string()
+    }
+}
+
+/// Deduplicate incoming Autoplay recommendations against current track, user queue,
+/// recently played history, and already-listed suggestions (#248).
+pub fn dedup_autoplay_items(
+    incoming: Vec<MediaItem>,
+    current: Option<&MediaItem>,
+    queue: &[MediaItem],
+    recent_ids: &VecDeque<String>,
+    existing_suggestions: &[MediaItem],
+) -> Vec<MediaItem> {
+    let mut blocked: HashSet<String> = HashSet::new();
+    let mut add_item_keys = |item: &MediaItem| {
+        if !item.id.is_empty() {
+            blocked.insert(item.id.clone());
+        }
+        if let Some(vid) = item.source.youtube_id() {
+            blocked.insert(vid.to_string());
+        }
+    };
+    if let Some(cur) = current {
+        add_item_keys(cur);
+    }
+    for q in queue {
+        add_item_keys(q);
+    }
+    for ex in existing_suggestions {
+        add_item_keys(ex);
+    }
+    for rid in recent_ids {
+        blocked.insert(rid.clone());
+    }
+
+    let mut out = Vec::with_capacity(incoming.len());
+    for item in incoming {
+        let vid = item.source.youtube_id().map(ToString::to_string);
+        if (!item.id.is_empty() && blocked.contains(&item.id))
+            || vid.as_deref().is_some_and(|v| blocked.contains(v))
+        {
+            continue;
+        }
+        if !item.id.is_empty() {
+            blocked.insert(item.id.clone());
+        }
+        if let Some(v) = vid {
+            blocked.insert(v);
+        }
+        out.push(item);
+    }
+    out
+}
+
+/// Pure helper for promoting an Autoplay suggestion into `Your Queue` via `+` (#248).
+pub fn promote_suggestion_to_queue(
+    suggestions: &mut Vec<MediaItem>,
+    queue: &mut Vec<MediaItem>,
+    idx: usize,
+) -> bool {
+    if idx >= suggestions.len() {
+        return false;
+    }
+    let item = suggestions.remove(idx);
+    if !queue.iter().any(|q| q.id == item.id) {
+        queue.push(item);
+    }
+    true
+}
+
+/// Pure helper for end-of-queue Autoplay handoff: pops the top suggestion and pushes it onto `queue` (#248).
+pub fn pop_next_autoplay_handoff(
+    autoplay_enabled: bool,
+    suggestions: &mut Vec<MediaItem>,
+    queue: &mut Vec<MediaItem>,
+) -> Option<(MediaItem, usize)> {
+    if !autoplay_enabled || suggestions.is_empty() {
+        return None;
+    }
+    let next = suggestions.remove(0);
+    if let Some(existing_pos) = queue.iter().position(|q| q.id == next.id) {
+        Some((next, existing_pos))
+    } else {
+        queue.push(next.clone());
+        Some((next, queue.len() - 1))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_yt_item(vid: &str, title: &str, dur: f64, is_music: bool) -> MediaItem {
+        MediaItem {
+            id: format!("yt:{vid}"),
+            title: title.to_string(),
+            channel: "Test Artist".to_string(),
+            channel_id: None,
+            channel_avatar_url: None,
+            duration_sec: dur,
+            thumbnail_url: None,
+            view_count: None,
+            published_text: None,
+            source: zeflux_core::MediaSource::YouTube(vid.to_string()),
+            is_live: false,
+            is_music,
+            audio_stream: None,
+            video_stream: None,
+            chapters: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn format_queue_subtitle_hides_zero_duration_and_shows_valid_duration() {
+        assert_eq!(format_queue_subtitle("Lofi Radio", 0.0), "Lofi Radio");
+        assert_eq!(format_queue_subtitle("Lofi Radio", 0.4), "Lofi Radio");
+        assert_eq!(format_queue_subtitle("Lofi Radio", f64::NAN), "Lofi Radio");
+        assert_eq!(
+            format_queue_subtitle("Rick Astley", 213.0),
+            "Rick Astley · 3:33"
+        );
+    }
+
+    #[test]
+    fn autoplay_dedup_excludes_queue_current_and_recent_tracks() {
+        let cur = test_yt_item("vidCur11111", "Current", 200.0, true);
+        let q1 = test_yt_item("vidQue22222", "Queued", 180.0, true);
+        let mut recent = VecDeque::new();
+        recent.push_back("vidRec33333".to_string());
+        let existing = vec![test_yt_item("vidExi44444", "Existing", 190.0, true)];
+
+        let incoming = vec![
+            cur.clone(),
+            q1.clone(),
+            test_yt_item("vidRec33333", "Recent", 170.0, true),
+            test_yt_item("vidExi44444", "Existing", 190.0, true),
+            test_yt_item("vidNew55555", "Fresh 1", 210.0, true),
+            test_yt_item("vidNew55555", "Fresh 1 Dup", 210.0, true),
+            test_yt_item("vidNew66666", "Fresh 2", 240.0, true),
+        ];
+
+        let filtered = dedup_autoplay_items(incoming, Some(&cur), &[q1], &recent, &existing);
+        assert_eq!(filtered.len(), 2);
+        assert_eq!(filtered[0].id, "yt:vidNew55555");
+        assert_eq!(filtered[1].id, "yt:vidNew66666");
+    }
+
+    #[test]
+    fn autoplay_promote_to_queue_and_end_of_queue_handoff() {
+        let mut queue = vec![test_yt_item("vidCur11111", "Current", 200.0, false)];
+        let mut suggestions = vec![
+            test_yt_item("vidSug11111", "Next Auto", 204.0, false),
+            test_yt_item("vidSug22222", "Promoted", 195.0, false),
+        ];
+
+        // Promote index 1 via `+` button -> moves into `queue` and removes from `suggestions`
+        assert!(promote_suggestion_to_queue(&mut suggestions, &mut queue, 1));
+        assert_eq!(queue.len(), 2);
+        assert_eq!(queue[1].id, "yt:vidSug22222");
+        assert_eq!(suggestions.len(), 1);
+
+        // End-of-queue Autoplay handoff when enabled pops remaining top suggestion into `queue`
+        let handed = pop_next_autoplay_handoff(true, &mut suggestions, &mut queue);
+        assert!(handed.is_some());
+        if let Some((item, idx)) = handed {
+            assert_eq!(item.id, "yt:vidSug11111");
+            assert_eq!(idx, 2);
+        }
+        assert!(suggestions.is_empty());
+        assert_eq!(queue.len(), 3);
+    }
+
+    #[test]
+    fn autoplay_disabled_does_not_handoff_at_end_of_queue() {
+        let mut queue = vec![test_yt_item("vidCur11111", "Current", 200.0, true)];
+        let mut suggestions = vec![test_yt_item("vidSug11111", "Next Auto", 204.0, true)];
+        assert!(pop_next_autoplay_handoff(false, &mut suggestions, &mut queue).is_none());
+        assert_eq!(suggestions.len(), 1);
+        assert_eq!(queue.len(), 1);
+    }
 
     #[test]
     fn external_url_validation_allows_http_https_and_rejects_unsafe_schemes() {
@@ -6910,5 +7475,33 @@ mod tests {
         let vi = missing_deps_install_hint(&["ffmpeg"], AppLanguage::Vi);
         assert!(en.contains("ffmpeg") && en.contains("yt-dlp"));
         assert!(vi.contains("Thiếu") && vi.contains("ffmpeg"));
+    }
+
+    #[test]
+    fn autoplay_toggle_persists_in_store_with_default_true() {
+        let Ok(store) = zeflux_core::ZefluxStore::open_in_memory() else {
+            return;
+        };
+        let initial = store
+            .get_pref_raw::<bool>(AUTOPLAY_ENABLED_PREF_KEY)
+            .ok()
+            .flatten()
+            .unwrap_or(true);
+        assert!(initial);
+        assert!(store.set_pref_raw(AUTOPLAY_ENABLED_PREF_KEY, &false).is_ok());
+        let saved = store
+            .get_pref_raw::<bool>(AUTOPLAY_ENABLED_PREF_KEY)
+            .ok()
+            .flatten()
+            .unwrap_or(true);
+        assert!(!saved);
+        assert!(store.set_pref_raw(AUTOPLAY_ENABLED_PREF_KEY, &true).is_ok());
+        assert_eq!(
+            store
+                .get_pref_raw::<bool>(AUTOPLAY_ENABLED_PREF_KEY)
+                .ok()
+                .flatten(),
+            Some(true)
+        );
     }
 }

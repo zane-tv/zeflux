@@ -14,12 +14,20 @@ use zeflux_core::MediaItem;
 
 const YT_WEB_SEARCH_URL: &str = "https://www.youtube.com/youtubei/v1/search?prettyPrint=false";
 const YT_WEB_BROWSE_URL: &str = "https://www.youtube.com/youtubei/v1/browse?prettyPrint=false";
+const YT_WEB_NEXT_URL: &str = "https://www.youtube.com/youtubei/v1/next?prettyPrint=false";
 const YT_MUSIC_SEARCH_URL: &str = "https://music.youtube.com/youtubei/v1/search?prettyPrint=false";
 const YT_MUSIC_BROWSE_URL: &str = "https://music.youtube.com/youtubei/v1/browse?prettyPrint=false";
 
 /// Paginated InnerTube result batch returned by Watch, Listen, and Search infinite scroll.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PagedFeed {
+    pub items: Vec<MediaItem>,
+    pub continuation: Option<String>,
+}
+
+/// Paginated Smart Up Next / Autoplay recommendations for Music Auto-Mix or Watch Next feeds.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct UpNextPage {
     pub items: Vec<MediaItem>,
     pub continuation: Option<String>,
 }
@@ -801,6 +809,81 @@ impl InnerTubeClient {
         })
     }
 
+    /// Fetch Watch Next related video recommendations (`POST /youtubei/v1/next` with `videoId`
+    /// or `continuation`), parsing both modern 2026 `lockupViewModel` and legacy
+    /// `compactVideoRenderer` items plus trailing `continuationItemRenderer` for infinite scroll.
+    pub async fn fetch_watch_next_up_next_with_headers(
+        &self,
+        video_id: &str,
+        continuation: Option<&str>,
+        limit: usize,
+        auth_headers: &HeaderMap,
+    ) -> Result<UpNextPage> {
+        let effective_limit = limit.clamp(1, 50);
+        let seed_vid = video_id.trim();
+
+        let (body, referer) = match continuation.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(tok) => {
+                if let Some(next_seed) = tok.strip_prefix("seed:") {
+                    let clean_seed = next_seed.trim();
+                    if !is_valid_video_id(clean_seed) {
+                        return Ok(UpNextPage::default());
+                    }
+                    (
+                        json!({
+                            "context": Self::web_context(),
+                            "videoId": clean_seed
+                        }),
+                        format!("https://www.youtube.com/watch?v={clean_seed}"),
+                    )
+                } else {
+                    (
+                        json!({
+                            "context": Self::web_context(),
+                            "continuation": tok
+                        }),
+                        "https://www.youtube.com/".to_string(),
+                    )
+                }
+            }
+            None => {
+                if !is_valid_video_id(seed_vid) {
+                    return Ok(UpNextPage::default());
+                }
+                (
+                    json!({
+                        "context": Self::web_context(),
+                        "videoId": seed_vid
+                    }),
+                    format!("https://www.youtube.com/watch?v={seed_vid}"),
+                )
+            }
+        };
+
+        let resp = self
+            .http
+            .post(YT_WEB_NEXT_URL)
+            .header("Origin", "https://www.youtube.com")
+            .header("Referer", &referer)
+            .headers(auth_headers.clone())
+            .json(&body)
+            .send()
+            .await
+            .context("InnerTube WEB /next Up Next request failed")?;
+
+        if !resp.status().is_success() {
+            return Err(anyhow!(
+                "InnerTube WEB /next Up Next returned status {}",
+                resp.status()
+            ));
+        }
+
+        let val: Value = read_bounded_json(resp, MAX_RESPONSE_BYTES)
+            .await
+            .context("InnerTube WEB /next Up Next JSON decode failed")?;
+        Ok(parse_watch_next_up_next_json(&val, seed_vid, effective_limit))
+    }
+
     /// Fetch a live YouTube video Watch Home feed directly from InnerTube (with `yt-dlp` fallback).
     pub async fn fetch_watch_feed(&self) -> Result<Vec<MediaItem>> {
         self.fetch_watch_feed_with_headers(&HeaderMap::new()).await
@@ -1184,13 +1267,19 @@ fn extract_video_renderer(v: &Value) -> Option<MediaItem> {
 
     let channel_id = owner.and_then(extract_browse_id);
 
-    let length_text = v.get("lengthText").and_then(extract_text);
+    let length_text = v
+        .get("lengthText")
+        .and_then(extract_text)
+        .or_else(|| extract_overlay_time_status_text(v));
     let duration_sec = length_text
         .as_deref()
         .and_then(parse_duration_text)
         .unwrap_or(0.0);
 
-    let is_live = length_text.is_none() && has_live_badge(v);
+    let is_live = (length_text
+        .as_deref()
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case("live")))
+        || (length_text.is_none() && has_live_badge(v));
 
     let view_count = v
         .get("viewCountText")
@@ -1295,6 +1384,20 @@ fn extract_lockup_view_model(lvm: &Value) -> Option<MediaItem> {
         }
     }
 
+    if channel.is_empty() {
+        if let Some(a11y) = meta
+            .pointer("/image/decoratedAvatarViewModel/a11yLabel")
+            .and_then(Value::as_str)
+        {
+            if let Some(name) = a11y
+                .strip_prefix("Go to channel ")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                channel = name.to_string();
+            }
+        }
+    }
     if channel.is_empty() {
         channel = "YouTube".to_string();
     }
@@ -1415,6 +1518,117 @@ fn extract_channel_header_avatar(root: &Value) -> Option<String> {
         }
     }
     None
+}
+
+fn extract_overlay_time_status_text(v: &Value) -> Option<String> {
+    let overlays = v.get("thumbnailOverlays")?.as_array()?;
+    for ov in overlays {
+        if let Some(ts) = ov.get("thumbnailOverlayTimeStatusRenderer") {
+            if let Some(txt) = ts.get("text").and_then(extract_text) {
+                let trimmed = txt.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Parse YouTube WEB `/youtubei/v1/next` Watch Next recommendations from either:
+/// - Initial page: `contents.twoColumnWatchNextResults.secondaryResults.secondaryResults.results`
+/// - Continuation page: `onResponseReceivedEndpoints[].appendContinuationItemsAction.continuationItems`
+///
+/// Supports both modern 2026 `lockupViewModel` and legacy `compactVideoRenderer`, excludes
+/// `seed_video_id` and duplicates, and captures ONLY the Watch Next `continuationItemRenderer`
+/// token (never colliding with comments continuation tokens).
+pub fn parse_watch_next_up_next_json(
+    root: &Value,
+    seed_video_id: &str,
+    limit: usize,
+) -> UpNextPage {
+    let cap = limit.max(1);
+    let mut items = Vec::new();
+    let mut continuation: Option<String> = None;
+    let mut seen = HashSet::new();
+    let seed = seed_video_id.trim();
+    if !seed.is_empty() {
+        seen.insert(seed.to_string());
+    }
+
+    let mut process_list = |arr: &[Value]| {
+        for entry in arr {
+            if let Some(cir) = entry.get("continuationItemRenderer") {
+                if let Some(tok) = cir
+                    .pointer("/continuationEndpoint/continuationCommand/token")
+                    .or_else(|| cir.pointer("/button/buttonRenderer/command/continuationCommand/token"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    continuation = Some(tok.to_string());
+                }
+                continue;
+            }
+
+            if items.len() >= cap {
+                continue;
+            }
+
+            let parsed = entry
+                .get("lockupViewModel")
+                .and_then(extract_lockup_view_model)
+                .or_else(|| {
+                    entry
+                        .get("compactVideoRenderer")
+                        .and_then(extract_video_renderer)
+                })
+                .or_else(|| entry.get("videoRenderer").and_then(extract_video_renderer));
+
+            if let Some(item) = parsed {
+                if seen.insert(item.id.clone()) {
+                    items.push(item);
+                }
+            }
+        }
+    };
+
+    if let Some(results) = root
+        .pointer("/contents/twoColumnWatchNextResults/secondaryResults/secondaryResults/results")
+        .and_then(Value::as_array)
+    {
+        process_list(results);
+    }
+
+    for key in ["onResponseReceivedEndpoints", "onResponseReceivedActions"] {
+        if let Some(endpoints) = root.get(key).and_then(Value::as_array) {
+            for ep in endpoints {
+                let cmd = ep
+                    .get("appendContinuationItemsAction")
+                    .or_else(|| ep.get("reloadContinuationItemsCommand"));
+                let Some(cmd) = cmd else {
+                    continue;
+                };
+                if let Some(target_id) = cmd.get("targetId").and_then(Value::as_str) {
+                    if target_id.contains("comment") {
+                        continue;
+                    }
+                }
+                if let Some(arr) = cmd.get("continuationItems").and_then(Value::as_array) {
+                    process_list(arr);
+                }
+            }
+        }
+    }
+
+    if continuation.is_none() {
+        continuation = items.last().map(|m| format!("seed:{}", m.id));
+    }
+
+    UpNextPage {
+        items,
+        continuation,
+    }
 }
 
 fn find_first_uc_browse_id(val: &Value) -> Option<String> {
@@ -2302,5 +2516,174 @@ mod tests {
         assert_eq!(ch_items[0].channel, "YouTube");
         assert_eq!(ch_items[0].view_count, Some(257_000));
         assert_eq!(ch_items[0].published_text.as_deref(), Some("1 day ago"));
+    }
+
+    #[test]
+    fn parses_watch_next_up_next_lockup_compact_renderer_and_continuation() {
+        let initial = json!({
+            "contents": {
+                "twoColumnWatchNextResults": {
+                    "secondaryResults": {
+                        "secondaryResults": {
+                            "results": [
+                                {
+                                    "lockupViewModel": {
+                                        "contentId": "dQw4w9WgXcQ",
+                                        "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
+                                        "metadata": {
+                                            "lockupMetadataViewModel": {
+                                                "title": { "content": "Seed Video Must Be Excluded" }
+                                            }
+                                        }
+                                    }
+                                },
+                                {
+                                    "lockupViewModel": {
+                                        "contentId": "izGwDsrQ1eQ",
+                                        "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
+                                        "contentImage": {
+                                            "thumbnailViewModel": {
+                                                "image": {
+                                                    "sources": [
+                                                        { "url": "https://i.ytimg.com/vi/izGwDsrQ1eQ/hqdefault.jpg?sqp=16x9", "width": 336, "height": 188 }
+                                                    ]
+                                                },
+                                                "overlays": [{
+                                                    "thumbnailBottomOverlayViewModel": {
+                                                        "badges": [{
+                                                            "thumbnailBadgeViewModel": {
+                                                                "text": "5:01",
+                                                                "badgeStyle": "THUMBNAIL_OVERLAY_BADGE_STYLE_DEFAULT"
+                                                            }
+                                                        }]
+                                                    }
+                                                }]
+                                            }
+                                        },
+                                        "metadata": {
+                                            "lockupMetadataViewModel": {
+                                                "title": { "content": "George Michael - Careless Whisper" },
+                                                "image": {
+                                                    "decoratedAvatarViewModel": {
+                                                        "avatar": {
+                                                            "avatarViewModel": {
+                                                                "image": { "sources": [{ "url": "//yt3.ggpht.com/gm=s88", "width": 88 }] }
+                                                            }
+                                                        },
+                                                        "a11yLabel": "Go to channel George Michael"
+                                                    }
+                                                },
+                                                "metadata": {
+                                                    "contentMetadataViewModel": {
+                                                        "metadataRows": [
+                                                            { "metadataParts": [{ "text": { "content": "George Michael" } }] },
+                                                            { "metadataParts": [{ "text": { "content": "1.2B views" } }] }
+                                                        ]
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                },
+                                {
+                                    "compactVideoRenderer": {
+                                        "videoId": "yPYZpwSpKmA",
+                                        "title": { "simpleText": "Rick Astley - Together Forever" },
+                                        "longBylineText": { "runs": [{ "text": "Rick Astley" }] },
+                                        "thumbnail": {
+                                            "thumbnails": [{ "url": "https://i.ytimg.com/vi/yPYZpwSpKmA/hq720.jpg", "width": 720, "height": 404 }]
+                                        },
+                                        "thumbnailOverlays": [{
+                                            "thumbnailOverlayTimeStatusRenderer": {
+                                                "text": { "simpleText": "1:03:24" }
+                                            }
+                                        }],
+                                        "viewCountText": { "simpleText": "250M views" }
+                                    }
+                                },
+                                {
+                                    "lockupViewModel": {
+                                        "contentId": "RDizGwDsrQ1eQ",
+                                        "contentType": "LOCKUP_CONTENT_TYPE_PLAYLIST",
+                                        "metadata": {
+                                            "lockupMetadataViewModel": { "title": { "content": "Mix Playlist Ignored" } }
+                                        }
+                                    }
+                                },
+                                {
+                                    "continuationItemRenderer": {
+                                        "continuationEndpoint": {
+                                            "continuationCommand": { "token": "watch-next-cont-2" }
+                                        }
+                                    }
+                                }
+                            ]
+                        }
+                    }
+                }
+            },
+            "engagementPanels": [{
+                "engagementPanelSectionListRenderer": {
+                    "panelIdentifier": "engagement-panel-comments-section",
+                    "content": {
+                        "continuationItemRenderer": {
+                            "continuationEndpoint": {
+                                "continuationCommand": { "token": "COMMENTS-MUST-NOT-LEAK" }
+                            }
+                        }
+                    }
+                }
+            }]
+        });
+
+        let page = parse_watch_next_up_next_json(&initial, "dQw4w9WgXcQ", 20);
+        assert_eq!(page.items.len(), 2);
+        assert_eq!(page.continuation.as_deref(), Some("watch-next-cont-2"));
+
+        assert_eq!(page.items[0].id, "izGwDsrQ1eQ");
+        assert_eq!(page.items[0].title, "George Michael - Careless Whisper");
+        assert_eq!(page.items[0].channel, "George Michael");
+        assert_eq!(page.items[0].duration_sec, 301.0);
+        assert_eq!(
+            page.items[0].channel_avatar_url.as_deref(),
+            Some("https://yt3.ggpht.com/gm=s88")
+        );
+
+        assert_eq!(page.items[1].id, "yPYZpwSpKmA");
+        assert_eq!(page.items[1].channel, "Rick Astley");
+        assert_eq!(page.items[1].duration_sec, 3804.0);
+        assert_eq!(page.items[1].view_count, Some(250_000_000));
+
+        // Continuation page (`appendContinuationItemsAction`)
+        let cont_page_json = json!({
+            "onResponseReceivedEndpoints": [{
+                "appendContinuationItemsAction": {
+                    "targetId": "watch-next-feed",
+                    "continuationItems": [
+                        {
+                            "compactVideoRenderer": {
+                                "videoId": "btPJPFnesV4",
+                                "title": { "simpleText": "Survivor - Eye Of The Tiger" },
+                                "shortBylineText": { "runs": [{ "text": "Survivor Band" }] },
+                                "lengthText": { "simpleText": "4:05" }
+                            }
+                        },
+                        {
+                            "continuationItemRenderer": {
+                                "continuationEndpoint": {
+                                    "continuationCommand": { "token": "watch-next-cont-3" }
+                                }
+                            }
+                        }
+                    ]
+                }
+            }]
+        });
+
+        let page2 = parse_watch_next_up_next_json(&cont_page_json, "dQw4w9WgXcQ", 20);
+        assert_eq!(page2.items.len(), 1);
+        assert_eq!(page2.items[0].id, "btPJPFnesV4");
+        assert_eq!(page2.items[0].duration_sec, 245.0);
+        assert_eq!(page2.continuation.as_deref(), Some("watch-next-cont-3"));
     }
 }

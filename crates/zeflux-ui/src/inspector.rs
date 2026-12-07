@@ -1,5 +1,7 @@
 use crate::icons::{render_icon, IconKind};
-use crate::state::{format_views, ContextMenuOrigin, InspectorTab, ZefluxAppShell};
+use crate::state::{
+    format_queue_subtitle, format_views, ContextMenuOrigin, InspectorTab, ZefluxAppShell,
+};
 use crate::text::clean_clamp;
 use crate::tooltip::zeflux_tooltip;
 use gpui::{
@@ -261,11 +263,13 @@ pub fn render_inspector(
                 .min_w_0()
                 .overflow_y_scroll()
                 .on_scroll_wheel(cx.listener(|shell, _, _, cx| {
-                    if shell.inspector_tab == InspectorTab::Info {
-                        let max_y = f32::from(shell.inspector_scroll.max_offset().height);
-                        let scrolled = -f32::from(shell.inspector_scroll.offset().y);
-                        if max_y > 40.0 && scrolled >= max_y - 220.0 {
+                    let max_y = f32::from(shell.inspector_scroll.max_offset().height);
+                    let scrolled = -f32::from(shell.inspector_scroll.offset().y);
+                    if max_y > 40.0 && scrolled >= max_y - 220.0 {
+                        if shell.inspector_tab == InspectorTab::Info {
                             shell.load_more_comments(cx);
+                        } else if shell.inspector_tab == InspectorTab::Queue {
+                            shell.load_more_autoplay_suggestions(cx);
                         }
                     }
                 }))
@@ -1897,38 +1901,65 @@ fn render_comment_card(
         })
 }
 
+/// 2-Section Queue (`Your Queue` + Smart `Autoplay` Up Next, #248):
+/// - Compact 1-line Crossfade slider (`32px` tall) + dense `32×32` circular-art rows (`10–14` visible).
+/// - Strictly omits `· 0:00` when track duration is unknown.
+/// - Smart `Autoplay` section with `Auto-Mix`/`Related` badge, `On/Off` pill toggle, Refresh,
+///   click-to-play, trailing `+` promote-to-queue button, right-click menu, and infinite scroll!
 fn render_queue_tab(
     shell: &ZefluxAppShell,
     palette: &ZefluxPalette,
     cx: &mut Context<ZefluxAppShell>,
 ) -> impl IntoElement {
+    let s = shell.strings();
+    let pal = *palette;
     let crossfade = shell.snapshot.dsp.crossfade_sec.clamp(0.0, 12.0);
     let current_id = shell.current_item.as_ref().map(|i| i.id.clone());
+    let has_yt_track = shell
+        .current_item
+        .as_ref()
+        .and_then(|i| i.source.youtube_id())
+        .is_some();
+    let autoplay_on = shell.autoplay_enabled;
+    let autoplay_badge = if shell.autoplay_prefer_music {
+        s.autoplay_auto_mix
+    } else {
+        s.autoplay_related
+    };
+    let can_load_more_autoplay = autoplay_on
+        && has_yt_track
+        && (shell.autoplay_continuation.is_some()
+            || !shell.autoplay_suggestions.is_empty()
+            || shell.autoplay_loading_more);
 
     div()
         .w_full()
+        .min_w_0()
         .flex()
         .flex_col()
-        .gap(px(12.0))
-        // Header + Clear / Save
+        .gap(px(10.0))
+        // =====================================================================
+        // SECTION 1 — Your Queue (Header + Compact 1-Line Crossfade + Dense Rows)
+        // =====================================================================
         .child(
             div()
                 .flex()
                 .flex_row()
                 .items_center()
                 .justify_between()
+                .gap(px(6.0))
                 .child(
                     div()
                         .text_size(px(12.0))
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(palette.text_secondary)
-                        .child(format!("Up Next ({})", shell.queue.len())),
+                        .text_color(palette.text_primary)
+                        .child(format!("{} ({})", s.your_queue, shell.queue.len())),
                 )
                 .child(
                     div()
                         .flex()
                         .flex_row()
-                        .gap(px(6.0))
+                        .gap(px(5.0))
                         .when(!shell.queue.is_empty(), |r| {
                             r.child(
                                 div()
@@ -1938,14 +1969,14 @@ fn render_queue_tab(
                                     .rounded_full()
                                     .border_1()
                                     .border_color(palette.border_hairline)
-                                    .text_size(px(11.0))
+                                    .text_size(px(10.5))
                                     .text_color(palette.text_secondary)
                                     .cursor_pointer()
-                                    .hover(|s| s.bg(palette.plate))
+                                    .hover(|st| st.bg(palette.plate))
                                     .on_click(cx.listener(|shell, _, _, cx| {
                                         shell.save_queue_as_playlist(cx);
                                     }))
-                                    .child("Save"),
+                                    .child(s.save),
                             )
                             .child(
                                 div()
@@ -1955,229 +1986,723 @@ fn render_queue_tab(
                                     .rounded_full()
                                     .border_1()
                                     .border_color(palette.border_hairline)
-                                    .text_size(px(11.0))
+                                    .text_size(px(10.5))
                                     .text_color(palette.text_muted)
                                     .cursor_pointer()
-                                    .hover(|s| s.bg(palette.plate))
+                                    .hover(|st| st.bg(palette.plate))
                                     .on_click(cx.listener(|shell, _, _, cx| {
                                         shell.queue.clear();
                                         shell.queue_index = None;
                                         cx.notify();
                                     }))
-                                    .child("Clear"),
+                                    .child(s.clear),
                             )
                         }),
                 ),
         )
-        // Crossfade slider
-        .child(render_horizontal_slider(
+        // Compact 1-line Crossfade bar (`32px` tall)
+        .child(render_compact_inline_slider(
             "insp-crossfade",
-            "Crossfade",
+            s.crossfade,
             format!("{crossfade:.1}s"),
             crossfade / 12.0,
             palette,
             cx,
             |shell, frac, cx| {
                 let mut dsp = shell.snapshot.dsp.clone();
-                dsp.crossfade_sec = (frac * 12.0).round() * 1.0;
+                dsp.crossfade_sec = (frac * 12.0).round();
                 shell.apply_dsp(dsp, cx);
             },
         ))
-        // Queue rows
-        .when(shell.queue.is_empty(), |col| {
-            col.child(
-                div()
-                    .p(px(16.0))
-                    .rounded(px(14.0))
-                    .bg(palette.canvas)
-                    .border_1()
-                    .border_color(palette.border_hairline)
-                    .text_size(px(12.5))
-                    .text_color(palette.text_muted)
-                    .child("Queue is empty"),
-            )
-        })
-        .children(shell.queue.iter().cloned().enumerate().map(|(idx, item)| {
-            let is_cur = current_id.as_deref() == Some(item.id.as_str());
-            let play_item = item.clone();
-            let ctx_item = item.clone();
-            let circle_art = shell.thumbnail_circle(item.thumbnail_url.as_deref());
-            let mode = if item.is_music {
-                PlaybackMode::AudioStudio
-            } else {
-                PlaybackMode::CinemaVideo
-            };
-            let orb_colors = [palette.spark_violet, palette.spark_rose, palette.spark_ember];
-            let orb_phase = idx as f32 * 0.9;
-            let drag_payload = QueueDragPayload {
-                from_idx: idx,
-                title: item.title.clone(),
-                circle_art: circle_art.clone(),
-                bg: palette.canvas,
-                border: palette.border_strong,
-                text: palette.text_primary,
-                plate: palette.plate,
-            };
-            let drop_line_color = palette.text_primary;
-
+        // Dense Queue Rows (`py(5)`, `px(7)`, `gap(5)`, `32×32` circular art)
+        .child(
             div()
-                .id(SharedString::from(format!("insp-q-row-{idx}")))
-                .px(px(8.0))
-                .py(px(7.0))
-                .rounded(px(12.0))
-                .bg(if is_cur {
-                    palette.plate
-                } else {
-                    palette.canvas
-                })
-                .border_1()
-                .border_color(palette.border_hairline)
+                .w_full()
+                .min_w_0()
                 .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(8.0))
-                .cursor_pointer()
-                .hover(|s| s.border_color(palette.border_strong))
-                .on_drag(drag_payload, |p, _, _, cx| {
-                    cx.new(|_| QueueDragGhost(p.clone()))
+                .flex_col()
+                .gap(px(5.0))
+                .when(shell.queue.is_empty(), |col| {
+                    col.child(
+                        div()
+                            .px(px(12.0))
+                            .py(px(10.0))
+                            .rounded(px(12.0))
+                            .bg(palette.canvas)
+                            .border_1()
+                            .border_color(palette.border_hairline)
+                            .text_size(px(11.5))
+                            .text_color(palette.text_muted)
+                            .child(s.queue_empty),
+                    )
                 })
-                .drag_over::<QueueDragPayload>(move |style, dragged, _, _| {
-                    if dragged.from_idx == idx {
-                        style
-                    } else if dragged.from_idx > idx {
-                        style.border_t_2().border_color(drop_line_color)
+                .children(shell.queue.iter().enumerate().map(|(idx, item)| {
+                    let is_cur = current_id.as_deref() == Some(item.id.as_str());
+                    let play_item = item.clone();
+                    let ctx_item = item.clone();
+                    let eff_url = ZefluxAppShell::effective_thumbnail_url(item);
+                    let circle_art = shell.thumbnail_circle(eff_url.as_deref());
+                    let mode = if item.is_music {
+                        PlaybackMode::AudioStudio
                     } else {
-                        style.border_b_2().border_color(drop_line_color)
-                    }
-                })
-                .on_drop(cx.listener(move |shell, dragged: &QueueDragPayload, _, cx| {
-                    let dest = if dragged.from_idx < idx {
-                        idx + 1
-                    } else {
-                        idx
+                        PlaybackMode::CinemaVideo
                     };
-                    shell.reorder_queue(dragged.from_idx, dest, cx);
-                }))
-                .on_mouse_down(
-                    MouseButton::Right,
-                    cx.listener(move |shell, ev: &MouseDownEvent, _, cx| {
-                        cx.stop_propagation();
-                        shell.open_context_menu(
-                            ctx_item.clone(),
-                            ev.position,
-                            ContextMenuOrigin::Queue(idx),
-                            None,
-                            cx,
-                        );
-                    }),
-                )
-                .on_click(cx.listener(move |shell, _, _, cx| {
-                    shell.queue_index = Some(idx);
-                    shell.play_item(play_item.clone(), mode, true, cx);
-                }))
-                // Subtle 6-dot drag grip
-                .child(
+                    let orb_colors = [
+                        palette.spark_violet,
+                        palette.spark_rose,
+                        palette.spark_ember,
+                    ];
+                    let orb_phase = idx as f32 * 0.9;
+                    let drag_payload = QueueDragPayload {
+                        from_idx: idx,
+                        title: item.title.clone(),
+                        circle_art: circle_art.clone(),
+                        bg: palette.canvas,
+                        border: palette.border_strong,
+                        text: palette.text_primary,
+                        plate: palette.plate,
+                    };
+                    let drop_line_color = palette.text_primary;
+                    let sub_text = format_queue_subtitle(&item.channel, item.duration_sec);
+
                     div()
-                        .flex_none()
-                        .opacity(0.55)
-                        .child(render_icon(IconKind::Grip, px(12.0), palette.text_tertiary)),
-                )
-                // 36×36 Anti-aliased Circular Artwork (zero square corners!)
-                .child(
-                    div()
-                        .w(px(36.0))
-                        .h(px(36.0))
-                        .flex_none()
-                        .rounded_full()
-                        .overflow_hidden()
-                        .bg(palette.plate)
-                        .border_1()
-                        .border_color(palette.border_hairline)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(if let Some(image) = circle_art {
-                            img(image)
-                                .size_full()
-                                .rounded_full()
-                                .object_fit(ObjectFit::Contain)
-                                .into_any_element()
+                        .id(SharedString::from(format!("insp-q-row-{idx}")))
+                        .px(px(7.0))
+                        .py(px(5.0))
+                        .rounded(px(11.0))
+                        .bg(if is_cur {
+                            palette.plate
                         } else {
-                            canvas(
-                                |_, _, _| {},
-                                move |bounds, _, window, _| {
-                                    paint_mini_orb_with_phase(
-                                        window, bounds, orb_colors, 0.25, orb_phase,
-                                    );
-                                },
-                            )
-                            .w(px(28.0))
-                            .h(px(28.0))
-                            .into_any_element()
-                        }),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .overflow_hidden()
+                            palette.canvas
+                        })
+                        .border_1()
+                        .border_color(if is_cur {
+                            palette.border_strong
+                        } else {
+                            palette.border_hairline
+                        })
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(7.0))
+                        .cursor_pointer()
+                        .hover(|st| st.border_color(palette.border_strong))
+                        .on_drag(drag_payload, |p, _, _, cx| {
+                            cx.new(|_| QueueDragGhost(p.clone()))
+                        })
+                        .drag_over::<QueueDragPayload>(move |style, dragged, _, _| {
+                            if dragged.from_idx == idx {
+                                style
+                            } else if dragged.from_idx > idx {
+                                style.border_t_2().border_color(drop_line_color)
+                            } else {
+                                style.border_b_2().border_color(drop_line_color)
+                            }
+                        })
+                        .on_drop(cx.listener(move |shell, dragged: &QueueDragPayload, _, cx| {
+                            let dest = if dragged.from_idx < idx {
+                                idx + 1
+                            } else {
+                                idx
+                            };
+                            shell.reorder_queue(dragged.from_idx, dest, cx);
+                        }))
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |shell, ev: &MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                shell.open_context_menu(
+                                    ctx_item.clone(),
+                                    ev.position,
+                                    ContextMenuOrigin::Queue(idx),
+                                    None,
+                                    cx,
+                                );
+                            }),
+                        )
+                        .on_click(cx.listener(move |shell, _, _, cx| {
+                            shell.queue_index = Some(idx);
+                            shell.play_item(play_item.clone(), mode, true, cx);
+                        }))
+                        // Subtle 6-dot drag grip
                         .child(
                             div()
-                                .w_full()
-                                .min_w_0()
-                                .text_size(px(12.5))
-                                .line_height(px(17.0))
-                                .font_weight(if is_cur {
-                                    FontWeight::MEDIUM
+                                .flex_none()
+                                .opacity(0.50)
+                                .child(render_icon(
+                                    IconKind::Grip,
+                                    px(11.0),
+                                    palette.text_tertiary,
+                                )),
+                        )
+                        // 32×32 Anti-aliased Circular Artwork
+                        .child(
+                            div()
+                                .w(px(32.0))
+                                .h(px(32.0))
+                                .flex_none()
+                                .rounded_full()
+                                .overflow_hidden()
+                                .bg(palette.plate)
+                                .border_1()
+                                .border_color(palette.border_hairline)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(if let Some(image) = circle_art {
+                                    img(image)
+                                        .size_full()
+                                        .rounded_full()
+                                        .object_fit(ObjectFit::Contain)
+                                        .into_any_element()
                                 } else {
-                                    FontWeight::NORMAL
-                                })
-                                .text_color(palette.text_primary)
-                                .child(clean_clamp(&item.title, 26)),
+                                    canvas(
+                                        |_, _, _| {},
+                                        move |bounds, _, window, _| {
+                                            paint_mini_orb_with_phase(
+                                                window, bounds, orb_colors, 0.25, orb_phase,
+                                            );
+                                        },
+                                    )
+                                    .w(px(24.0))
+                                    .h(px(24.0))
+                                    .into_any_element()
+                                }),
                         )
                         .child(
                             div()
-                                .w_full()
+                                .flex_1()
                                 .min_w_0()
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .line_clamp(1)
+                                        .text_size(px(12.0))
+                                        .line_height(px(15.5))
+                                        .font_weight(if is_cur {
+                                            FontWeight::MEDIUM
+                                        } else {
+                                            FontWeight::NORMAL
+                                        })
+                                        .text_color(palette.text_primary)
+                                        .child(clean_clamp(&item.title, 30)),
+                                )
+                                .when(!sub_text.is_empty(), |col| {
+                                    col.child(
+                                        div()
+                                            .w_full()
+                                            .min_w_0()
+                                            .line_clamp(1)
+                                            .text_size(px(10.5))
+                                            .line_height(px(14.0))
+                                            .text_color(palette.text_muted)
+                                            .child(clean_clamp(&sub_text, 30)),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("insp-q-rm-{idx}")))
+                                .w(px(20.0))
+                                .h(px(20.0))
+                                .flex_none()
+                                .rounded_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
                                 .text_size(px(11.0))
-                                .line_height(px(15.0))
-                                .text_color(palette.text_muted)
-                                .child(clean_clamp(
-                                    &format!(
-                                        "{} · {}",
-                                        item.channel,
-                                        format_duration(item.duration_sec)
-                                    ),
-                                    26,
-                                )),
-                        ),
-                )
+                                .text_color(palette.text_tertiary)
+                                .hover(|st| st.bg(palette.plate).text_color(palette.text_primary))
+                                .tooltip(move |_, cx| {
+                                    zeflux_tooltip(s.tt_remove, None, pal, cx)
+                                })
+                                .on_click(cx.listener(move |shell, _, _, cx| {
+                                    cx.stop_propagation();
+                                    shell.remove_from_queue(idx, cx);
+                                }))
+                                .child("×"),
+                        )
+                })),
+        )
+        // Subtle Hairline Section Divider
+        .child(div().w_full().h(px(1.0)).my(px(2.0)).bg(palette.border_hairline))
+        // =====================================================================
+        // SECTION 2 — Smart Autoplay Up Next (Auto-Mix / Related + Infinite Scroll)
+        // =====================================================================
+        .child(
+            div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                // Autoplay Header Row (Title + Source Badge + ON/OFF Pill + Refresh)
                 .child(
                     div()
-                        .id(SharedString::from(format!("insp-q-rm-{idx}")))
-                        .w(px(22.0))
-                        .h(px(22.0))
-                        .flex_none()
-                        .rounded_full()
+                        .w_full()
                         .flex()
+                        .flex_row()
                         .items_center()
-                        .justify_center()
-                        .text_size(px(11.0))
-                        .text_color(palette.text_tertiary)
-                        .hover(|s| s.bg(palette.plate))
-                        .tooltip({
-                            let pal = *palette;
-                            let lbl = shell.strings().tt_remove;
-                            move |_, cx| zeflux_tooltip(lbl, None, pal, cx)
-                        })
-                        .on_click(cx.listener(move |shell, _, _, cx| {
-                            cx.stop_propagation();
-                            shell.remove_from_queue(idx, cx);
-                        }))
-                        .child("×"),
+                        .justify_between()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .line_clamp(1)
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(palette.text_primary)
+                                        .child(s.autoplay),
+                                )
+                                .when(has_yt_track && autoplay_on, |r| {
+                                    r.child(
+                                        div()
+                                            .flex_none()
+                                            .px(px(6.0))
+                                            .py(px(1.0))
+                                            .rounded_full()
+                                            .bg(palette.plate)
+                                            .border_1()
+                                            .border_color(palette.border_hairline)
+                                            .text_size(px(9.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(palette.text_tertiary)
+                                            .whitespace_nowrap()
+                                            .child(autoplay_badge),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(4.0))
+                                .when(has_yt_track && autoplay_on, |r| {
+                                    r.child(
+                                        div()
+                                            .id("insp-autoplay-refresh")
+                                            .w(px(22.0))
+                                            .h(px(22.0))
+                                            .rounded_full()
+                                            .border_1()
+                                            .border_color(palette.border_hairline)
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .cursor_pointer()
+                                            .hover(|st| st.bg(palette.plate))
+                                            .tooltip(move |_, cx| {
+                                                zeflux_tooltip(s.refresh, None, pal, cx)
+                                            })
+                                            .on_click(cx.listener(|shell, _, _, cx| {
+                                                shell.refresh_autoplay_suggestions(true, cx);
+                                            }))
+                                            .child(render_icon(
+                                                IconKind::Refresh,
+                                                px(11.0),
+                                                palette.text_secondary,
+                                            )),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .id("insp-autoplay-toggle")
+                                        .h(px(22.0))
+                                        .px(px(9.0))
+                                        .rounded_full()
+                                        .bg(if autoplay_on {
+                                            palette.cta_fill
+                                        } else {
+                                            palette.canvas
+                                        })
+                                        .border_1()
+                                        .border_color(if autoplay_on {
+                                            palette.cta_fill
+                                        } else {
+                                            palette.border_hairline
+                                        })
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(if autoplay_on {
+                                            palette.cta_text
+                                        } else {
+                                            palette.text_muted
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .whitespace_nowrap()
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|shell, _, _, cx| {
+                                            shell.toggle_autoplay(cx);
+                                        }))
+                                        .child(if autoplay_on {
+                                            s.autoplay_on
+                                        } else {
+                                            s.autoplay_off
+                                        }),
+                                ),
+                        ),
                 )
-        }))
+                // Autoplay Body: Paused / Loading / Empty / Dense Rows + Load More
+                .child(if !autoplay_on {
+                    div()
+                        .px(px(10.0))
+                        .py(px(8.0))
+                        .rounded(px(10.0))
+                        .bg(palette.canvas)
+                        .text_size(px(11.0))
+                        .text_color(palette.text_muted)
+                        .child(s.autoplay_paused_hint)
+                        .into_any_element()
+                } else if shell.autoplay_loading && shell.autoplay_suggestions.is_empty() {
+                    div()
+                        .px(px(10.0))
+                        .py(px(10.0))
+                        .text_size(px(11.0))
+                        .text_color(palette.text_muted)
+                        .child(s.autoplay_loading)
+                        .into_any_element()
+                } else if shell.autoplay_suggestions.is_empty() {
+                    div()
+                        .px(px(10.0))
+                        .py(px(10.0))
+                        .text_size(px(11.0))
+                        .text_color(palette.text_muted)
+                        .child(s.autoplay_empty)
+                        .into_any_element()
+                } else {
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(5.0))
+                        .children(shell.autoplay_suggestions.iter().enumerate().map(
+                            |(idx, item)| {
+                                let ctx_item = item.clone();
+                                let eff_url = ZefluxAppShell::effective_thumbnail_url(item);
+                                let circle_art = shell.thumbnail_circle(eff_url.as_deref());
+                                let orb_colors = [
+                                    palette.spark_violet,
+                                    palette.spark_rose,
+                                    palette.spark_ember,
+                                ];
+                                let orb_phase = (idx as f32 + 3.0) * 0.85;
+                                let sub_text =
+                                    format_queue_subtitle(&item.channel, item.duration_sec);
+
+                                div()
+                                    .id(SharedString::from(format!("insp-auto-row-{idx}")))
+                                    .px(px(7.0))
+                                    .py(px(5.0))
+                                    .rounded(px(11.0))
+                                    .bg(palette.canvas)
+                                    .border_1()
+                                    .border_color(palette.border_hairline)
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(7.0))
+                                    .cursor_pointer()
+                                    .hover(|st| st.border_color(palette.border_strong))
+                                    .on_mouse_down(
+                                        MouseButton::Right,
+                                        cx.listener(move |shell, ev: &MouseDownEvent, _, cx| {
+                                            cx.stop_propagation();
+                                            shell.open_context_menu(
+                                                ctx_item.clone(),
+                                                ev.position,
+                                                ContextMenuOrigin::General,
+                                                None,
+                                                cx,
+                                            );
+                                        }),
+                                    )
+                                    .on_click(cx.listener(move |shell, _, _, cx| {
+                                        shell.play_autoplay_suggestion(idx, cx);
+                                    }))
+                                    // 32×32 Circular Art
+                                    .child(
+                                        div()
+                                            .w(px(32.0))
+                                            .h(px(32.0))
+                                            .flex_none()
+                                            .rounded_full()
+                                            .overflow_hidden()
+                                            .bg(palette.plate)
+                                            .border_1()
+                                            .border_color(palette.border_hairline)
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(if let Some(image) = circle_art {
+                                                img(image)
+                                                    .size_full()
+                                                    .rounded_full()
+                                                    .object_fit(ObjectFit::Contain)
+                                                    .into_any_element()
+                                            } else {
+                                                canvas(
+                                                    |_, _, _| {},
+                                                    move |bounds, _, window, _| {
+                                                        paint_mini_orb_with_phase(
+                                                            window, bounds, orb_colors, 0.22,
+                                                            orb_phase,
+                                                        );
+                                                    },
+                                                )
+                                                .w(px(24.0))
+                                                .h(px(24.0))
+                                                .into_any_element()
+                                            }),
+                                    )
+                                    // Title + Channel (no `0:00`!)
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .min_w_0()
+                                                    .line_clamp(1)
+                                                    .text_size(px(12.0))
+                                                    .line_height(px(15.5))
+                                                    .text_color(palette.text_primary)
+                                                    .child(clean_clamp(&item.title, 30)),
+                                            )
+                                            .when(!sub_text.is_empty(), |col| {
+                                                col.child(
+                                                    div()
+                                                        .w_full()
+                                                        .min_w_0()
+                                                        .line_clamp(1)
+                                                        .text_size(px(10.5))
+                                                        .line_height(px(14.0))
+                                                        .text_color(palette.text_muted)
+                                                        .child(clean_clamp(&sub_text, 30)),
+                                                )
+                                            }),
+                                    )
+                                    // Trailing `+` Promote-to-Queue Button (GPUI vector Plus icon)
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "insp-auto-add-{idx}"
+                                            )))
+                                            .w(px(24.0))
+                                            .h(px(24.0))
+                                            .flex_none()
+                                            .rounded_full()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .cursor_pointer()
+                                            .hover(|st| st.bg(palette.plate))
+                                            .tooltip(move |_, cx| {
+                                                zeflux_tooltip(s.tt_add_to_queue, None, pal, cx)
+                                            })
+                                            .on_click(cx.listener(move |shell, _, _, cx| {
+                                                cx.stop_propagation();
+                                                shell.promote_autoplay_to_queue(idx, cx);
+                                            }))
+                                            .child(render_icon(
+                                                IconKind::Plus,
+                                                px(12.5),
+                                                palette.text_secondary,
+                                            )),
+                                    )
+                            },
+                        ))
+                        .when(can_load_more_autoplay, |col| {
+                            let loading_more = shell.autoplay_loading_more;
+                            col.child(
+                                div()
+                                    .w_full()
+                                    .pt(px(4.0))
+                                    .flex()
+                                    .justify_center()
+                                    .child(
+                                        div()
+                                            .id("insp-autoplay-load-more")
+                                            .h(px(26.0))
+                                            .px(px(14.0))
+                                            .rounded_full()
+                                            .bg(palette.plate)
+                                            .border_1()
+                                            .border_color(palette.border_hairline)
+                                            .text_size(px(10.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(palette.text_secondary)
+                                            .flex()
+                                            .items_center()
+                                            .when(!loading_more, |b| {
+                                                b.cursor_pointer()
+                                                    .hover(|st| {
+                                                        st.border_color(palette.border_strong)
+                                                            .text_color(palette.text_primary)
+                                                    })
+                                                    .on_click(cx.listener(|shell, _, _, cx| {
+                                                        shell.load_more_autoplay_suggestions(cx);
+                                                    }))
+                                            })
+                                            .child(if loading_more {
+                                                s.loading_more
+                                            } else {
+                                                s.load_more
+                                            }),
+                                    ),
+                            )
+                        })
+                        .into_any_element()
+                }),
+        )
+}
+
+/// Compact 1-line horizontal slider (`32px` tall) for Queue Crossfade (`label | slider | value`, #248).
+fn render_compact_inline_slider(
+    id: &'static str,
+    label: &'static str,
+    value_text: String,
+    fraction: f32,
+    palette: &ZefluxPalette,
+    cx: &mut Context<ZefluxAppShell>,
+    on_change: impl Fn(&mut ZefluxAppShell, f32, &mut Context<ZefluxAppShell>) + Clone + 'static,
+) -> impl IntoElement {
+    let clamped = fraction.clamp(0.0, 1.0);
+    let pal = *palette;
+    let bounds_cell = Rc::new(Cell::new(Bounds::new(
+        point(px(0.0), px(0.0)),
+        size(px(1.0), px(1.0)),
+    )));
+    let b_paint = Rc::clone(&bounds_cell);
+    let b_down = Rc::clone(&bounds_cell);
+    let b_move = Rc::clone(&bounds_cell);
+    let cb_down = on_change.clone();
+    let cb_move = on_change;
+
+    div()
+        .w_full()
+        .h(px(32.0))
+        .px(px(10.0))
+        .rounded(px(10.0))
+        .bg(palette.canvas)
+        .border_1()
+        .border_color(palette.border_hairline)
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(9.0))
+        .child(
+            div()
+                .flex_none()
+                .text_size(px(11.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(palette.text_secondary)
+                .whitespace_nowrap()
+                .child(label),
+        )
+        .child(
+            div()
+                .id(SharedString::from(id))
+                .flex_1()
+                .min_w(px(64.0))
+                .h(px(22.0))
+                .cursor_pointer()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |shell, ev: &MouseDownEvent, _, cx| {
+                        let b = b_down.get();
+                        let w = f32::from(b.size.width);
+                        if w > 4.0 {
+                            let frac = ((f32::from(ev.position.x) - f32::from(b.origin.x)) / w)
+                                .clamp(0.0, 1.0);
+                            cb_down(shell, frac, cx);
+                        }
+                    }),
+                )
+                .on_mouse_move(cx.listener(move |shell, ev: &MouseMoveEvent, _, cx| {
+                    if ev.dragging() {
+                        let b = b_move.get();
+                        let w = f32::from(b.size.width);
+                        if w > 4.0 {
+                            let frac = ((f32::from(ev.position.x) - f32::from(b.origin.x)) / w)
+                                .clamp(0.0, 1.0);
+                            cb_move(shell, frac, cx);
+                        }
+                    }
+                }))
+                .child(
+                    canvas(
+                        |_, _, _| {},
+                        move |bounds, _, window, _| {
+                            b_paint.set(bounds);
+                            let w = f32::from(bounds.size.width);
+                            let ox = f32::from(bounds.origin.x);
+                            let cy = f32::from(bounds.origin.y)
+                                + f32::from(bounds.size.height) * 0.5;
+                            window.paint_quad(quad(
+                                Bounds::new(point(px(ox), px(cy - 1.5)), size(px(w), px(3.0))),
+                                Corners::all(px(1.5)),
+                                pal.border_strong,
+                                Edges::all(px(0.0)),
+                                pal.border_strong,
+                                BorderStyle::Solid,
+                            ));
+                            let fill_w = (w * clamped).max(2.0);
+                            window.paint_quad(quad(
+                                Bounds::new(
+                                    point(px(ox), px(cy - 1.5)),
+                                    size(px(fill_w), px(3.0)),
+                                ),
+                                Corners::all(px(1.5)),
+                                pal.text_primary,
+                                Edges::all(px(0.0)),
+                                pal.text_primary,
+                                BorderStyle::Solid,
+                            ));
+                            let knob_x = ox + w * clamped;
+                            window.paint_quad(quad(
+                                Bounds::new(
+                                    point(px(knob_x - 4.5), px(cy - 4.5)),
+                                    size(px(9.0), px(9.0)),
+                                ),
+                                Corners::all(px(4.5)),
+                                pal.text_primary,
+                                Edges::all(px(0.0)),
+                                pal.text_primary,
+                                BorderStyle::Solid,
+                            ));
+                        },
+                    )
+                    .size_full(),
+                ),
+        )
+        .child(
+            div()
+                .flex_none()
+                .min_w(px(30.0))
+                .text_right()
+                .text_size(px(10.5))
+                .font_family("Geist Mono")
+                .text_color(palette.text_muted)
+                .whitespace_nowrap()
+                .child(value_text),
+        )
 }
 
 fn render_lyrics_tab(
@@ -2407,7 +2932,7 @@ fn render_chapters_tab(
                         ),
                 )
                 .when(!shell.sponsors.is_empty(), |card| {
-                    card.children(shell.sponsors.iter().cloned().enumerate().map(|(idx, seg)| {
+                    card.children(shell.sponsors.iter().enumerate().map(|(idx, seg)| {
                         div()
                             .id(SharedString::from(format!("insp-sb-seg-{idx}")))
                             .flex()
@@ -3007,7 +3532,7 @@ fn render_eq_tab(
                                 .child(preset.label())
                         }))
                         // User-saved custom SQLite presets with inline delete
-                        .children(shell.custom_eq_presets.iter().cloned().map(|custom| {
+                        .children(shell.custom_eq_presets.iter().map(|custom| {
                             let active = dsp.custom_preset_name.as_deref()
                                 == Some(custom.name.as_str());
                             let load_preset = custom.clone();

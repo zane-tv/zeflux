@@ -840,7 +840,7 @@ fn render_accounts_pane(
                             .child(s.local_only),
                     )
                 })
-                .children(shell.accounts.iter().cloned().map(|acct| {
+                .children(shell.accounts.iter().map(|acct| {
                     let is_active = shell
                         .active_account
                         .as_ref()
