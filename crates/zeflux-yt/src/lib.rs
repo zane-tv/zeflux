@@ -1,0 +1,933 @@
+pub mod auth;
+pub mod download;
+pub mod innertube;
+pub mod local;
+pub mod lyrics;
+pub mod sponsorblock;
+pub mod sync;
+pub mod text;
+pub mod ytdlp;
+
+use anyhow::Result;
+use parking_lot::RwLock;
+use reqwest::header::HeaderMap;
+use reqwest::Client;
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use zeflux_core::{ChannelSubscription, LyricLine, MediaItem, MediaSource, SponsorSegment, VideoQuality};
+
+pub use auth::{
+    build_full_sapisid_authorization, build_innertube_auth_headers, build_sapisidhash,
+    format_browser_cookie_error, parse_account_menu_json, parse_netscape_cookies_txt,
+    parse_shebang_python_line, sha1_hex, split_browser_spec, AccountIdentity, AuthManager,
+    DeviceCodePollStatus, DeviceCodeSession, OAuthClientConfig, ParsedNetscapeCookies,
+    TempCookieFile, YOUTUBE_MUSIC_ORIGIN, YOUTUBE_ORIGIN,
+};
+pub use download::{
+    build_ytdlp_download_args, parse_ytdlp_progress_line, reveal_in_finder, DownloadManager,
+    DownloadProgressUpdate,
+};
+pub use innertube::{
+    canonical_16_9_thumbnail, extract_continuation_token, is_letterboxed_4_3_thumbnail,
+    is_valid_video_id, parse_duration_text, parse_view_count, parse_youtube_url,
+    select_best_16_9_thumbnail, upgrade_thumbnail_url, InnerTubeClient, PagedFeed,
+    ParsedYouTubeUrl,
+};
+pub use local::{
+    is_audio_file, is_supported_media_file, is_video_file, local_item_from_path_fallback,
+    parse_filename_metadata, probe_local_file, scan_directory,
+};
+pub use lyrics::{
+    clean_artist_name, clean_track_title, duration_matches_guard, parse_lrc, parse_webvtt,
+    parse_youtube_json3, rank_caption_tracks, split_artist_title, LyricsClient,
+    LRCLIB_MAX_DURATION_DRIFT_SEC,
+};
+pub use sponsorblock::{
+    build_skip_segments_url, parse_sponsorblock_response, sha256_prefix_4, SponsorBlockClient,
+};
+pub use sync::{
+    filter_inbox_items, is_youtube_short, merge_guide_and_channel_subscriptions,
+    parse_account_subscriptions_json, parse_guide_subscriptions_json, parse_radio_next_json,
+    parse_remote_playlists_json, AccountSyncClient, InboxItem, RemotePlaylist,
+};
+pub use text::{decode_html_entities, sanitize_display_text};
+pub use ytdlp::{
+    build_resolve_attempt_plan, find_ffmpeg_binary, find_ffprobe_binary, find_ytdlp_binary,
+    format_ytdlp_error, parse_ytdlp_info_json, parse_ytdlp_info_json_with_max_height,
+    should_retry_ytdlp_error, CaptionTrack, ResolvedMedia, YtDlpAttempt, YtDlpResolver,
+};
+
+const STREAM_CACHE_TTL: Duration = Duration::from_secs(3 * 3600);
+
+#[derive(Clone)]
+struct CachedStream {
+    resolved: ResolvedMedia,
+    fetched_at: Instant,
+}
+
+/// Unified, cheaply cloneable facade for Zeflux's YouTube, YouTube Music, SponsorBlock,
+/// LRCLIB synced lyrics, and local media discovery pipelines.
+#[derive(Clone)]
+pub struct ZefluxYt {
+    innertube: InnerTubeClient,
+    ytdlp: YtDlpResolver,
+    sponsorblock: SponsorBlockClient,
+    lyrics: LyricsClient,
+    sync: AccountSyncClient,
+    auth: Arc<RwLock<Option<AuthManager>>>,
+    stream_cache: Arc<RwLock<HashMap<String, CachedStream>>>,
+}
+
+impl Default for ZefluxYt {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ZefluxYt {
+    pub fn new() -> Self {
+        let shared_http = Client::builder()
+            .user_agent(
+                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            )
+            .timeout(Duration::from_secs(12))
+            .build()
+            .unwrap_or_else(|_| Client::new());
+
+        let ytdlp = YtDlpResolver::new();
+        Self {
+            innertube: InnerTubeClient::with_components(shared_http.clone(), ytdlp.clone()),
+            ytdlp,
+            sponsorblock: SponsorBlockClient::with_client(shared_http.clone()),
+            lyrics: LyricsClient::with_client(shared_http.clone()),
+            sync: AccountSyncClient::new(shared_http),
+            auth: Arc::new(RwLock::new(None)),
+            stream_cache: Arc::new(RwLock::new(HashMap::new())),
+        }
+    }
+
+    /// Create a `ZefluxYt` wired to an `AuthManager` for personalized feeds, Premium stream
+    /// bitrate unlock, Two-Way Sync, Auto-Radio, and Smart Subscription Inbox.
+    pub fn with_auth(auth: AuthManager) -> Self {
+        let client = Self::new();
+        client.set_auth(auth);
+        client
+    }
+
+    /// Attach or replace the active `AuthManager` (visible immediately across all clones).
+    pub fn set_auth(&self, auth: AuthManager) {
+        *self.auth.write() = Some(auth);
+        self.stream_cache.write().clear();
+    }
+
+    /// Return the attached `AuthManager`, if configured.
+    pub fn auth(&self) -> Option<AuthManager> {
+        self.auth.read().clone()
+    }
+
+    pub fn innertube(&self) -> &InnerTubeClient {
+        &self.innertube
+    }
+
+    pub fn ytdlp(&self) -> &YtDlpResolver {
+        &self.ytdlp
+    }
+
+    pub fn sponsorblock(&self) -> &SponsorBlockClient {
+        &self.sponsorblock
+    }
+
+    pub fn lyrics(&self) -> &LyricsClient {
+        &self.lyrics
+    }
+
+    pub fn sync_client(&self) -> &AccountSyncClient {
+        &self.sync
+    }
+
+    fn auth_headers(&self, origin: &str) -> HeaderMap {
+        self.auth
+            .read()
+            .as_ref()
+            .map(|a| a.auth_headers_for_origin(origin))
+            .unwrap_or_default()
+    }
+
+    /// Real-time YouTube or YouTube Music search (injects auth headers when signed in & not Incognito).
+    pub async fn search(&self, query: &str, music_only: bool) -> Result<Vec<MediaItem>> {
+        let origin = if music_only {
+            YOUTUBE_MUSIC_ORIGIN
+        } else {
+            YOUTUBE_ORIGIN
+        };
+        let headers = self.auth_headers(origin);
+        self.innertube
+            .search_with_headers(query, music_only, &headers)
+            .await
+    }
+
+    /// Paginated real-time YouTube or YouTube Music search for Infinite Scroll.
+    pub async fn search_paged(
+        &self,
+        query: &str,
+        music_only: bool,
+        continuation: Option<&str>,
+    ) -> Result<PagedFeed> {
+        let origin = if music_only {
+            YOUTUBE_MUSIC_ORIGIN
+        } else {
+            YOUTUBE_ORIGIN
+        };
+        let headers = self.auth_headers(origin);
+        self.innertube
+            .search_paged_with_headers(query, music_only, continuation, &headers)
+            .await
+    }
+
+    /// Fetch the live Watch Home video feed (personalized `FEwhat_to_watch` when signed in & not Incognito).
+    pub async fn fetch_watch_feed(&self) -> Result<Vec<MediaItem>> {
+        let headers = self.auth_headers(YOUTUBE_ORIGIN);
+        self.innertube.fetch_watch_feed_with_headers(&headers).await
+    }
+
+    /// Paginated Watch Home feed for Infinite Scroll (supports InnerTube continuation + discovery fallback).
+    pub async fn fetch_watch_feed_paged(&self, continuation: Option<&str>) -> Result<PagedFeed> {
+        let headers = self.auth_headers(YOUTUBE_ORIGIN);
+        self.innertube
+            .fetch_watch_feed_paged_with_headers(continuation, &headers)
+            .await
+    }
+
+    /// Fetch the live Listen Home music feed (personalized `FEmusic_home` Supermix/Quick Picks when signed in & not Incognito).
+    pub async fn fetch_listen_feed(&self) -> Result<Vec<MediaItem>> {
+        let headers = self.auth_headers(YOUTUBE_MUSIC_ORIGIN);
+        self.innertube
+            .fetch_listen_feed_with_headers(&headers)
+            .await
+    }
+
+    /// Paginated Listen Home feed for Infinite Scroll (`WEB_REMIX` continuation + music discovery fallback).
+    pub async fn fetch_listen_feed_paged(&self, continuation: Option<&str>) -> Result<PagedFeed> {
+        let headers = self.auth_headers(YOUTUBE_MUSIC_ORIGIN);
+        self.innertube
+            .fetch_listen_feed_paged_with_headers(continuation, &headers)
+            .await
+    }
+
+    /// Fetch paginated videos for a real YouTube channel (`browseId: UC...` Videos tab
+    /// with continuation support, falling back cleanly to channel-name search).
+    /// Automatically backfills `channel_avatar_url` from the channel header or stored subscription.
+    pub async fn fetch_channel_videos_paged(
+        &self,
+        channel_id: &str,
+        channel_name: &str,
+        continuation: Option<&str>,
+    ) -> Result<PagedFeed> {
+        let headers = self.auth_headers(YOUTUBE_ORIGIN);
+        let mut page = self
+            .innertube
+            .fetch_channel_videos_paged_with_headers(channel_id, channel_name, continuation, &headers)
+            .await?;
+
+        // Backfill missing channel_avatar_url from local subscription record if available.
+        let sub_avatar = self
+            .auth
+            .read()
+            .as_ref()
+            .and_then(|a| a.store().list_subscriptions().ok())
+            .and_then(|subs| {
+                subs.into_iter()
+                    .find(|s| s.channel_id == channel_id)
+                    .and_then(|s| s.avatar_url)
+            });
+        if let Some(av) = sub_avatar {
+            for item in &mut page.items {
+                if item.channel_avatar_url.is_none() {
+                    item.channel_avatar_url = Some(av.clone());
+                }
+            }
+        }
+        Ok(page)
+    }
+
+    /// Resolve a YouTube video ID or URL into adaptive audio/video streams, chapters, and metadata.
+    /// Automatically uses transient `0600` account cookies when signed in & not Incognito (Premium unlock)
+    /// and honors `AppSettings.preferred_video_quality` if available.
+    pub async fn resolve_stream(&self, video_id_or_url: &str) -> Result<ResolvedMedia> {
+        let max_height = self
+            .auth
+            .read()
+            .as_ref()
+            .and_then(|a| a.store().load_app_settings().ok())
+            .map(|s| s.preferred_video_quality.max_height());
+        self.resolve_stream_inner(video_id_or_url, max_height).await
+    }
+
+    /// Resolve a YouTube stream with an explicit `VideoQuality` preference (`Hd720p`/`Auto1080p`/`Max4k`).
+    pub async fn resolve_stream_with_quality(
+        &self,
+        video_id_or_url: &str,
+        quality: VideoQuality,
+    ) -> Result<ResolvedMedia> {
+        self.resolve_stream_inner(video_id_or_url, Some(quality.max_height()))
+            .await
+    }
+
+    async fn resolve_stream_inner(
+        &self,
+        video_id_or_url: &str,
+        max_video_height: Option<u32>,
+    ) -> Result<ResolvedMedia> {
+        let base_id = parse_youtube_url(video_id_or_url)
+            .and_then(|p| p.video_id)
+            .unwrap_or_else(|| video_id_or_url.trim().to_string());
+        let auth_mgr = self.auth.read().clone();
+        let is_auth_active = auth_mgr
+            .as_ref()
+            .is_some_and(|a| !a.is_incognito() && a.active_secrets().is_some());
+        let cache_key = format!(
+            "{base_id}:h={}:auth={}",
+            max_video_height.unwrap_or(1080),
+            is_auth_active
+        );
+
+        if let Some(hit) = self.get_cached_stream(&cache_key) {
+            return Ok(hit);
+        }
+
+        // Materialize transient 0600 temp cookies for yt-dlp (wiped immediately on drop!).
+        // Non-Premium accounts try fast cookie-free default first (avoiding YouTube's
+        // "The page needs to be reloaded." cookie PO-token rejection on public videos) and
+        // automatically fall back to cookies for age-gated/private videos.
+        // Premium accounts try cookies first for 256k AAC / Enhanced Bitrate and fall back
+        // seamlessly to cookie-free if YouTube rejects the cookie session.
+        let is_premium = auth_mgr
+            .as_ref()
+            .filter(|a| !a.is_incognito())
+            .and_then(|a| a.active_account())
+            .is_some_and(|acct| acct.is_premium);
+        let temp_cookies = auth_mgr
+            .as_ref()
+            .and_then(|a| a.materialize_temp_cookies_for_ytdlp());
+        let cookies_path = temp_cookies.as_ref().map(|c| c.path());
+
+        let resolved = self
+            .ytdlp
+            .resolve_stream_with_policy(
+                video_id_or_url,
+                cookies_path,
+                is_premium,
+                max_video_height,
+            )
+            .await?;
+        drop(temp_cookies);
+
+        self.put_cached_stream(cache_key, resolved.clone());
+        Ok(resolved)
+    }
+
+    /// Fetch a curated YouTube Music Auto-Mix / Start Radio queue (`RDAMVM<video_id>`).
+    pub async fn fetch_radio_queue(
+        &self,
+        video_id: &str,
+        limit: usize,
+    ) -> Result<Vec<MediaItem>> {
+        let auth_mgr = self.auth.read().clone();
+        self.sync
+            .fetch_radio_queue(video_id, limit, auth_mgr.as_ref())
+            .await
+    }
+
+    /// Fetch Smart Subscription Inbox uploads (`FEsubscriptions`) with Shorts filtering and seen state.
+    pub async fn fetch_subscription_inbox(&self, filter_shorts: bool) -> Result<Vec<InboxItem>> {
+        let Some(auth) = self.auth.read().clone() else {
+            return Ok(Vec::new());
+        };
+        self.sync
+            .fetch_subscription_inbox(&auth, filter_shorts)
+            .await
+    }
+
+    /// Paginated Smart Subscription Inbox (`FEsubscriptions` continuation) for Infinite Scroll.
+    pub async fn fetch_subscription_inbox_paged(
+        &self,
+        filter_shorts: bool,
+        continuation: Option<&str>,
+    ) -> Result<(Vec<InboxItem>, Option<String>)> {
+        let Some(auth) = self.auth.read().clone() else {
+            return Ok((Vec::new(), None));
+        };
+        self.sync
+            .fetch_subscription_inbox_paged(&auth, filter_shorts, continuation)
+            .await
+    }
+
+    /// Mark a video as seen inside the active account's Smart Subscription Inbox.
+    pub fn mark_inbox_seen(&self, video_id: &str) -> Result<()> {
+        if let Some(auth) = self.auth.read().clone() {
+            if let Some(acct) = auth.active_account() {
+                auth.store().mark_inbox_seen(&acct.id, video_id)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Fetch the signed-in user's YouTube Watch Later playlist (`VLWL`).
+    pub async fn fetch_watch_later(&self) -> Result<Vec<MediaItem>> {
+        let Some(auth) = self.auth.read().clone() else {
+            return Ok(Vec::new());
+        };
+        self.sync.fetch_watch_later(&auth).await
+    }
+
+    /// Fetch the signed-in user's YouTube Music Liked Songs (`VLLM`).
+    pub async fn fetch_liked_music(&self) -> Result<Vec<MediaItem>> {
+        let Some(auth) = self.auth.read().clone() else {
+            return Ok(Vec::new());
+        };
+        self.sync.fetch_liked_music(&auth).await
+    }
+
+    /// Fetch the signed-in user's YouTube & YouTube Music playlists.
+    pub async fn fetch_user_playlists(&self) -> Result<Vec<RemotePlaylist>> {
+        let Some(auth) = self.auth.read().clone() else {
+            return Ok(Vec::new());
+        };
+        self.sync.fetch_user_playlists(&auth).await
+    }
+
+    /// Fetch the signed-in user's YouTube channel subscriptions.
+    pub async fn fetch_account_subscriptions(&self) -> Result<Vec<ChannelSubscription>> {
+        let Some(auth) = self.auth.read().clone() else {
+            return Ok(Vec::new());
+        };
+        self.sync.fetch_account_subscriptions(&auth).await
+    }
+
+    /// Two-way Like / Remove Like sync (no-op when Incognito or signed out).
+    pub async fn set_like_status(&self, video_id: &str, liked: bool) -> Result<bool> {
+        let Some(auth) = self.auth.read().clone() else {
+            return Ok(false);
+        };
+        self.sync.set_like_status(&auth, video_id, liked).await
+    }
+
+    /// Two-way Subscribe / Unsubscribe sync (no-op when Incognito or signed out).
+    pub async fn set_subscription(&self, channel_id: &str, subscribed: bool) -> Result<bool> {
+        let Some(auth) = self.auth.read().clone() else {
+            return Ok(false);
+        };
+        self.sync
+            .set_subscription(&auth, channel_id, subscribed)
+            .await
+    }
+
+    /// Two-way Add to YouTube Playlist sync (no-op when Incognito or signed out).
+    pub async fn add_to_youtube_playlist(
+        &self,
+        playlist_id: &str,
+        video_id: &str,
+    ) -> Result<bool> {
+        let Some(auth) = self.auth.read().clone() else {
+            return Ok(false);
+        };
+        self.sync
+            .add_to_youtube_playlist(&auth, playlist_id, video_id)
+            .await
+    }
+
+    /// Cross-Device Resume watchtime report (no-op when Incognito, signed out, or history sync disabled).
+    pub async fn report_playback_progress(
+        &self,
+        video_id: &str,
+        position_sec: f64,
+        duration_sec: f64,
+    ) -> Result<bool> {
+        let Some(auth) = self.auth.read().clone() else {
+            return Ok(false);
+        };
+        self.sync
+            .report_playback_progress(&auth, video_id, position_sec, duration_sec)
+            .await
+    }
+
+    /// Resolve a YouTube playlist URL into `Vec<MediaItem>`.
+    pub async fn resolve_playlist(
+        &self,
+        playlist_url: &str,
+        max_items: usize,
+        is_music: bool,
+    ) -> Result<Vec<MediaItem>> {
+        self.ytdlp
+            .resolve_playlist(playlist_url, max_items, is_music)
+            .await
+    }
+
+    /// Resolve playable stream formats and chapters for any `MediaItem` (YouTube or LocalFile).
+    pub async fn resolve_media_item(&self, item: &MediaItem) -> Result<MediaItem> {
+        match &item.source {
+            MediaSource::YouTube(video_id) => {
+                let mut resolved = self.resolve_stream(video_id).await?.item;
+                if item.is_music {
+                    resolved.is_music = true;
+                }
+                if resolved.thumbnail_url.is_none() {
+                    resolved.thumbnail_url = item.thumbnail_url.clone();
+                }
+                Ok(resolved)
+            }
+            MediaSource::LocalFile(path) => probe_local_file(path).await,
+        }
+    }
+
+    /// Fetch privacy-preserving SponsorBlock skip segments (empty Vec on 404/offline).
+    pub async fn fetch_sponsor_segments(&self, video_id: &str) -> Vec<SponsorSegment> {
+        self.sponsorblock.fetch_segments(video_id).await
+    }
+
+    /// Fetch synced LRC lyrics from LRCLIB (empty Vec if unavailable/offline).
+    pub async fn fetch_lyrics(
+        &self,
+        title: &str,
+        artist: &str,
+        duration_sec: Option<f64>,
+    ) -> Vec<LyricLine> {
+        self.lyrics
+            .fetch_synced_lyrics(title, artist, duration_sec)
+            .await
+    }
+
+    /// Fetch synced lyrics for a `MediaItem`:
+    /// 1. Tries LRCLIB with strict `±12s` duration matching (prevents wrong-duration mismatches on mashups/remixes).
+    /// 2. Falls back automatically to YouTube's native timed captions (`subtitles` / `automatic_captions`
+    ///    `json3`/`vtt` already extracted during `resolve_stream`) when LRCLIB has no accurate match!
+    pub async fn fetch_lyrics_for_item(&self, item: &MediaItem) -> Vec<LyricLine> {
+        let dur = (item.duration_sec > 0.0).then_some(item.duration_sec);
+        let lrclib_lines = self.fetch_lyrics(&item.title, &item.channel, dur).await;
+        if !lrclib_lines.is_empty() {
+            return lrclib_lines;
+        }
+
+        if let Some(video_id) = item.source.youtube_id() {
+            return self.fetch_youtube_captions(video_id, &item.title).await;
+        }
+
+        Vec::new()
+    }
+
+    /// Fetch YouTube native timed captions (`subtitles` first, then `automatic_captions`)
+    /// using cached `resolve_stream` caption tracks (0ms lookup) or resolving on demand.
+    pub async fn fetch_youtube_captions(
+        &self,
+        video_id: &str,
+        title_hint: &str,
+    ) -> Vec<LyricLine> {
+        let cached_tracks = self.get_cached_captions_for_video(video_id);
+        let tracks = match cached_tracks {
+            Some(t) => t,
+            None => match self.resolve_stream(video_id).await {
+                Ok(resolved) => resolved.caption_tracks,
+                Err(_) => return Vec::new(),
+            },
+        };
+        if tracks.is_empty() {
+            return Vec::new();
+        }
+        self.lyrics.fetch_youtube_captions(&tracks, title_hint).await
+    }
+
+    fn get_cached_captions_for_video(&self, video_id: &str) -> Option<Vec<CaptionTrack>> {
+        let guard = self.stream_cache.read();
+        let prefix = format!("{video_id}:");
+        guard
+            .iter()
+            .find(|(k, v)| k.starts_with(&prefix) && v.fetched_at.elapsed() < STREAM_CACHE_TTL)
+            .map(|(_, v)| v.resolved.caption_tracks.clone())
+    }
+
+    /// Probe a single local audio/video file into a `MediaItem`.
+    pub async fn scan_local_file(&self, path: impl AsRef<Path>) -> Result<MediaItem> {
+        probe_local_file(path).await
+    }
+
+    /// Scan a local directory for audio/video media files.
+    pub async fn scan_local_directory(
+        &self,
+        dir: impl AsRef<Path>,
+        recursive: bool,
+    ) -> Result<Vec<MediaItem>> {
+        scan_directory(dir, recursive).await
+    }
+
+    /// Clear cached stream URLs for a video (e.g. if a stream returns HTTP 403 or quality changes).
+    pub fn invalidate_stream_cache(&self, video_id: &str) {
+        self.stream_cache
+            .write()
+            .retain(|k, _| !k.starts_with(video_id));
+    }
+
+    fn get_cached_stream(&self, key: &str) -> Option<ResolvedMedia> {
+        let guard = self.stream_cache.read();
+        let entry = guard.get(key)?;
+        if entry.fetched_at.elapsed() < STREAM_CACHE_TTL {
+            Some(entry.resolved.clone())
+        } else {
+            None
+        }
+    }
+
+    fn put_cached_stream(&self, key: String, resolved: ResolvedMedia) {
+        let mut guard = self.stream_cache.write();
+        if guard.len() > 128 {
+            guard.retain(|_, v| v.fetched_at.elapsed() < STREAM_CACHE_TTL);
+        }
+        guard.insert(
+            key,
+            CachedStream {
+                resolved,
+                fetched_at: Instant::now(),
+            },
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn scan_local_directory_finds_media_and_ignores_other_files() {
+        let dir = std::env::temp_dir().join(format!("zeflux-yt-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let audio_file = dir.join("01 - Bonobo - Kerala.flac");
+        let video_file = dir.join("Studio Film.mp4");
+        let ignored_file = dir.join("notes.txt");
+        let hidden_file = dir.join(".hidden.mp3");
+
+        std::fs::write(&audio_file, b"not-real-flac").unwrap();
+        std::fs::write(&video_file, b"not-real-mp4").unwrap();
+        std::fs::write(&ignored_file, b"hello").unwrap();
+        std::fs::write(&hidden_file, b"hidden").unwrap();
+
+        let yt = ZefluxYt::new();
+        let items = yt.scan_local_directory(&dir, false).await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(items.len(), 2);
+        let kerala = items.iter().find(|i| i.title == "Kerala").expect("Kerala expected");
+        assert_eq!(kerala.channel, "Bonobo");
+        assert!(kerala.is_music);
+        assert!(kerala.source.is_local());
+
+        let film = items
+            .iter()
+            .find(|i| i.title == "Studio Film")
+            .expect("Studio Film expected");
+        assert!(!film.is_music);
+        assert!(film.video_stream.is_some());
+    }
+
+    #[tokio::test]
+    #[ignore = "live network integration smoke test"]
+    async fn live_end_to_end_feeds_search_resolve_lyrics_sponsorblock() {
+        let yt = ZefluxYt::new();
+
+        let watch = yt.fetch_watch_feed().await.expect("watch feed");
+        assert!(!watch.is_empty(), "watch feed should not be empty");
+        println!(
+            "Watch feed: {} items (first: '{}' by '{}' [{}s])",
+            watch.len(),
+            watch[0].title,
+            watch[0].channel,
+            watch[0].duration_sec
+        );
+
+        let listen = yt.fetch_listen_feed().await.expect("listen feed");
+        assert!(!listen.is_empty(), "listen feed should not be empty");
+        println!(
+            "Listen feed: {} items (first: '{}' by '{}')",
+            listen.len(),
+            listen[0].title,
+            listen[0].channel
+        );
+
+        let music_search = yt.search("Nils Frahm Says", true).await.expect("music search");
+        assert!(!music_search.is_empty(), "music search should return items");
+
+        let resolved = yt
+            .resolve_stream(&watch[0].id)
+            .await
+            .expect("resolve stream");
+        assert!(resolved.audio_stream.is_some(), "expected audio stream");
+        let vstream = resolved.video_stream.as_ref().expect("expected video stream");
+        println!(
+            "Resolved '{}': audio={:?}, video={:?} ({}), thumb={:?}, chapters={}",
+            resolved.item.title,
+            resolved.audio_stream.as_ref().map(|s| s.badge_label()),
+            Some(vstream.badge_label()),
+            vstream.codec,
+            resolved.item.thumbnail_url,
+            resolved.chapters.len()
+        );
+
+        // Verify ffmpeg VideoToolbox decodes 1 full BGRA frame directly from the resolved video_stream.url.
+        let ff_out = tokio::process::Command::new(find_ffmpeg_binary())
+            .args([
+                "-hwaccel",
+                "videotoolbox",
+                "-nostdin",
+                "-loglevel",
+                "error",
+                "-i",
+                &vstream.url,
+                "-an",
+                "-frames:v",
+                "1",
+                "-vf",
+                "scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2",
+                "-pix_fmt",
+                "bgra",
+                "-f",
+                "rawvideo",
+                "pipe:1",
+            ])
+            .output()
+            .await
+            .expect("spawn ffmpeg probe");
+        assert!(
+            ff_out.status.success(),
+            "ffmpeg probe failed: {}",
+            String::from_utf8_lossy(&ff_out.stderr)
+        );
+        assert_eq!(
+            ff_out.stdout.len(),
+            1280 * 720 * 4,
+            "expected 1 exact 1280x720 BGRA frame from resolved video stream"
+        );
+        println!("ffmpeg VideoToolbox 1-frame probe OK ({} bytes)", ff_out.stdout.len());
+
+        let segments = yt.fetch_sponsor_segments(&watch[0].id).await;
+        println!("SponsorBlock segments: {}", segments.len());
+
+        let lyrics = yt
+            .fetch_lyrics("Never Gonna Give You Up", "Rick Astley", Some(213.0))
+            .await;
+        assert!(!lyrics.is_empty(), "expected synced lyrics from LRCLIB");
+        println!("LRCLIB synced lines: {} (first: {:?})", lyrics.len(), lyrics[0]);
+
+        let radio = yt.fetch_radio_queue("luXZuPTJ3f8", 10).await.expect("radio queue");
+        assert!(!radio.is_empty(), "expected live YT Music radio tracks");
+        println!(
+            "Auto-Radio queue: {} tracks (next: '{}' by '{}')",
+            radio.len(),
+            radio[0].title,
+            radio[0].channel
+        );
+
+        // Verify live Infinite Scroll continuation pagination across Watch, Listen & Search.
+        let watch_p1 = yt.fetch_watch_feed_paged(None).await.expect("watch p1");
+        assert!(!watch_p1.items.is_empty());
+        assert!(watch_p1.continuation.is_some(), "expected watch continuation");
+        let watch_p2 = yt
+            .fetch_watch_feed_paged(watch_p1.continuation.as_deref())
+            .await
+            .expect("watch p2");
+        assert!(!watch_p2.items.is_empty(), "expected watch page 2 items");
+        println!(
+            "Watch paged: p1={}, p2={}, has_next={}",
+            watch_p1.items.len(),
+            watch_p2.items.len(),
+            watch_p2.continuation.is_some()
+        );
+
+        let listen_p1 = yt.fetch_listen_feed_paged(None).await.expect("listen p1");
+        assert!(!listen_p1.items.is_empty());
+        assert!(listen_p1.continuation.is_some(), "expected listen continuation");
+        let listen_p2 = yt
+            .fetch_listen_feed_paged(listen_p1.continuation.as_deref())
+            .await
+            .expect("listen p2");
+        assert!(!listen_p2.items.is_empty(), "expected listen page 2 items");
+        println!(
+            "Listen paged: p1={}, p2={}, has_next={}",
+            listen_p1.items.len(),
+            listen_p2.items.len(),
+            listen_p2.continuation.is_some()
+        );
+
+        let search_p1 = yt
+            .search_paged("cinematic documentary 4k", false, None)
+            .await
+            .expect("search p1");
+        assert!(!search_p1.items.is_empty());
+        assert!(search_p1.continuation.is_some(), "expected search continuation");
+        let search_p2 = yt
+            .search_paged("cinematic documentary 4k", false, search_p1.continuation.as_deref())
+            .await
+            .expect("search p2");
+        assert!(!search_p2.items.is_empty(), "expected search page 2 items");
+        println!(
+            "Search paged: p1={}, p2={}, has_next={}",
+            search_p1.items.len(),
+            search_p2.items.len(),
+            search_p2.continuation.is_some()
+        );
+
+        // Verify live Edge browser cookie sign-in into isolated in-memory store/keychain (no PII printed)
+        // and clean error message for missing Firefox profile.
+        let auth = AuthManager::in_memory().unwrap();
+        let edge_res = auth.sign_in_from_browser(zeflux_core::BrowserKind::Edge).await;
+        assert!(edge_res.is_ok(), "Edge sign-in failed: {:?}", edge_res.err());
+        let profile = edge_res.unwrap();
+        println!(
+            "Edge sign-in OK: has_display_name={}, has_handle={}, has_avatar={}, is_premium={}",
+            !profile.display_name.is_empty(),
+            profile.handle.is_some(),
+            profile.avatar_url.is_some(),
+            profile.is_premium
+        );
+
+        let ff_err = auth
+            .sign_in_from_browser(zeflux_core::BrowserKind::Firefox)
+            .await
+            .expect_err("Firefox should report missing profile")
+            .to_string();
+        assert!(!ff_err.contains("zeflux-ck-"), "raw temp path leaked: {ff_err}");
+        println!("Missing browser error (sanitized): {ff_err}");
+
+        // Verify live resolution of `jPjQJYKhhk4` BOTH via signed-in `ZefluxYt::with_auth(auth)`
+        // AND forcing cookies-first (`resolve_stream_with_options`) to prove the automatic fallback
+        // recovers cleanly from YouTube's "The page needs to be reloaded." error!
+        let auth_yt = ZefluxYt::with_auth(auth.clone());
+
+        // Verify REAL personalized Watch & Listen feeds (using lockupViewModel + full SAPISID auth)
+        // and confirm Watch Home does NOT fall back to anonymous 4K wildlife videos!
+        let auth_watch = auth_yt
+            .fetch_watch_feed_paged(None)
+            .await
+            .expect("authenticated watch feed");
+        assert!(
+            !auth_watch.items.is_empty(),
+            "authenticated Watch Home must return real personalized videos"
+        );
+        assert!(
+            auth_watch
+                .continuation
+                .as_deref()
+                .is_some_and(|c| c.starts_with("browse:")),
+            "authenticated Watch Home should return real browse continuation, got {:?}",
+            auth_watch.continuation
+        );
+        println!(
+            "Authenticated Watch Home OK: {} personalized videos, has_browse_cont=true",
+            auth_watch.items.len()
+        );
+
+        let auth_listen = auth_yt
+            .fetch_listen_feed_paged(None)
+            .await
+            .expect("authenticated listen feed");
+        assert!(
+            !auth_listen.items.is_empty(),
+            "authenticated Listen Home must return real personalized music items"
+        );
+        println!(
+            "Authenticated Listen Home OK: {} personalized music items, has_next={}",
+            auth_listen.items.len(),
+            auth_listen.continuation.is_some()
+        );
+
+        let auth_inbox = auth_yt
+            .fetch_subscription_inbox_paged(true, None)
+            .await
+            .expect("authenticated subscription inbox");
+        assert!(
+            !auth_inbox.0.is_empty(),
+            "authenticated Smart Subscription Inbox must return real subscribed uploads"
+        );
+        println!(
+            "Authenticated Subscription Inbox OK: {} non-Short uploads, has_next={}",
+            auth_inbox.0.len(),
+            auth_inbox.1.is_some()
+        );
+
+        let subs = auth_yt
+            .fetch_account_subscriptions()
+            .await
+            .expect("authenticated account subscriptions");
+        assert!(!subs.is_empty(), "expected real subscribed channels");
+        let with_https_avatar = subs
+            .iter()
+            .filter(|s| {
+                s.avatar_url
+                    .as_deref()
+                    .is_some_and(|u| u.starts_with("https://"))
+            })
+            .count();
+        let unread_count = subs.iter().filter(|s| s.unread).count();
+        assert_eq!(
+            with_https_avatar,
+            subs.len(),
+            "every subscription avatar should normalize to https://"
+        );
+        if unread_count > 0 {
+            assert!(subs[0].unread, "unread/active channels must sort first");
+        }
+        println!(
+            "Authenticated Subscriptions OK: total={}, https_avatars={}, unread_first={}",
+            subs.len(),
+            with_https_avatar,
+            unread_count
+        );
+
+        // Verify real Channel Videos page + continuation on BBC Earth (`UCwmZiChSryoWQCZMIQezgTg`).
+        let ch_p1 = auth_yt
+            .fetch_channel_videos_paged("UCwmZiChSryoWQCZMIQezgTg", "BBC Earth", None)
+            .await
+            .expect("channel videos page 1");
+        assert!(!ch_p1.items.is_empty(), "expected real channel videos");
+        assert_eq!(ch_p1.items[0].channel, "BBC Earth");
+        assert!(ch_p1.continuation.is_some(), "expected channel continuation");
+        let ch_p2 = auth_yt
+            .fetch_channel_videos_paged(
+                "UCwmZiChSryoWQCZMIQezgTg",
+                "BBC Earth",
+                ch_p1.continuation.as_deref(),
+            )
+            .await
+            .expect("channel videos page 2");
+        assert!(!ch_p2.items.is_empty(), "expected channel page 2 videos");
+        println!(
+            "Channel Videos Paged OK: p1={}, p2={}, first_channel='{}', has_next={}",
+            ch_p1.items.len(),
+            ch_p2.items.len(),
+            ch_p1.items[0].channel,
+            ch_p2.continuation.is_some()
+        );
+
+        let resolved_signed_in = auth_yt
+            .resolve_stream("jPjQJYKhhk4")
+            .await
+            .expect("signed-in jPjQJYKhhk4 resolve");
+        assert!(resolved_signed_in.audio_stream.is_some());
+        assert!(resolved_signed_in.video_stream.is_some());
+        println!(
+            "jPjQJYKhhk4 signed-in OK: title='{}', audio={:?}, video={:?}",
+            resolved_signed_in.item.title,
+            resolved_signed_in.audio_stream.as_ref().map(|s| s.badge_label()),
+            resolved_signed_in.video_stream.as_ref().map(|s| s.badge_label()),
+        );
+
+        let ck = auth.materialize_temp_cookies_for_ytdlp().expect("edge cookies");
+        let resolved_cookies_first = auth_yt
+            .ytdlp()
+            .resolve_stream_with_options("jPjQJYKhhk4", Some(ck.path()), Some(1080))
+            .await
+            .expect("cookies-first fallback on jPjQJYKhhk4 must recover cleanly");
+        assert!(resolved_cookies_first.audio_stream.is_some());
+        assert!(resolved_cookies_first.video_stream.is_some());
+        println!("jPjQJYKhhk4 cookies-first fallback recovery OK");
+    }
+}

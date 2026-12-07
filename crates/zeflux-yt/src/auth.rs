@@ -1,0 +1,1518 @@
+use crate::text::sanitize_display_text;
+use crate::ytdlp::find_ytdlp_binary;
+use anyhow::{anyhow, bail, Context, Result};
+use chrono::Utc;
+use parking_lot::RwLock;
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue, AUTHORIZATION, COOKIE};
+use reqwest::Client;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::process::Command;
+use tracing::{debug, warn};
+use uuid::Uuid;
+use zeflux_core::{AccountProfile, AuthMethod, AuthSecrets, BrowserKind, KeychainStore, ZefluxStore};
+
+pub const YOUTUBE_ORIGIN: &str = "https://www.youtube.com";
+pub const YOUTUBE_MUSIC_ORIGIN: &str = "https://music.youtube.com";
+const ACCOUNT_MENU_URL: &str =
+    "https://www.youtube.com/youtubei/v1/account/account_menu?prettyPrint=false";
+const OAUTH_DEVICE_CODE_URL: &str = "https://oauth2.googleapis.com/device/code";
+const OAUTH_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
+const DEFAULT_OAUTH_SCOPE: &str = "https://www.googleapis.com/auth/youtube";
+const USER_AGENT: &str =
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+/// Pure-Rust FIPS 180-4 / RFC 3174 SHA-1 returning 40 lowercase hex characters.
+/// Used solely for YouTube InnerTube `SAPISIDHASH` authorization headers.
+pub fn sha1_hex(data: &[u8]) -> String {
+    let mut h0: u32 = 0x6745_2301;
+    let mut h1: u32 = 0xEFCD_AB89;
+    let mut h2: u32 = 0x98BA_DCFE;
+    let mut h3: u32 = 0x1032_5476;
+    let mut h4: u32 = 0xC3D2_E1F0;
+
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut msg = Vec::with_capacity((data.len() + 9 + 63) & !63);
+    msg.extend_from_slice(data);
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0x00);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+
+    let mut w = [0u32; 80];
+    for chunk in msg.chunks_exact(64) {
+        for (i, word) in chunk.chunks_exact(4).enumerate() {
+            w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+
+        let (mut a, mut b, mut c, mut d, mut e) = (h0, h1, h2, h3, h4);
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999),
+                20..=39 => (b ^ c ^ d, 0x6ED9_EBA1),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC),
+                _ => (b ^ c ^ d, 0xCA62_C1D6),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+
+        h0 = h0.wrapping_add(a);
+        h1 = h1.wrapping_add(b);
+        h2 = h2.wrapping_add(c);
+        h3 = h3.wrapping_add(d);
+        h4 = h4.wrapping_add(e);
+    }
+
+    format!("{h0:08x}{h1:08x}{h2:08x}{h3:08x}{h4:08x}")
+}
+
+/// Build the YouTube InnerTube `SAPISIDHASH` authorization value:
+/// `SAPISIDHASH <unix_ts>_<sha1("<unix_ts> <sapisid> <origin>")>`.
+pub fn build_sapisidhash(sapisid: &str, origin: &str, timestamp_sec: i64) -> String {
+    build_scheme_sapisidhash("SAPISIDHASH", sapisid, origin, timestamp_sec)
+}
+
+fn build_scheme_sapisidhash(
+    scheme: &str,
+    sapisid: &str,
+    origin: &str,
+    timestamp_sec: i64,
+) -> String {
+    let payload = format!("{timestamp_sec} {sapisid} {origin}");
+    let digest = sha1_hex(payload.as_bytes());
+    format!("{scheme} {timestamp_sec}_{digest}")
+}
+
+fn extract_cookie_value<'a>(cookie_header: &'a str, target_name: &str) -> Option<&'a str> {
+    cookie_header.split(';').find_map(|pair| {
+        let (name, val) = pair.trim().split_once('=')?;
+        if name.trim() == target_name {
+            let v = val.trim();
+            if !v.is_empty() {
+                return Some(v);
+            }
+        }
+        None
+    })
+}
+
+/// Build the full modern YouTube InnerTube `Authorization` header combining
+/// `SAPISIDHASH`, `SAPISID1PHASH` (`__Secure-1PAPISID`), and `SAPISID3PHASH` (`__Secure-3PAPISID`).
+pub fn build_full_sapisid_authorization(
+    cookie_header: &str,
+    fallback_sapisid: Option<&str>,
+    origin: &str,
+    timestamp_sec: i64,
+) -> Option<String> {
+    let mut parts = Vec::with_capacity(3);
+
+    if let Some(sapisid) = extract_cookie_value(cookie_header, "SAPISID")
+        .or(fallback_sapisid.map(str::trim).filter(|s| !s.is_empty()))
+    {
+        parts.push(build_scheme_sapisidhash(
+            "SAPISIDHASH",
+            sapisid,
+            origin,
+            timestamp_sec,
+        ));
+    }
+    if let Some(p1) = extract_cookie_value(cookie_header, "__Secure-1PAPISID") {
+        parts.push(build_scheme_sapisidhash(
+            "SAPISID1PHASH",
+            p1,
+            origin,
+            timestamp_sec,
+        ));
+    }
+    if let Some(p3) = extract_cookie_value(cookie_header, "__Secure-3PAPISID") {
+        parts.push(build_scheme_sapisidhash(
+            "SAPISID3PHASH",
+            p3,
+            origin,
+            timestamp_sec,
+        ));
+    }
+
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" "))
+    }
+}
+
+/// Build InnerTube authentication headers for a target origin (`https://www.youtube.com` or
+/// `https://music.youtube.com`). Always returns an empty `HeaderMap` when `incognito` is `true`.
+pub fn build_innertube_auth_headers(
+    secrets: &AuthSecrets,
+    origin: &str,
+    incognito: bool,
+) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    if incognito || secrets.is_empty() {
+        return headers;
+    }
+
+    if let Ok(origin_val) = HeaderValue::from_str(origin) {
+        headers.insert(HeaderName::from_static("x-origin"), origin_val);
+    }
+    headers.insert(
+        HeaderName::from_static("x-goog-authuser"),
+        HeaderValue::from_static("0"),
+    );
+    headers.insert(
+        HeaderName::from_static("x-youtube-bootstrap-logged-in"),
+        HeaderValue::from_static("true"),
+    );
+
+    if let Some(cookie_hdr) = secrets
+        .cookie_header
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Ok(val) = HeaderValue::from_str(cookie_hdr) {
+            headers.insert(COOKIE, val);
+        }
+        let ts = Utc::now().timestamp();
+        if let Some(auth_val) = build_full_sapisid_authorization(
+            cookie_hdr,
+            secrets.sapisid.as_deref(),
+            origin,
+            ts,
+        ) {
+            if let Ok(val) = HeaderValue::from_str(&auth_val) {
+                headers.insert(AUTHORIZATION, val);
+            }
+        }
+        return headers;
+    }
+
+    if let Some(token) = secrets
+        .oauth_access_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Ok(val) = HeaderValue::from_str(&format!("Bearer {token}")) {
+            headers.insert(AUTHORIZATION, val);
+        }
+    }
+
+    headers
+}
+
+/// Parsed YouTube/Google cookies extracted from a Netscape `cookies.txt` file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedNetscapeCookies {
+    pub cookie_header: String,
+    pub sapisid: Option<String>,
+    pub filtered_netscape_txt: String,
+    pub cookie_count: usize,
+}
+
+/// Parse a Netscape HTTP Cookie File (`cookies.txt`, including `#HttpOnly_` entries),
+/// extracting YouTube/Google cookies, `SAPISID` / `__Secure-3PAPISID`, and a cleaned Netscape
+/// subset safe for encrypted Keychain storage and transient `yt-dlp --cookies` passes.
+pub fn parse_netscape_cookies_txt(raw: &str) -> Result<ParsedNetscapeCookies> {
+    let now = Utc::now().timestamp();
+    let mut selected: HashMap<String, (u8, String)> = HashMap::new();
+    let mut netscape_lines = vec!["# Netscape HTTP Cookie File".to_string()];
+
+    for raw_line in raw.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let line = if let Some(rest) = trimmed.strip_prefix("#HttpOnly_") {
+            rest
+        } else if trimmed.starts_with('#') {
+            continue;
+        } else {
+            trimmed
+        };
+
+        let parts: Vec<&str> = line.split('\t').collect();
+        if parts.len() < 7 {
+            continue;
+        }
+
+        let domain = parts[0].trim().to_ascii_lowercase();
+        let expires: i64 = parts[4].trim().parse().unwrap_or(0);
+        let name = parts[5].trim();
+        let value = parts[6].trim();
+
+        if name.is_empty() || value.is_empty() {
+            continue;
+        }
+        if expires > 0 && expires < now {
+            continue;
+        }
+
+        let priority = match domain_priority(&domain) {
+            Some(p) => p,
+            None => continue,
+        };
+
+        netscape_lines.push(trimmed.to_string());
+
+        match selected.get(name) {
+            Some((existing_p, _)) if *existing_p >= priority => {}
+            _ => {
+                selected.insert(name.to_string(), (priority, value.to_string()));
+            }
+        }
+    }
+
+    if selected.is_empty() {
+        bail!("no valid YouTube cookies found in cookies file");
+    }
+
+    let sapisid = selected
+        .get("SAPISID")
+        .or_else(|| selected.get("__Secure-3PAPISID"))
+        .or_else(|| selected.get("__Secure-1PAPISID"))
+        .map(|(_, v)| v.clone());
+
+    let mut pairs: Vec<(&String, &String)> =
+        selected.iter().map(|(k, (_, v))| (k, v)).collect();
+    pairs.sort_by(|a, b| a.0.cmp(b.0));
+
+    let cookie_header = pairs
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join("; ");
+
+    Ok(ParsedNetscapeCookies {
+        cookie_header,
+        sapisid,
+        filtered_netscape_txt: netscape_lines.join("\n") + "\n",
+        cookie_count: selected.len(),
+    })
+}
+
+fn domain_priority(domain: &str) -> Option<u8> {
+    if domain == "music.youtube.com" || domain == ".music.youtube.com" {
+        Some(4)
+    } else if domain == "www.youtube.com" || domain == "youtube.com" || domain == ".youtube.com" {
+        Some(3)
+    } else if domain == "google.com" || domain == ".google.com" {
+        Some(2)
+    } else if domain.ends_with(".youtube.com")
+        || domain.ends_with(".google.com")
+        || domain.ends_with(".googleusercontent.com")
+        || domain == "youtu.be"
+    {
+        Some(1)
+    } else {
+        None
+    }
+}
+
+const NETSCAPE_COOKIE_HEADER: &str = "# Netscape HTTP Cookie File\n";
+
+/// Inline Python helper invoked via `yt-dlp`'s bundled Python interpreter to extract ONLY
+/// YouTube/Google browser cookies into a `0600` Netscape file in ~0.18s (zero network call).
+const PY_BROWSER_COOKIE_EXPORTER: &str = r#"
+import sys
+from yt_dlp.cookies import YoutubeDLCookieJar, extract_cookies_from_browser
+
+browser = sys.argv[1]
+profile = sys.argv[2] or None
+out_path = sys.argv[3]
+
+src = extract_cookies_from_browser(browser, profile)
+dst = YoutubeDLCookieJar(out_path)
+allowed = ("youtube.com", "google.com", "googleusercontent.com", "youtu.be")
+for ck in src:
+    dom = (ck.domain or "").lower().lstrip(".")
+    if any(dom == d or dom.endswith("." + d) for d in allowed):
+        dst.set_cookie(ck)
+dst.save(out_path, ignore_discard=True, ignore_expires=True)
+"#;
+
+/// RAII guard for a `0600` transient cookies file that overwrites and deletes itself on `Drop`.
+pub struct TempCookieFile {
+    path: PathBuf,
+}
+
+impl TempCookieFile {
+    /// Allocate a `0600` temp file pre-populated with `# Netscape HTTP Cookie File\n`
+    /// so `yt-dlp --cookies <path>` always accepts it as a valid Netscape cookie jar.
+    pub fn allocate_netscape_stub() -> Result<Self> {
+        Self::from_contents(NETSCAPE_COOKIE_HEADER)
+    }
+
+    /// Backwards-compatible alias for `allocate_netscape_stub`.
+    pub fn allocate_empty() -> Result<Self> {
+        Self::allocate_netscape_stub()
+    }
+
+    /// Write Netscape cookies content to a `0600` temp file (wiped immediately on `Drop`).
+    pub fn from_contents(contents: &str) -> Result<Self> {
+        let path = std::env::temp_dir().join(format!("zeflux-ck-{}.txt", Uuid::new_v4()));
+        Self::write_with_0600(&path, contents.as_bytes())?;
+        Ok(Self { path })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn write_with_0600(path: &Path, bytes: &[u8]) -> Result<()> {
+        #[cfg(unix)]
+        let mut file = {
+            use std::os::unix::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .mode(0o600)
+                .open(path)
+                .with_context(|| format!("failed to create 0600 temp file {}", path.display()))?
+        };
+        #[cfg(not(unix))]
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(path)
+            .with_context(|| format!("failed to create temp file {}", path.display()))?;
+
+        file.write_all(bytes)?;
+        file.flush()?;
+        Ok(())
+    }
+}
+
+impl Drop for TempCookieFile {
+    fn drop(&mut self) {
+        if let Ok(meta) = std::fs::metadata(&self.path) {
+            let len = meta.len().min(512 * 1024) as usize;
+            if len > 0 {
+                if let Ok(mut f) = std::fs::OpenOptions::new().write(true).open(&self.path) {
+                    let zeros = vec![0u8; len];
+                    let _ = f.write_all(&zeros);
+                    let _ = f.flush();
+                }
+            }
+        }
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Verified YouTube account identity parsed from InnerTube `account/account_menu`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AccountIdentity {
+    pub display_name: String,
+    pub handle: Option<String>,
+    pub email: Option<String>,
+    pub avatar_url: Option<String>,
+    pub channel_id: Option<String>,
+    pub is_premium: bool,
+}
+
+/// Parse InnerTube `/youtubei/v1/account/account_menu` JSON into `AccountIdentity`.
+pub fn parse_account_menu_json(root: &Value) -> Option<AccountIdentity> {
+    let header = find_object_by_key(root, "activeAccountHeaderRenderer")?;
+
+    let display_name = extract_yt_text(header.get("accountName")?)
+        .map(|s| sanitize_display_text(&s))
+        .filter(|s| !s.is_empty())?;
+
+    let handle = header
+        .get("channelHandle")
+        .and_then(extract_yt_text)
+        .map(|s| sanitize_display_text(&s))
+        .filter(|s| !s.is_empty());
+
+    let email = header
+        .get("email")
+        .and_then(extract_yt_text)
+        .map(|s| sanitize_display_text(&s))
+        .filter(|s| !s.is_empty());
+
+    let avatar_url = header
+        .pointer("/accountPhoto/thumbnails")
+        .and_then(Value::as_array)
+        .and_then(|arr| {
+            arr.iter()
+                .filter_map(|t| {
+                    let url = t.get("url")?.as_str()?;
+                    let width = t.get("width").and_then(Value::as_u64).unwrap_or(0);
+                    Some((width, url))
+                })
+                .max_by_key(|(w, _)| *w)
+                .map(|(_, u)| u.to_string())
+        });
+
+    let channel_id = find_channel_browse_id(root);
+    let is_premium = detect_premium_membership(root);
+
+    Some(AccountIdentity {
+        display_name,
+        handle,
+        email,
+        avatar_url,
+        channel_id,
+        is_premium,
+    })
+}
+
+fn find_object_by_key<'a>(val: &'a Value, key: &str) -> Option<&'a Value> {
+    match val {
+        Value::Object(map) => {
+            if let Some(found) = map.get(key) {
+                return Some(found);
+            }
+            map.values().find_map(|v| find_object_by_key(v, key))
+        }
+        Value::Array(arr) => arr.iter().find_map(|v| find_object_by_key(v, key)),
+        _ => None,
+    }
+}
+
+fn find_channel_browse_id(val: &Value) -> Option<String> {
+    match val {
+        Value::Object(map) => {
+            if let Some(bid) = val
+                .pointer("/browseEndpoint/browseId")
+                .and_then(Value::as_str)
+            {
+                if bid.starts_with("UC") && bid.len() >= 20 {
+                    return Some(bid.to_string());
+                }
+            }
+            map.values().find_map(find_channel_browse_id)
+        }
+        Value::Array(arr) => arr.iter().find_map(find_channel_browse_id),
+        _ => None,
+    }
+}
+
+fn detect_premium_membership(root: &Value) -> bool {
+    let serialized = root.to_string().to_ascii_lowercase();
+    serialized.contains("your premium benefits")
+        || serialized.contains("youtube premium")
+        || serialized.contains("music premium")
+        || serialized.contains("spaccount_overview")
+            && serialized.contains("premium")
+}
+
+fn extract_yt_text(val: &Value) -> Option<String> {
+    if let Some(s) = val.get("simpleText").and_then(Value::as_str) {
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    if let Some(runs) = val.get("runs").and_then(Value::as_array) {
+        let joined: String = runs
+            .iter()
+            .filter_map(|r| r.get("text").and_then(Value::as_str))
+            .collect();
+        let trimmed = joined.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    None
+}
+
+/// Configurable Google OAuth 2.0 TV / Limited-Input Device Code client credentials.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OAuthClientConfig {
+    pub client_id: String,
+    pub client_secret: Option<String>,
+    pub scope: String,
+}
+
+impl OAuthClientConfig {
+    pub fn new(client_id: impl Into<String>, client_secret: Option<String>) -> Self {
+        Self {
+            client_id: client_id.into(),
+            client_secret,
+            scope: DEFAULT_OAUTH_SCOPE.to_string(),
+        }
+    }
+
+    /// Read optional user-configured OAuth client credentials from `ZEFLUX_GOOGLE_CLIENT_ID`
+    /// and `ZEFLUX_GOOGLE_CLIENT_SECRET`.
+    pub fn from_env() -> Option<Self> {
+        let client_id = std::env::var("ZEFLUX_GOOGLE_CLIENT_ID")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())?;
+        let client_secret = std::env::var("ZEFLUX_GOOGLE_CLIENT_SECRET")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        Some(Self::new(client_id, client_secret))
+    }
+}
+
+/// Active OAuth 2.0 Device Code authorization prompt to show in the UI.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceCodeSession {
+    pub device_code: String,
+    pub user_code: String,
+    pub verification_url: String,
+    pub expires_in_sec: u64,
+    pub interval_sec: u64,
+}
+
+/// Result of polling `https://oauth2.googleapis.com/token` for an OAuth device code session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DeviceCodePollStatus {
+    Pending,
+    SlowDown,
+    Expired,
+    AccessDenied,
+    Authorized(AccountProfile),
+}
+
+#[derive(Debug, Deserialize)]
+struct GoogleDeviceCodeResponse {
+    device_code: String,
+    user_code: String,
+    #[serde(alias = "verification_uri")]
+    verification_url: String,
+    #[serde(default = "default_expires_in")]
+    expires_in: u64,
+    #[serde(default = "default_interval")]
+    interval: u64,
+}
+
+fn default_expires_in() -> u64 {
+    1800
+}
+
+fn default_interval() -> u64 {
+    5
+}
+
+#[derive(Debug, Deserialize)]
+struct GoogleTokenResponse {
+    #[serde(default)]
+    access_token: Option<String>,
+    #[serde(default)]
+    refresh_token: Option<String>,
+    #[serde(default)]
+    expires_in: Option<i64>,
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    error_description: Option<String>,
+}
+
+/// Thread-safe multi-account authentication manager backed by `ZefluxStore` (SQLite profiles)
+/// and `KeychainStore` (native macOS Login Keychain encrypted secrets).
+#[derive(Clone)]
+pub struct AuthManager {
+    inner: Arc<AuthManagerInner>,
+}
+
+struct AuthManagerInner {
+    store: Arc<ZefluxStore>,
+    keychain: KeychainStore,
+    http: Client,
+    incognito: RwLock<bool>,
+    cached_secrets: RwLock<HashMap<String, AuthSecrets>>,
+}
+
+impl std::fmt::Debug for AuthManager {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthManager")
+            .field("incognito", &*self.inner.incognito.read())
+            .field("keychain", &self.inner.keychain)
+            .finish()
+    }
+}
+
+impl AuthManager {
+    pub fn new(store: Arc<ZefluxStore>, keychain: KeychainStore) -> Self {
+        let initial_incognito = store
+            .load_app_settings()
+            .map(|s| s.incognito_mode)
+            .unwrap_or(false);
+        let http = Client::builder()
+            .user_agent(USER_AGENT)
+            .timeout(Duration::from_secs(15))
+            .build()
+            .unwrap_or_else(|_| Client::new());
+
+        Self {
+            inner: Arc::new(AuthManagerInner {
+                store,
+                keychain,
+                http,
+                incognito: RwLock::new(initial_incognito),
+                cached_secrets: RwLock::new(HashMap::new()),
+            }),
+        }
+    }
+
+    /// Create an isolated in-memory `AuthManager` for automated tests (never touches OS Keychain).
+    pub fn in_memory() -> Result<Self> {
+        let store = Arc::new(ZefluxStore::open_in_memory()?);
+        Ok(Self::new(store, KeychainStore::in_memory()))
+    }
+
+    pub fn store(&self) -> &Arc<ZefluxStore> {
+        &self.inner.store
+    }
+
+    pub fn keychain(&self) -> &KeychainStore {
+        &self.inner.keychain
+    }
+
+    /// Whether Incognito Mode is active (strips all auth headers/cookies & disables sync).
+    pub fn is_incognito(&self) -> bool {
+        *self.inner.incognito.read()
+    }
+
+    /// Toggle Incognito Mode and persist it in `AppSettings`.
+    pub fn set_incognito(&self, enabled: bool) {
+        *self.inner.incognito.write() = enabled;
+        if let Ok(mut settings) = self.inner.store.load_app_settings() {
+            settings.incognito_mode = enabled;
+            let _ = self.inner.store.save_app_settings(&settings);
+        }
+    }
+
+    /// List all stored YouTube accounts (active account first).
+    pub fn list_accounts(&self) -> Result<Vec<AccountProfile>> {
+        self.inner.store.list_accounts()
+    }
+
+    /// Return the currently active `AccountProfile` (even when Incognito is enabled,
+    /// so the UI can show the avatar + Incognito badge).
+    pub fn active_account(&self) -> Option<AccountProfile> {
+        self.inner.store.get_active_account().ok().flatten()
+    }
+
+    /// Switch the active account by `account_id`.
+    pub fn switch_account(&self, account_id: &str) -> Result<Option<AccountProfile>> {
+        if self.inner.store.set_active_account(account_id)? {
+            self.inner.store.get_active_account()
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Sign out and delete an account from both macOS Keychain and SQLite.
+    pub fn sign_out(&self, account_id: &str) -> Result<bool> {
+        let accounts = self.inner.store.list_accounts()?;
+        if let Some(acct) = accounts.into_iter().find(|a| a.id == account_id) {
+            let _ = self.inner.keychain.delete_secrets(&acct.keychain_key);
+            self.inner.cached_secrets.write().remove(&acct.keychain_key);
+        }
+        self.inner.store.delete_account(account_id)
+    }
+
+    /// Load active account secrets — ALWAYS returns `None` when Incognito Mode is enabled!
+    pub fn active_secrets(&self) -> Option<AuthSecrets> {
+        if self.is_incognito() {
+            return None;
+        }
+        let account = self.active_account()?;
+        if let Some(cached) = self.inner.cached_secrets.read().get(&account.keychain_key) {
+            return Some(cached.clone());
+        }
+        match self.inner.keychain.load_secrets(&account.keychain_key) {
+            Ok(Some(secrets)) => {
+                self.inner
+                    .cached_secrets
+                    .write()
+                    .insert(account.keychain_key, secrets.clone());
+                Some(secrets)
+            }
+            Ok(None) => None,
+            Err(err) => {
+                warn!("Failed to load Keychain secrets for active account: {err}");
+                None
+            }
+        }
+    }
+
+    /// Build InnerTube auth headers for `origin` (returns empty `HeaderMap` if signed out or Incognito).
+    pub fn auth_headers_for_origin(&self, origin: &str) -> HeaderMap {
+        if self.is_incognito() {
+            return HeaderMap::new();
+        }
+        match self.active_secrets() {
+            Some(secrets) => build_innertube_auth_headers(&secrets, origin, false),
+            None => HeaderMap::new(),
+        }
+    }
+
+    /// Write active account Netscape cookies to a transient `0600` temp file for `yt-dlp`.
+    /// Returns `None` when Incognito, signed out, or no cookies are stored.
+    /// The returned `TempCookieFile` securely wipes and deletes itself on `Drop`.
+    pub fn materialize_temp_cookies_for_ytdlp(&self) -> Option<TempCookieFile> {
+        let secrets = self.active_secrets()?;
+        let txt = secrets.netscape_cookies_txt.as_deref()?;
+        if txt.trim().is_empty() {
+            return None;
+        }
+        TempCookieFile::from_contents(txt).ok()
+    }
+
+    /// 1-Click Browser Session Import using `yt-dlp`'s browser cookie extractor.
+    /// Fast path invokes `yt-dlp`'s bundled Python `extract_cookies_from_browser` (~0.18s,
+    /// exporting ONLY YouTube/Google domains to a `0600` temp file wiped immediately on `Drop`),
+    /// falling back automatically to `yt-dlp --cookies-from-browser --cookies <netscape_stub>`.
+    /// Verifies account identity via InnerTube `account/account_menu`, stores `AuthSecrets`
+    /// exclusively in macOS Keychain, and saves `AccountProfile` to SQLite.
+    pub async fn sign_in_from_browser(&self, browser: BrowserKind) -> Result<AccountProfile> {
+        let raw_cookies = extract_browser_cookies_netscape(browser).await?;
+        self.complete_cookie_sign_in(
+            &raw_cookies,
+            AuthMethod::BrowserSession(browser),
+            Some(browser),
+        )
+        .await
+    }
+
+    /// Sign in using a user-selected Netscape `cookies.txt` file.
+    pub async fn sign_in_from_cookies_file(&self, path: impl AsRef<Path>) -> Result<AccountProfile> {
+        let path = path.as_ref();
+        let raw = std::fs::read_to_string(path)
+            .with_context(|| format!("failed to read cookies file {}", path.display()))?;
+        self.complete_cookie_sign_in(&raw, AuthMethod::CookiesFile, None)
+            .await
+    }
+
+    async fn complete_cookie_sign_in(
+        &self,
+        raw_netscape_txt: &str,
+        method: AuthMethod,
+        browser_source: Option<BrowserKind>,
+    ) -> Result<AccountProfile> {
+        let parsed = parse_netscape_cookies_txt(raw_netscape_txt)?;
+        let secrets = AuthSecrets {
+            cookie_header: Some(parsed.cookie_header),
+            sapisid: parsed.sapisid,
+            netscape_cookies_txt: Some(parsed.filtered_netscape_txt),
+            oauth_access_token: None,
+            oauth_refresh_token: None,
+            oauth_expires_at: None,
+            browser_source,
+        };
+
+        let identity = self
+            .fetch_account_identity(&secrets)
+            .await
+            .context("Cookies were loaded, but YouTube did not recognize an active signed-in session. Please verify you are logged in to youtube.com.")?;
+
+        self.persist_authenticated_account(identity, secrets, method)
+    }
+
+    /// Probe InnerTube `account/account_menu` to verify credentials and fetch profile metadata.
+    pub async fn fetch_account_identity(&self, secrets: &AuthSecrets) -> Result<AccountIdentity> {
+        let headers = build_innertube_auth_headers(secrets, YOUTUBE_ORIGIN, false);
+        if headers.is_empty() {
+            bail!("no credentials available to verify YouTube account");
+        }
+
+        let body = json!({
+            "context": {
+                "client": {
+                    "clientName": "WEB",
+                    "clientVersion": "2.20251201.00.00",
+                    "hl": "en",
+                    "gl": "US"
+                }
+            },
+            "deviceTheme": "DEVICE_THEME_SUPPORTED",
+            "userInterfaceTheme": "USER_INTERFACE_THEME_LIGHT"
+        });
+
+        let resp = self
+            .inner
+            .http
+            .post(ACCOUNT_MENU_URL)
+            .header("Origin", YOUTUBE_ORIGIN)
+            .header("Referer", "https://www.youtube.com/")
+            .headers(headers)
+            .json(&body)
+            .send()
+            .await
+            .context("InnerTube account_menu request failed")?;
+
+        if !resp.status().is_success() {
+            bail!("InnerTube account_menu returned status {}", resp.status());
+        }
+
+        let val: Value = resp
+            .json()
+            .await
+            .context("InnerTube account_menu JSON decode failed")?;
+
+        parse_account_menu_json(&val)
+            .ok_or_else(|| anyhow!("account_menu response did not include an active signed-in profile"))
+    }
+
+    /// Start a Google OAuth 2.0 TV / Limited-Input Device Code sign-in session.
+    pub async fn start_device_code_flow(
+        &self,
+        config: &OAuthClientConfig,
+    ) -> Result<DeviceCodeSession> {
+        if config.client_id.trim().is_empty() {
+            bail!("OAuth client_id is required for Device Code sign-in");
+        }
+
+        let resp = self
+            .inner
+            .http
+            .post(OAUTH_DEVICE_CODE_URL)
+            .form(&[
+                ("client_id", config.client_id.as_str()),
+                ("scope", config.scope.as_str()),
+            ])
+            .send()
+            .await
+            .context("failed to request Google OAuth device code")?;
+
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            bail!("Google device code endpoint returned {status}: {text}");
+        }
+
+        let parsed: GoogleDeviceCodeResponse = resp
+            .json()
+            .await
+            .context("failed to parse Google device code response")?;
+
+        Ok(DeviceCodeSession {
+            device_code: parsed.device_code,
+            user_code: parsed.user_code,
+            verification_url: parsed.verification_url,
+            expires_in_sec: parsed.expires_in,
+            interval_sec: parsed.interval.max(2),
+        })
+    }
+
+    /// Poll Google's OAuth token endpoint for a previously started `DeviceCodeSession`.
+    /// When authorized, stores OAuth tokens in `KeychainStore` and saves `AccountProfile` to SQLite.
+    pub async fn poll_device_code(
+        &self,
+        config: &OAuthClientConfig,
+        session: &DeviceCodeSession,
+    ) -> Result<DeviceCodePollStatus> {
+        let mut form = vec![
+            ("client_id", config.client_id.as_str()),
+            ("device_code", session.device_code.as_str()),
+            (
+                "grant_type",
+                "urn:ietf:params:oauth:grant-type:device_code",
+            ),
+        ];
+        if let Some(secret) = config.client_secret.as_deref().filter(|s| !s.is_empty()) {
+            form.push(("client_secret", secret));
+        }
+
+        let resp = self
+            .inner
+            .http
+            .post(OAUTH_TOKEN_URL)
+            .form(&form)
+            .send()
+            .await
+            .context("failed to poll Google OAuth token endpoint")?;
+
+        let parsed: GoogleTokenResponse = resp
+            .json()
+            .await
+            .context("failed to parse Google OAuth token response")?;
+
+        if let Some(err) = parsed.error.as_deref() {
+            return match err {
+                "authorization_pending" => Ok(DeviceCodePollStatus::Pending),
+                "slow_down" => Ok(DeviceCodePollStatus::SlowDown),
+                "expired_token" => Ok(DeviceCodePollStatus::Expired),
+                "access_denied" => Ok(DeviceCodePollStatus::AccessDenied),
+                other => bail!(
+                    "OAuth device flow error ({other}): {}",
+                    parsed.error_description.as_deref().unwrap_or("")
+                ),
+            };
+        }
+
+        let access_token = parsed
+            .access_token
+            .filter(|t| !t.is_empty())
+            .ok_or_else(|| anyhow!("OAuth response missing access_token"))?;
+
+        let now = Utc::now().timestamp();
+        let secrets = AuthSecrets {
+            cookie_header: None,
+            sapisid: None,
+            netscape_cookies_txt: None,
+            oauth_access_token: Some(access_token),
+            oauth_refresh_token: parsed.refresh_token,
+            oauth_expires_at: parsed.expires_in.map(|secs| now + secs),
+            browser_source: None,
+        };
+
+        let identity = self
+            .fetch_account_identity(&secrets)
+            .await
+            .unwrap_or(AccountIdentity {
+                display_name: "YouTube Account".to_string(),
+                handle: None,
+                email: None,
+                avatar_url: None,
+                channel_id: None,
+                is_premium: false,
+            });
+
+        let profile =
+            self.persist_authenticated_account(identity, secrets, AuthMethod::OAuthDeviceCode)?;
+        Ok(DeviceCodePollStatus::Authorized(profile))
+    }
+
+    /// Persist a verified account into Keychain (secrets) and SQLite (non-secret profile).
+    pub fn persist_authenticated_account(
+        &self,
+        identity: AccountIdentity,
+        secrets: AuthSecrets,
+        auth_method: AuthMethod,
+    ) -> Result<AccountProfile> {
+        let now = Utc::now().timestamp();
+        let stable_slug = identity
+            .channel_id
+            .clone()
+            .or_else(|| identity.handle.clone())
+            .or_else(|| identity.email.clone())
+            .unwrap_or_else(|| Uuid::new_v4().to_string());
+        let account_id = format!("acct:{stable_slug}");
+        let keychain_key = format!("zeflux-acct-{stable_slug}");
+
+        self.inner.keychain.save_secrets(&keychain_key, &secrets)?;
+        self.inner
+            .cached_secrets
+            .write()
+            .insert(keychain_key.clone(), secrets);
+
+        let profile = AccountProfile {
+            id: account_id,
+            display_name: identity.display_name,
+            handle: identity.handle,
+            email: identity.email,
+            avatar_url: identity.avatar_url,
+            channel_id: identity.channel_id,
+            auth_method,
+            is_premium: identity.is_premium,
+            is_active: true,
+            keychain_key,
+            added_at: now,
+            last_synced_at: Some(now),
+        };
+
+        self.inner.store.upsert_account(&profile)?;
+        Ok(profile)
+    }
+}
+
+/// Split a `yt-dlp --cookies-from-browser` spec (`"edge"` or `"chromium:/path/to/Arc/User Data"`)
+/// into `(browser_name, optional_profile_path)`.
+pub fn split_browser_spec(spec: &str) -> (&str, Option<&str>) {
+    match spec.split_once(':') {
+        Some((browser, rest)) if !rest.trim().is_empty() => (browser.trim(), Some(rest.trim())),
+        _ => (spec.trim(), None),
+    }
+}
+
+/// Inspect a `yt-dlp` script's `#!` shebang line to find its bundled Python interpreter
+/// (e.g. `#!/opt/homebrew/Cellar/yt-dlp/.../libexec/bin/python`).
+pub fn parse_shebang_python_line(first_line: &str) -> Option<PathBuf> {
+    let trimmed = first_line.trim();
+    let rest = trimmed.strip_prefix("#!")?.trim();
+    if rest.is_empty() {
+        return None;
+    }
+    let mut parts = rest.split_whitespace();
+    let first = parts.next()?;
+    if first.ends_with("/env") {
+        let interp = parts.next()?;
+        if interp.to_ascii_lowercase().contains("python") {
+            return Some(PathBuf::from(interp));
+        }
+        return None;
+    }
+    if first.to_ascii_lowercase().contains("python") {
+        Some(PathBuf::from(first))
+    } else {
+        None
+    }
+}
+
+fn detect_ytdlp_python_interpreter(ytdlp_path: &Path) -> Option<PathBuf> {
+    use std::io::{BufRead, BufReader};
+    let file = std::fs::File::open(ytdlp_path).ok()?;
+    let mut reader = BufReader::new(file);
+    let mut line = String::new();
+    let n = reader.read_line(&mut line).ok()?;
+    if n == 0 || !line.starts_with("#!") {
+        return None;
+    }
+    let interp = parse_shebang_python_line(&line)?;
+    if interp.is_absolute() && !interp.is_file() {
+        return None;
+    }
+    Some(interp)
+}
+
+fn has_cookie_entries(raw: &str) -> bool {
+    raw.lines().any(|line| {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let body = trimmed.strip_prefix("#HttpOnly_").unwrap_or(trimmed);
+        !body.starts_with('#') && body.split('\t').count() >= 7
+    })
+}
+
+/// Convert raw `yt-dlp` / OS stderr errors into clean, actionable messages without leaking
+/// temporary file paths.
+pub fn format_browser_cookie_error(browser: BrowserKind, raw_stderr: &str) -> String {
+    let name = browser.label();
+    let lower = raw_stderr.to_ascii_lowercase();
+
+    if lower.contains("could not find")
+        && (lower.contains("cookies database") || lower.contains("profile"))
+    {
+        return format!(
+            "No {name} profile found on this Mac. Make sure {name} is installed and you have signed in to YouTube there."
+        );
+    }
+
+    if lower.contains("operation not permitted") || lower.contains("permission denied") {
+        if browser == BrowserKind::Safari {
+            return "macOS blocked access to Safari cookies. Grant Full Disk Access to Zeflux in System Settings -> Privacy & Security, or sign in with Edge, Chrome, or cookies.txt.".to_string();
+        }
+        return format!(
+            "macOS blocked access to {name} cookies. Check System Settings -> Privacy & Security or try cookies.txt."
+        );
+    }
+
+    if lower.contains("keychain")
+        || lower.contains("user canceled")
+        || lower.contains("user cancelled")
+        || lower.contains("errsecauthfailed")
+        || lower.contains("safe storage")
+    {
+        return format!(
+            "macOS Keychain access was denied for {name}. Click Allow when macOS prompts for {name} Safe Storage."
+        );
+    }
+
+    if lower.contains("database is locked") || lower.contains("busy") {
+        return format!(
+            "{name}'s cookies database is momentarily busy. Try again or close and reopen {name}."
+        );
+    }
+
+    if raw_stderr.trim().is_empty() {
+        return format!(
+            "No signed-in YouTube session found in {name}. Sign in to youtube.com in {name} first, then try again."
+        );
+    }
+
+    // Strip noisy traceback/temp paths while keeping the concise root cause.
+    let concise = raw_stderr
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| !l.is_empty() && !l.contains("zeflux-ck-"))
+        .unwrap_or("cookie extraction failed");
+    let cleaned = concise
+        .strip_prefix("ERROR:")
+        .or_else(|| concise.strip_prefix("yt_dlp.cookies."))
+        .unwrap_or(concise)
+        .trim();
+
+    format!("Could not read YouTube cookies from {name}: {cleaned}")
+}
+
+/// Extract YouTube/Google cookies from `browser` into Netscape format via a transient `0600`
+/// file (immediately overwritten and unlinked on `Drop`).
+async fn extract_browser_cookies_netscape(browser: BrowserKind) -> Result<String> {
+    let ytdlp = find_ytdlp_binary();
+    let browser_spec = browser.ytdlp_browser_spec();
+    let mut last_stderr = String::new();
+
+    // Fast path (~0.18s, zero network I/O, exports ONLY YouTube/Google cookies):
+    // invoke `yt-dlp`'s bundled Python `yt_dlp.cookies.extract_cookies_from_browser`.
+    if let Some(python_bin) = detect_ytdlp_python_interpreter(&ytdlp) {
+        let temp_file = TempCookieFile::allocate_netscape_stub()?;
+        let temp_path_str = temp_file.path().to_string_lossy().to_string();
+        let (browser_name, profile) = split_browser_spec(&browser_spec);
+
+        debug!(
+            "Extracting YouTube cookies from {} via yt-dlp Python fast path ({:?})",
+            browser.label(),
+            python_bin
+        );
+
+        let py_res = tokio::time::timeout(
+            Duration::from_secs(20),
+            Command::new(&python_bin)
+                .args([
+                    "-c",
+                    PY_BROWSER_COOKIE_EXPORTER,
+                    browser_name,
+                    profile.unwrap_or(""),
+                    &temp_path_str,
+                ])
+                .output(),
+        )
+        .await;
+
+        let raw_cookies = std::fs::read_to_string(temp_file.path()).unwrap_or_default();
+        drop(temp_file);
+
+        match py_res {
+            Ok(Ok(output)) if output.status.success() && has_cookie_entries(&raw_cookies) => {
+                return Ok(raw_cookies);
+            }
+            Ok(Ok(output)) => {
+                last_stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                let lower = last_stderr.to_ascii_lowercase();
+                // User/OS-level errors (missing browser profile, permission denied, Keychain cancel)
+                // won't succeed in the CLI fallback either — report immediately with clean message.
+                if lower.contains("could not find")
+                    || lower.contains("operation not permitted")
+                    || lower.contains("permission denied")
+                    || lower.contains("user canceled")
+                    || lower.contains("user cancelled")
+                {
+                    bail!("{}", format_browser_cookie_error(browser, &last_stderr));
+                }
+                debug!(
+                    "Python fast cookie path fell back to yt-dlp CLI for {}: {}",
+                    browser.label(),
+                    last_stderr
+                );
+            }
+            Ok(Err(err)) => {
+                debug!("Failed to spawn {:?} for cookie fast path: {err}", python_bin);
+            }
+            Err(_) => {
+                bail!(
+                    "Timed out reading cookies from {}. Check if macOS is showing a Keychain permission prompt.",
+                    browser.label()
+                );
+            }
+        }
+    }
+
+    // Universal fallback: invoke `yt-dlp --cookies-from-browser <spec> --cookies <netscape_stub>`.
+    // Pre-populating `# Netscape HTTP Cookie File\n` guarantees yt-dlp accepts the file on load
+    // and writes the merged browser cookie jar back on exit.
+    let temp_file = TempCookieFile::allocate_netscape_stub()?;
+    let temp_path_str = temp_file.path().to_string_lossy().to_string();
+    debug!(
+        "Extracting YouTube cookies from {} via {:?} CLI fallback",
+        browser.label(),
+        ytdlp
+    );
+
+    let output = tokio::time::timeout(
+        Duration::from_secs(25),
+        Command::new(&ytdlp)
+            .args([
+                "--cookies-from-browser",
+                &browser_spec,
+                "--cookies",
+                &temp_path_str,
+                "--skip-download",
+                "--flat-playlist",
+                "--playlist-items",
+                "0",
+                "--no-warnings",
+                "https://www.youtube.com/",
+            ])
+            .output(),
+    )
+    .await
+    .map_err(|_| {
+        anyhow!(
+            "Timed out reading cookies from {}. Check if macOS is showing a Keychain permission prompt.",
+            browser.label()
+        )
+    })?
+    .with_context(|| format!("failed to spawn {:?}", ytdlp))?;
+
+    let raw_cookies = std::fs::read_to_string(temp_file.path()).unwrap_or_default();
+    drop(temp_file);
+
+    if has_cookie_entries(&raw_cookies) {
+        return Ok(raw_cookies);
+    }
+
+    let cli_stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    let best_err = if !cli_stderr.is_empty() {
+        &cli_stderr
+    } else {
+        &last_stderr
+    };
+    bail!("{}", format_browser_cookie_error(browser, best_err))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sha1_matches_rfc_3174_vectors() {
+        assert_eq!(sha1_hex(b""), "da39a3ee5e6b4b0d3255bfef95601890afd80709");
+        assert_eq!(
+            sha1_hex(b"abc"),
+            "a9993e364706816aba3e25717850c26c9cd0d89d"
+        );
+        assert_eq!(
+            sha1_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "84983e441c3bd26ebaae4aa1f95129e5e54670f1"
+        );
+    }
+
+    #[test]
+    fn sapisidhash_header_matches_exact_formula() {
+        // Known inputs: ts=1700000000, sapisid="TEST_SAPISID/123", origin="https://www.youtube.com"
+        let ts = 1_700_000_000_i64;
+        let expected_sha1 = sha1_hex(b"1700000000 TEST_SAPISID/123 https://www.youtube.com");
+        let hdr = build_sapisidhash("TEST_SAPISID/123", YOUTUBE_ORIGIN, ts);
+        assert_eq!(hdr, format!("SAPISIDHASH 1700000000_{expected_sha1}"));
+
+        let full = build_full_sapisid_authorization(
+            "SAPISID=S0; __Secure-1PAPISID=S1; __Secure-3PAPISID=S3",
+            None,
+            YOUTUBE_ORIGIN,
+            ts,
+        )
+        .unwrap();
+        assert!(full.contains("SAPISIDHASH 1700000000_"));
+        assert!(full.contains("SAPISID1PHASH 1700000000_"));
+        assert!(full.contains("SAPISID3PHASH 1700000000_"));
+    }
+
+    #[test]
+    fn incognito_mode_strips_all_auth_headers_and_secrets() {
+        let secrets = AuthSecrets {
+            cookie_header: Some("SID=abc; SAPISID=xyz123".into()),
+            sapisid: Some("xyz123".into()),
+            netscape_cookies_txt: Some("# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\tSAPISID\txyz123\n".into()),
+            ..Default::default()
+        };
+
+        let active_headers = build_innertube_auth_headers(&secrets, YOUTUBE_ORIGIN, false);
+        assert!(active_headers.contains_key(AUTHORIZATION));
+        assert!(active_headers.contains_key(COOKIE));
+        assert_eq!(
+            active_headers.get("x-origin").and_then(|v| v.to_str().ok()),
+            Some(YOUTUBE_ORIGIN)
+        );
+        assert!(active_headers
+            .get(AUTHORIZATION)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("SAPISIDHASH "));
+
+        // Incognito must strip EVERYTHING.
+        let incognito_headers = build_innertube_auth_headers(&secrets, YOUTUBE_ORIGIN, true);
+        assert!(incognito_headers.is_empty());
+
+        // End-to-end AuthManager incognito guard.
+        let mgr = AuthManager::in_memory().unwrap();
+        mgr.persist_authenticated_account(
+            AccountIdentity {
+                display_name: "Test User".into(),
+                handle: Some("@testuser".into()),
+                email: None,
+                avatar_url: None,
+                channel_id: Some("UC1234567890123456789012".into()),
+                is_premium: true,
+            },
+            secrets,
+            AuthMethod::CookiesFile,
+        )
+        .unwrap();
+
+        assert!(mgr.active_secrets().is_some());
+        assert!(!mgr.auth_headers_for_origin(YOUTUBE_ORIGIN).is_empty());
+        assert!(mgr.materialize_temp_cookies_for_ytdlp().is_some());
+
+        mgr.set_incognito(true);
+        assert!(mgr.active_secrets().is_none());
+        assert!(mgr.auth_headers_for_origin(YOUTUBE_ORIGIN).is_empty());
+        assert!(mgr.materialize_temp_cookies_for_ytdlp().is_none());
+    }
+
+    #[test]
+    fn parses_netscape_cookies_including_httponly_and_filters_domains() {
+        let raw = r#"
+# Netscape HTTP Cookie File
+# Comment line
+.example.com	TRUE	/	TRUE	0	IGNORE_ME	nope
+.google.com	TRUE	/	TRUE	0	SAPISID	google_sapisid
+#HttpOnly_.youtube.com	TRUE	/	TRUE	0	SID	yt_sid_value
+.youtube.com	TRUE	/	TRUE	0	SAPISID	yt_sapisid_value
+.youtube.com	TRUE	/	TRUE	1000000000	EXPIRED_CK	old_value
+.youtube.com	TRUE	/	TRUE	0	__Secure-3PAPISID	secure_3p_val
+"#;
+
+        let parsed = parse_netscape_cookies_txt(raw).unwrap();
+        assert_eq!(parsed.sapisid.as_deref(), Some("yt_sapisid_value"));
+        assert_eq!(parsed.cookie_count, 3);
+        assert!(parsed.cookie_header.contains("SID=yt_sid_value"));
+        assert!(parsed.cookie_header.contains("SAPISID=yt_sapisid_value"));
+        assert!(!parsed.cookie_header.contains("IGNORE_ME"));
+        assert!(!parsed.cookie_header.contains("EXPIRED_CK"));
+    }
+
+    #[test]
+    fn temp_cookie_file_wipes_itself_on_drop() {
+        let path = {
+            let guard = TempCookieFile::from_contents("secret_cookie_line").unwrap();
+            let p = guard.path().to_path_buf();
+            assert!(p.is_file());
+            p
+        };
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn parses_account_menu_identity_and_premium_flag() {
+        let sample = json!({
+            "actions": [{
+                "openPopupAction": {
+                    "popup": {
+                        "multiPageMenuRenderer": {
+                            "header": {
+                                "activeAccountHeaderRenderer": {
+                                    "accountName": { "simpleText": "Nguyen Van A" },
+                                    "channelHandle": { "simpleText": "@nguyenvana" },
+                                    "email": { "simpleText": "a@example.com" },
+                                    "accountPhoto": {
+                                        "thumbnails": [
+                                            { "url": "https://yt3.ggpht.com/s48", "width": 48 },
+                                            { "url": "https://yt3.ggpht.com/s176", "width": 176 }
+                                        ]
+                                    }
+                                }
+                            },
+                            "sections": [{
+                                "multiPageMenuSectionRenderer": {
+                                    "items": [{
+                                        "compactLinkRenderer": {
+                                            "title": { "simpleText": "Your Premium benefits" },
+                                            "navigationEndpoint": {
+                                                "browseEndpoint": { "browseId": "UC1234567890123456789012" }
+                                            }
+                                        }
+                                    }]
+                                }
+                            }]
+                        }
+                    }
+                }
+            }]
+        });
+
+        let id = parse_account_menu_json(&sample).unwrap();
+        assert_eq!(id.display_name, "Nguyen Van A");
+        assert_eq!(id.handle.as_deref(), Some("@nguyenvana"));
+        assert_eq!(id.email.as_deref(), Some("a@example.com"));
+        assert_eq!(id.avatar_url.as_deref(), Some("https://yt3.ggpht.com/s176"));
+        assert_eq!(id.channel_id.as_deref(), Some("UC1234567890123456789012"));
+        assert!(id.is_premium);
+    }
+
+    #[test]
+    fn netscape_stub_has_valid_header_and_wipes_on_drop() {
+        let path = {
+            let stub = TempCookieFile::allocate_netscape_stub().unwrap();
+            let p = stub.path().to_path_buf();
+            let text = std::fs::read_to_string(&p).unwrap();
+            assert!(text.starts_with("# Netscape HTTP Cookie File"));
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o600);
+            }
+            p
+        };
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn parses_ytdlp_python_shebang_and_browser_specs() {
+        assert_eq!(
+            parse_shebang_python_line("#!/opt/homebrew/Cellar/yt-dlp/2026.8.19_1/libexec/bin/python\n"),
+            Some(PathBuf::from("/opt/homebrew/Cellar/yt-dlp/2026.8.19_1/libexec/bin/python"))
+        );
+        assert_eq!(
+            parse_shebang_python_line("#!/usr/bin/env python3"),
+            Some(PathBuf::from("python3"))
+        );
+        assert_eq!(parse_shebang_python_line("#!/bin/sh"), None);
+        assert_eq!(parse_shebang_python_line("not a shebang"), None);
+
+        assert_eq!(split_browser_spec("edge"), ("edge", None));
+        assert_eq!(
+            split_browser_spec("chromium:/Users/test/Library/Application Support/Arc/User Data"),
+            ("chromium", Some("/Users/test/Library/Application Support/Arc/User Data"))
+        );
+    }
+
+    #[test]
+    fn formats_friendly_browser_cookie_errors_without_leaking_temp_paths() {
+        let missing = format_browser_cookie_error(
+            BrowserKind::Firefox,
+            "ERROR: could not find firefox cookies database in '/Users/demo/Library/Application Support/Firefox/Profiles'",
+        );
+        assert!(missing.contains("No Firefox profile found"));
+        assert!(!missing.contains("zeflux-ck-"));
+
+        let safari_perm = format_browser_cookie_error(
+            BrowserKind::Safari,
+            "PermissionError: [Errno 1] Operation not permitted: '~/Library/Containers/com.apple.Safari'",
+        );
+        assert!(safari_perm.contains("Full Disk Access"));
+
+        let keychain_deny = format_browser_cookie_error(
+            BrowserKind::Edge,
+            "ERROR: Failed to get Edge Safe Storage password from macOS Keychain (user canceled)",
+        );
+        assert!(keychain_deny.contains("Keychain"));
+        assert!(keychain_deny.contains("Edge"));
+
+        let empty = format_browser_cookie_error(BrowserKind::Chrome, "");
+        assert!(empty.contains("No signed-in YouTube session found in Chrome"));
+    }
+}

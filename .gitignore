@@ -1,0 +1,53 @@
+# Rust / Cargo build outputs
+/target
+target/
+**/*.rs.bk
+*.pdb
+
+# Packaged macOS release artifacts & installers
+/dist
+dist/
+*.dmg
+*.app
+*.app/
+*.pkg
+*.icns
+
+# Local SQLite databases & WAL journals (user history, playlists, preferences)
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+
+# Sensitive credentials, session cookies & environment secrets
+*cookies*.txt
+cookies/
+.env
+.env.*
+*.pem
+*.key
+*.p12
+secrets.*
+
+# Logs, temporary & scratch files
+*.log
+tmp/
+/tmp
+*.tmp
+*.swp
+*.swo
+*~
+
+# macOS & IDE metadata
+.DS_Store
+**/.DS_Store
+.AppleDouble
+.LSOverride
+Icon?
+._*
+.vscode/
+.idea/
+*.iml

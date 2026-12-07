@@ -1,0 +1,20 @@
+[package]
+name = "zeflux-media"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+zeflux-core = { workspace = true }
+cpal = { workspace = true }
+rustfft = { workspace = true }
+ringbuf = { workspace = true }
+symphonia = { workspace = true }
+gpui = { workspace = true }
+image = { workspace = true }
+smallvec = { workspace = true }
+parking_lot = { workspace = true }
+anyhow = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+serde = { workspace = true }

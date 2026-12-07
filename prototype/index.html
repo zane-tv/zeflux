@@ -1,0 +1,1240 @@
+<!DOCTYPE html>
+<html lang="en" data-atmosphere="light">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>zeflux</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='56' y1='8' x2='8' y2='56' gradientUnits='userSpaceOnUse'%3E%3Cstop offset='0%25' stop-color='%230447ff'/%3E%3Cstop offset='50%25' stop-color='%23ff3d8b'/%3E%3Cstop offset='100%25' stop-color='%23ff4704'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='64' height='64' rx='16' fill='%230b0a09'/%3E%3Cpath d='M8 8H50L20 38H8L26 20H8V8Z' fill='%23f7f5f2'/%3E%3Cpath d='M56 56H14L44 26H56L38 44H56V56Z' fill='%23f7f5f2'/%3E%3Cpath d='M53 8H56V11L11 56H8V53L53 8Z' fill='url(%23g)'/%3E%3C/svg%3E">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Geist+Mono:wght@400;500&family=Inter:wght@300;400;500;600&family=Plus+Jakarta+Sans:wght@300;400;500&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div id="app" class="app-window" data-view="watch" data-rail="expanded" data-inspector="closed" data-stage-mode="cinema">
+    <!-- Hidden Local Audio File Picker -->
+    <input type="file" id="local-audio-input" accept="audio/*,.mp3,.wav,.flac,.ogg,.m4a,.aac" hidden>
+
+    <!-- Drag & Drop Full-Window Audio Overlay -->
+    <div id="drop-overlay" class="drop-overlay" aria-hidden="true">
+      <div class="drop-overlay-card">
+        <div class="drop-overlay-icon" aria-hidden="true">
+          <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M9 18V5l12-2v13"/>
+            <circle cx="6" cy="18" r="3"/>
+            <circle cx="18" cy="16" r="3"/>
+          </svg>
+        </div>
+        <h2 class="drop-overlay-title">Drop Audio File</h2>
+        <p class="drop-overlay-sub">MP3 · WAV · FLAC · OGG</p>
+      </div>
+    </div>
+
+    <!-- =====================================================
+         1. CUSTOM SCULPTED DESKTOP APP BAR (52px)
+            Monochrome-until-hover hardware controls, Brand Context,
+            Sculpted Command & Live-Signal Pill, Instrument Cluster
+    ====================================================== -->
+    <header id="custom-appbar" class="titlebar" role="banner">
+      <div class="titlebar-left">
+        <!-- Custom Architectural Monochrome-Until-Hover Window Controls -->
+        <div class="win-controls" aria-label="Window controls">
+          <button id="btn-win-close" class="win-ctrl win-ctrl-close" type="button" title="Hide to Editorial (Close)" aria-label="Close">
+            <svg width="7" height="7" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round">
+              <line x1="2" y1="2" x2="8" y2="8"/>
+              <line x1="8" y1="2" x2="2" y2="8"/>
+            </svg>
+          </button>
+          <button id="btn-win-min" class="win-ctrl win-ctrl-min" type="button" title="Minimize to Floating PiP Mini-Player" aria-label="Minimize">
+            <svg width="7" height="7" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round">
+              <line x1="1.8" y1="5" x2="8.2" y2="5"/>
+            </svg>
+          </button>
+          <button id="btn-win-max" class="win-ctrl win-ctrl-max" type="button" title="Toggle Theater Focus / Fullscreen" aria-label="Theater Focus">
+            <svg width="7" height="7" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+              <polyline points="5.6 1.8 8.2 1.8 8.2 4.4"/>
+              <polyline points="4.4 8.2 1.8 8.2 1.8 5.6"/>
+              <line x1="8" y1="2" x2="2" y2="8"/>
+            </svg>
+          </button>
+        </div>
+
+        <span class="appbar-divider" aria-hidden="true"></span>
+
+        <button id="btn-rail-toggle" class="icon-btn" type="button" title="Toggle Navigation Rail" aria-label="Toggle Navigation Rail">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="3" y="4" width="18" height="16" rx="3"/>
+            <line x1="9" y1="4" x2="9" y2="20"/>
+          </svg>
+        </button>
+
+        <!-- Unified History Navigation Capsule -->
+        <div class="nav-history-pill" role="group" aria-label="History Navigation">
+          <button id="btn-nav-back" class="nav-hist-btn" type="button" title="Back" aria-label="Back" disabled>
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+              <polyline points="15 18 9 12 15 6"/>
+            </svg>
+          </button>
+          <span class="nav-hist-sep" aria-hidden="true"></span>
+          <button id="btn-nav-forward" class="nav-hist-btn" type="button" title="Forward" aria-label="Forward" disabled>
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+              <polyline points="9 18 15 12 9 6"/>
+            </svg>
+          </button>
+        </div>
+
+        <!-- Workspace Context Pill with Zeflux Resonant Aperture Optical Mark (18px) -->
+        <button id="btn-context-pill" class="context-pill" type="button" title="Workspace Context · Click to switch Stage / Watch">
+          <span id="zeflux-appbar-logo" class="appbar-logo-slot" aria-hidden="true">
+            <svg class="zeflux-mark-optical" width="18" height="18" viewBox="0 0 64 64" fill="none" aria-hidden="true">
+              <defs>
+                <linearGradient id="zf-grad-appbar" x1="56" y1="8" x2="8" y2="56" gradientUnits="userSpaceOnUse">
+                  <stop offset="0%" stop-color="#0447ff"/>
+                  <stop offset="50%" stop-color="#ff3d8b"/>
+                  <stop offset="100%" stop-color="#ff4704"/>
+                </linearGradient>
+              </defs>
+              <path d="M8 8H50L20 38H8L26 20H8V8Z" fill="currentColor"/>
+              <path d="M56 56H14L44 26H56L38 44H56V56Z" fill="currentColor"/>
+              <path class="zeflux-mark-beam" d="M53 8H56V11L11 56H8V53L53 8Z" fill="url(#zf-grad-appbar)"/>
+            </svg>
+          </span>
+          <span id="titlebar-breadcrumb" class="titlebar-breadcrumb" aria-live="polite">
+            <span class="crumb-root">Watch</span>
+            <span class="crumb-sep">·</span>
+            <span class="crumb-sub">Editorial</span>
+          </span>
+        </button>
+      </div>
+
+      <!-- Center Zone: Sculpted 34px Command & Live-Signal Pill -->
+      <div class="titlebar-center">
+        <button id="btn-command-pill" class="command-pill" type="button" aria-label="Open Command Palette">
+          <span class="command-signal-cluster" aria-hidden="true">
+            <canvas id="command-minibars" width="18" height="12"></canvas>
+            <svg class="command-pill-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="11" cy="11" r="7.5"/>
+              <line x1="20" y1="20" x2="16.4" y2="16.4"/>
+            </svg>
+          </span>
+          <span class="command-pill-placeholder">Search or paste URL…</span>
+          <kbd class="keycap">⌘K</kbd>
+        </button>
+      </div>
+
+      <!-- Right Zone: Hardware-Grade Instrument Cluster (Zero Orphan Buttons) -->
+      <div class="titlebar-right">
+        <!-- Live Signal Telemetry Pill (Click to toggle Eco Mode) -->
+        <button id="btn-appbar-telemetry" class="appbar-telemetry-pill" type="button" title="Live Signal Telemetry · Click to toggle GPU Eco Mode" aria-pressed="false">
+          <span class="telemetry-signal-dot" aria-hidden="true"></span>
+          <span id="appbar-telemetry-text">OPUS 160K · 120Hz</span>
+        </button>
+
+        <!-- Dual-Atmosphere Sliding Segmented Switch (Editorial <-> Cinema) -->
+        <div id="atmosphere-switch" class="atmosphere-switch" role="group" aria-label="Atmosphere Switch (L)">
+          <span class="atmo-switch-thumb" aria-hidden="true"></span>
+          <button id="btn-atmo-light" class="atmo-seg-btn is-active" data-atmo-target="light" type="button" title="Editorial Light (L)">
+            <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <circle cx="12" cy="12" r="4.5"/>
+              <line x1="12" y1="2.5" x2="12" y2="5"/><line x1="12" y1="19" x2="12" y2="21.5"/>
+              <line x1="2.5" y1="12" x2="5" y2="12"/><line x1="19" y1="12" x2="21.5" y2="12"/>
+            </svg>
+            <span>Editorial</span>
+          </button>
+          <button id="btn-atmo-cinema" class="atmo-seg-btn" data-atmo-target="cinema" type="button" title="Obsidian Cinema (L)">
+            <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>
+            </svg>
+            <span>Cinema</span>
+          </button>
+        </div>
+
+        <!-- Unified Companion Pill Group (Menu Bar · PiP · Inspector) -->
+        <div class="companion-pill-group" role="group" aria-label="Desktop Companions">
+          <button id="btn-menubar-trigger" class="companion-seg-btn menubar-trigger" type="button" title="Menu Bar Companion" aria-label="Menu Bar Companion" aria-expanded="false">
+            <canvas id="titlebar-minibars" width="18" height="12" aria-hidden="true"></canvas>
+          </button>
+          <span class="companion-sep" aria-hidden="true"></span>
+          <button id="btn-pip-toggle" class="companion-seg-btn" type="button" title="Floating Mini-Player (P)" aria-label="Toggle Mini-Player">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="3" y="4" width="18" height="16" rx="2.5"/>
+              <rect x="12" y="12" width="7" height="5" rx="1.2" fill="currentColor" fill-opacity="0.24"/>
+            </svg>
+          </button>
+          <span class="companion-sep" aria-hidden="true"></span>
+          <button id="btn-inspector-toggle" class="companion-seg-btn" type="button" title="Toggle Inspector (I)" aria-label="Toggle Inspector" aria-expanded="false">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="3" y="4" width="18" height="16" rx="3"/>
+              <line x1="15" y1="4" x2="15" y2="20"/>
+            </svg>
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <!-- Whisper App Bar Action Toast (Theater Focus / Minimize / Eco) -->
+    <div id="appbar-toast" class="appbar-toast" role="status" aria-live="polite"></div>
+
+    <!-- =====================================================
+         APP SHELL BODY: RAIL + WORKSPACE + INSPECTOR
+    ====================================================== -->
+    <div class="app-body">
+      <!-- 2. COLLAPSIBLE EDITORIAL RAIL (224px / 64px) -->
+      <aside id="editorial-rail" class="editorial-rail" aria-label="Primary Navigation">
+        <div class="rail-brand">
+          <button id="btn-brand-home" class="brand-lockup" type="button" title="About Zeflux">
+            <!-- Expanded Rail: Custom Vector Horizontal Wordmark Lockup -->
+            <svg class="zeflux-wordmark rail-wordmark-svg" width="106" height="23" viewBox="0 0 220 48" fill="none" role="img" aria-label="Zeflux">
+              <defs>
+                <linearGradient id="zf-grad-rail-wm" x1="56" y1="8" x2="8" y2="56" gradientUnits="userSpaceOnUse">
+                  <stop offset="0%" stop-color="#0447ff"/>
+                  <stop offset="50%" stop-color="#ff3d8b"/>
+                  <stop offset="100%" stop-color="#ff4704"/>
+                </linearGradient>
+              </defs>
+              <g transform="translate(8.3333, 1.3333) scale(0.708333)">
+                <path d="M8 8H50L20 38H8L26 20H8V8Z" fill="currentColor"/>
+                <path d="M56 56H14L44 26H56L38 44H56V56Z" fill="currentColor"/>
+                <path class="zeflux-mark-beam" d="M53 8H56V11L11 56H8V53L53 8Z" fill="url(#zf-grad-rail-wm)"/>
+              </g>
+              <g fill="currentColor" transform="translate(8, 0)">
+                <path d="M58.5 16.5H79.2V19.9L63.5 35.1H79.6V38.5H58V35.2L73.7 19.9H58.5V16.5Z"/>
+                <path fill-rule="evenodd" clip-rule="evenodd" d="M97.4 16C104.5 16 109.2 20.8 109.2 27.6V29H89.5C89.9 33.2 93.0 35.7 97.7 35.7C101.0 35.7 103.5 34.4 105.0 32.3L108.1 34.3C106.0 37.3 102.4 39.1 97.5 39.1C90.0 39.1 85.3 34.2 85.3 27.5C85.3 20.8 90.0 16 97.4 16ZM104.9 25.8C104.6 21.8 101.7 19.3 97.4 19.3C93.2 19.3 90.1 21.9 89.6 25.8H104.9Z"/>
+                <path d="M118.2 19.9H113.8V16.5H118.2V14.2C118.2 9.1 121.3 6.5 126.3 6.5C127.9 6.5 129.2 6.7 130.1 7.0V10.4C129.2 10.1 128.3 9.9 127.1 9.9C123.8 9.9 122.3 11.4 122.3 14.5V16.5H129.1V19.9H122.3V38.5H118.2V19.9Z"/>
+                <path d="M135.2 7.0H139.3V38.5H135.2V7.0Z"/>
+                <path d="M168.0 38.5H164.0V34.9C162.3 37.5 159.4 39.1 155.6 39.1C149.9 39.1 146.1 35.5 146.1 29.4V16.5H150.2V28.7C150.2 33.1 152.5 35.5 156.6 35.5C160.9 35.5 163.9 32.5 163.9 27.8V16.5H168.0V38.5Z"/>
+                <path d="M174.5 16.5H179.4L185.9 24.9L192.4 16.5H197.2L188.3 27.3L197.7 38.5H192.8L185.8 29.8L178.9 38.5H174.0L183.3 27.3L174.5 16.5Z"/>
+              </g>
+            </svg>
+            <!-- Collapsed Rail: Pure Monochrome 18px Glyph -->
+            <svg class="zeflux-mark-mono rail-mono-glyph" width="18" height="18" viewBox="0 0 64 64" fill="currentColor" aria-hidden="true">
+              <path d="M8 8H50L20 38H8L26 20H8V8Z"/>
+              <path d="M56 56H14L44 26H56L38 44H56V56Z"/>
+            </svg>
+            <span id="rail-signal-dot" class="brand-signal-dot" aria-hidden="true"></span>
+          </button>
+        </div>
+
+        <nav class="rail-nav" aria-label="Views">
+          <button class="rail-nav-item is-active" data-nav="watch" type="button" title="Watch">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="2.5" y="4.5" width="19" height="15" rx="3"/>
+              <polygon points="10 9.5 15.5 12 10 14.5 10 9.5" fill="currentColor" stroke="none"/>
+            </svg>
+            <span class="rail-label">Watch</span>
+          </button>
+
+          <button class="rail-nav-item" data-nav="listen" type="button" title="Listen">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="8.5"/>
+              <circle cx="12" cy="12" r="2.5"/>
+            </svg>
+            <span class="rail-label">Listen</span>
+          </button>
+
+          <button class="rail-nav-item" data-nav="stage" type="button" title="Unified Stage">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M4 7.5A2.5 2.5 0 0 1 6.5 5h11A2.5 2.5 0 0 1 20 7.5v9a2.5 2.5 0 0 1-2.5 2.5h-11A2.5 2.5 0 0 1 4 16.5v-9Z"/>
+              <path d="M8 15c1.5-4 3-6 4-6s2.5 2 4 6"/>
+            </svg>
+            <span class="rail-label">Stage</span>
+            <span id="rail-stage-badge" class="rail-live-badge">LIVE</span>
+          </button>
+
+          <button class="rail-nav-item" data-nav="library" type="button" title="Library">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M4 19.5V5.5A1.5 1.5 0 0 1 5.5 4h4.2l1.8 2h7A1.5 1.5 0 0 1 20 7.5v12a1.5 1.5 0 0 1-1.5 1.5h-13A1.5 1.5 0 0 1 4 19.5Z"/>
+            </svg>
+            <span class="rail-label">Library</span>
+          </button>
+        </nav>
+
+        <div class="rail-scroll">
+          <div class="rail-section">
+            <div class="rail-section-header">
+              <span>SUBSCRIPTIONS</span>
+              <span class="mono-micro">6</span>
+            </div>
+            <ul id="rail-subscriptions" class="rail-list"></ul>
+          </div>
+
+          <div class="rail-section">
+            <div class="rail-section-header">
+              <span>PLAYLISTS</span>
+              <span class="mono-micro">3</span>
+            </div>
+            <ul id="rail-playlists" class="rail-list"></ul>
+          </div>
+        </div>
+
+        <div class="rail-footer">
+          <button id="btn-rail-upload" class="rail-tool-btn" type="button" title="Open Local Audio">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+              <polyline points="17 8 12 3 7 8"/>
+              <line x1="12" y1="3" x2="12" y2="15"/>
+            </svg>
+            <span class="rail-label">Open File</span>
+          </button>
+
+          <button id="btn-rail-mic" class="rail-tool-btn" type="button" title="Microphone Input" aria-pressed="false">
+            <span class="mic-live-dot" aria-hidden="true"></span>
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="9" y="2.5" width="6" height="11" rx="3"/>
+              <path d="M5 10.5a7 7 0 0 0 14 0"/>
+              <line x1="12" y1="17.5" x2="12" y2="21.5"/>
+            </svg>
+            <span class="rail-label">Mic</span>
+          </button>
+        </div>
+      </aside>
+
+      <!-- 3. MAIN WORKSPACE & FLOATING CAPSULE HOST -->
+      <main id="workspace-shell" class="workspace-shell">
+        <!-- VIEW A: WATCH HOME (Editorial Light) -->
+        <section id="view-watch" class="workspace-view is-active" aria-label="Watch Home">
+          <div class="editorial-container">
+            <div class="view-header">
+              <div class="view-title-group">
+                <h1 class="display-heading">Watch</h1>
+              </div>
+              <div id="watch-filter-bar" class="pill-filter-group" role="tablist" aria-label="Watch filters">
+                <button class="filter-pill is-active" data-watch-filter="all" type="button">All</button>
+                <button class="filter-pill" data-watch-filter="live" type="button">Live</button>
+                <button class="filter-pill" data-watch-filter="essay" type="button">Essays</button>
+                <button class="filter-pill" data-watch-filter="studio" type="button">Acoustic</button>
+              </div>
+            </div>
+
+            <!-- Signature Editorial Magazine Hero Card -->
+            <article id="watch-hero-card" class="editorial-hero-card">
+              <div class="hero-copy">
+                <div class="hero-kicker-row">
+                  <span id="hero-telemetry-pill" class="telemetry-pill">4K60 HDR · OPUS 160K · -14.1 LUFS</span>
+                </div>
+                <h2 id="hero-title" class="hero-display-title">Spaces — Live at Funkhaus Berlin</h2>
+                <p id="hero-meta" class="hero-meta">Nils Frahm Live · 2.4M views</p>
+                <p id="hero-blurb" class="hero-blurb">Recorded direct to analog tape inside Berlin's historic wood-paneled broadcast hall. Felt piano harmonics colliding with modular Space Echo sweeps.</p>
+                <div class="hero-actions">
+                  <button id="btn-hero-cinema" class="btn-pill btn-pill-primary" type="button">
+                    <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor">
+                      <polygon points="6 4 20 12 6 20 6 4"/>
+                    </svg>
+                    <span>Watch</span>
+                  </button>
+                  <button id="btn-hero-audio" class="btn-pill btn-pill-outline" type="button">
+                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
+                      <circle cx="12" cy="12" r="8"/>
+                      <circle cx="12" cy="12" r="2.5"/>
+                    </svg>
+                    <span>Audio</span>
+                  </button>
+                </div>
+              </div>
+
+              <div class="hero-media-frame" id="hero-media-trigger" role="button" tabindex="0" aria-label="Play Spaces — Live at Funkhaus Berlin">
+                <canvas id="hero-preview-canvas" class="hero-preview-canvas"></canvas>
+                <div class="hero-media-hud">
+                  <span class="hero-hud-badge">04:46</span>
+                </div>
+              </div>
+            </article>
+
+            <!-- Continue Watching Filmstrip -->
+            <section class="editorial-section">
+              <div class="section-header">
+                <h2 class="section-title">Continue Watching</h2>
+              </div>
+              <div id="watch-filmstrip" class="filmstrip-grid"></div>
+            </section>
+
+            <!-- Asymmetric Curated Subscriptions -->
+            <section class="editorial-section">
+              <div class="section-header">
+                <h2 class="section-title">Channels</h2>
+              </div>
+              <div id="watch-asymmetric-grid" class="asymmetric-grid"></div>
+            </section>
+          </div>
+        </section>
+
+        <!-- VIEW B: LISTEN HOME (Editorial Light) -->
+        <section id="view-listen" class="workspace-view" aria-label="Listen Home">
+          <div class="editorial-container">
+            <div class="view-header">
+              <div class="view-title-group">
+                <h1 class="display-heading">Listen</h1>
+              </div>
+            </div>
+
+            <!-- Audio Sphere Quick Picks -->
+            <section class="editorial-section">
+              <div class="section-header">
+                <h2 class="section-title">Quick Picks</h2>
+              </div>
+              <div id="listen-spheres-grid" class="spheres-grid"></div>
+            </section>
+
+            <!-- Editorial Album & Session Shelf -->
+            <section class="editorial-section">
+              <div class="section-header">
+                <h2 class="section-title">Releases</h2>
+                <div id="listen-filter-bar" class="pill-filter-group">
+                  <button class="filter-pill is-active" data-listen-filter="all" type="button">All</button>
+                  <button class="filter-pill" data-listen-filter="cinematic" type="button">Cinematic</button>
+                  <button class="filter-pill" data-listen-filter="ambient" type="button">Ambient</button>
+                  <button class="filter-pill" data-listen-filter="lofi" type="button">Acoustic</button>
+                </div>
+              </div>
+              <div id="listen-shelf-grid" class="listen-shelf-grid"></div>
+            </section>
+          </div>
+        </section>
+
+        <!-- VIEW C: UNIFIED SEAMLESS STAGE (Cinema Video <-> Audio Studio) -->
+        <section id="view-stage" class="workspace-view view-stage" aria-label="Unified Stage">
+          <!-- Ambient Cinema Aura Layer -->
+          <div id="stage-aura-layer" class="stage-aura-layer" aria-hidden="true"></div>
+          <!-- Subtle Film Grain Layer -->
+          <div id="stage-grain-layer" class="stage-grain-layer" aria-hidden="true"></div>
+
+          <!-- Top Floating Stage Controls -->
+          <div class="stage-topbar">
+            <!-- Video <-> Audio Morph Switch (M) -->
+            <div class="segmented-pill" role="tablist" aria-label="Stage Mode">
+              <button id="btn-stage-cinema" class="seg-btn is-active" data-stage-target="cinema" type="button">
+                <span>Cinema Video</span>
+              </button>
+              <button id="btn-stage-audio" class="seg-btn" data-stage-target="audio" type="button">
+                <span>Audio Studio</span>
+              </button>
+              <kbd class="seg-keycap">M</kbd>
+            </div>
+
+            <!-- 4 Visualizer Scene Pills (V) -->
+            <div id="visualizer-pills" class="visualizer-pills" role="tablist" aria-label="Visualizer Scene">
+              <button class="vis-pill is-active" data-vis="orb" type="button">Orb</button>
+              <button class="vis-pill" data-vis="silk" type="button">Silk</button>
+              <button class="vis-pill" data-vis="contour" type="button">Contour</button>
+              <button class="vis-pill" data-vis="lyrics" type="button">Lyrics</button>
+              <kbd class="seg-keycap">V</kbd>
+            </div>
+
+            <!-- Stage Right Controls: Eco + Atmosphere + Live Telemetry -->
+            <div class="stage-right-pills">
+              <button id="btn-stage-eco" class="pill-chip stage-chip" type="button" aria-pressed="false" title="Toggle GPU Eco Throttle">
+                <span class="eco-dot" aria-hidden="true"></span>
+                <span id="stage-eco-label">120Hz</span>
+              </button>
+
+              <button id="btn-stage-atmosphere" class="pill-chip stage-chip" type="button" title="Switch Editorial Light / Obsidian Cinema (L)">
+                <span id="stage-atmo-label">Obsidian</span>
+                <kbd class="keycap keycap-subtle">L</kbd>
+              </button>
+
+              <div id="stage-telemetry-pill" class="telemetry-pill stage-telemetry" aria-live="off">
+                4K60 HDR · -14.1 LUFS · 60 FPS
+              </div>
+            </div>
+          </div>
+
+          <!-- Main Stage Viewport (Morphs seamlessly between 16:9 Cinema Frame & Full-Bleed Audio Studio) -->
+          <div id="stage-viewport" class="stage-viewport stage-mode-cinema">
+            <div id="stage-frame" class="stage-frame">
+              <canvas id="stage-canvas" class="stage-canvas"></canvas>
+
+              <!-- Kinetic Lyrics Overlay (Shown cleanly in Lyrics visualizer scene) -->
+              <div id="kinetic-lyrics-layer" class="kinetic-lyrics-layer" aria-live="polite" aria-hidden="true">
+                <div id="kinetic-lyrics-track" class="kinetic-lyrics-track"></div>
+              </div>
+
+              <!-- Audio Studio Whisper Overlay (Visible in Audio Studio mode) -->
+              <div id="stage-audio-overlay" class="stage-audio-overlay">
+                <div class="audio-overlay-meta">
+                  <h2 id="stage-audio-title" class="stage-audio-title">Spaces — Live at Funkhaus Berlin</h2>
+                  <p id="stage-audio-artist" class="stage-audio-artist">Nils Frahm Live · Funkhaus Hall A</p>
+                </div>
+                <div class="audio-overlay-meters" aria-hidden="true">
+                  <div class="meter-readout">
+                    <span class="meter-label">SUB</span>
+                    <span id="meter-sub" class="meter-val">0.00</span>
+                  </div>
+                  <div class="meter-readout">
+                    <span class="meter-label">VOCAL</span>
+                    <span id="meter-vocal" class="meter-val">0.00</span>
+                  </div>
+                  <div class="meter-readout">
+                    <span class="meter-label">BPM</span>
+                    <span id="meter-bpm" class="meter-val">92</span>
+                  </div>
+                </div>
+              </div>
+
+              <!-- SponsorBlock Skip Toast -->
+              <div id="sponsor-toast" class="sponsor-toast" role="status" aria-live="polite">
+                <span class="sponsor-dot" aria-hidden="true"></span>
+                <span id="sponsor-toast-text">SponsorBlock skipped segment</span>
+                <button id="btn-sponsor-unskip" class="sponsor-unskip-btn" type="button">Jump Back</button>
+              </div>
+            </div>
+
+            <!-- Cinema Metadata Strip (cleanly below 16:9 frame in Cinema Mode — zero canvas overlap) -->
+            <div id="stage-cinema-caption" class="stage-cinema-caption">
+              <div class="cinema-caption-left">
+                <h2 id="stage-cinema-title" class="cinema-title">Spaces — Live at Funkhaus Berlin</h2>
+                <div class="cinema-meta-line">
+                  <span id="stage-cinema-artist">Nils Frahm Live</span>
+                  <span class="dot-sep">·</span>
+                  <span id="stage-cinema-chapter" class="cinema-chapter-chip">I. Acoustic Overture</span>
+                </div>
+              </div>
+              <div class="cinema-caption-right">
+                <span id="stage-sponsor-badge" class="sponsor-status-pill">
+                  <span class="sponsor-dot"></span>
+                  <span>SponsorBlock</span>
+                </span>
+                <button id="btn-cinema-open-chapters" class="pill-chip stage-chip" type="button">Chapters</button>
+                <button id="btn-cinema-open-eq" class="pill-chip stage-chip" type="button">EQ</button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- VIEW D: LIBRARY (Editorial Light) -->
+        <section id="view-library" class="workspace-view" aria-label="Library">
+          <div class="editorial-container">
+            <div class="view-header">
+              <div class="view-title-group">
+                <h1 class="display-heading">Library</h1>
+              </div>
+              <div id="library-tabs" class="pill-filter-group" role="tablist">
+                <button class="filter-pill is-active" data-lib-tab="cached" type="button">Local</button>
+                <button class="filter-pill" data-lib-tab="liked" type="button">Liked</button>
+                <button class="filter-pill" data-lib-tab="history" type="button">History</button>
+              </div>
+            </div>
+
+            <!-- Local Audio Drop-Zone -->
+            <div id="library-dropzone" class="library-dropzone">
+              <div class="dropzone-copy">
+                <h2 class="dropzone-title">Drop local audio</h2>
+                <p class="dropzone-sub">MP3 · WAV · FLAC · OGG</p>
+              </div>
+              <div class="dropzone-actions">
+                <button id="btn-lib-upload" class="btn-pill btn-pill-primary" type="button">Open File</button>
+                <button id="btn-lib-mic" class="btn-pill btn-pill-outline" type="button">
+                  <span class="mic-live-dot"></span>
+                  <span>Mic</span>
+                </button>
+              </div>
+            </div>
+
+            <!-- Editorial Library Table -->
+            <div class="library-table-card">
+              <div class="library-table-head">
+                <span>TITLE &amp; ARTIST</span>
+                <span>FORMAT</span>
+                <span>DURATION</span>
+                <span>STATE</span>
+              </div>
+              <div id="library-track-list" class="library-track-list"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- =====================================================
+             5. FLOATING PLAYBACK CAPSULE (68px, 9999px pill)
+        ====================================================== -->
+        <div id="playback-capsule" class="playback-capsule" role="region" aria-label="Playback Controls">
+          <!-- Left: Artwork + Track Identity -->
+          <button id="btn-capsule-stage" class="capsule-track" type="button" title="Open Unified Stage">
+            <div class="capsule-art-wrap">
+              <canvas id="capsule-art-canvas" width="88" height="88"></canvas>
+            </div>
+            <div class="capsule-track-text">
+              <div class="capsule-title-row">
+                <span id="capsule-title" class="capsule-title">Spaces — Live at Funkhaus Berlin</span>
+              </div>
+              <div class="capsule-sub-row">
+                <span id="capsule-artist" class="capsule-artist">Nils Frahm Live</span>
+                <span id="capsule-codec" class="capsule-codec">4K60</span>
+              </div>
+            </div>
+          </button>
+
+          <!-- Center: Transport + Interactive Tactile Waveform Scrubber -->
+          <div class="capsule-center">
+            <div class="capsule-transport">
+              <button id="btn-prev" class="transport-btn" type="button" title="Previous Track" aria-label="Previous Track">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor">
+                  <rect x="4" y="5" width="2.4" height="14" rx="1"/>
+                  <polygon points="19 5.5 8.5 12 19 18.5 19 5.5"/>
+                </svg>
+              </button>
+
+              <button id="btn-play-pause" class="play-pause-btn" type="button" title="Play / Pause (Space)" aria-label="Play">
+                <svg id="icon-play" width="15" height="15" viewBox="0 0 24 24" fill="currentColor">
+                  <polygon points="7 4.5 20 12 7 19.5 7 4.5"/>
+                </svg>
+                <svg id="icon-pause" width="14" height="14" viewBox="0 0 24 24" fill="currentColor" hidden>
+                  <rect x="6" y="4.5" width="4.2" height="15" rx="1.2"/>
+                  <rect x="13.8" y="4.5" width="4.2" height="15" rx="1.2"/>
+                </svg>
+              </button>
+
+              <button id="btn-next" class="transport-btn" type="button" title="Next Track" aria-label="Next Track">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor">
+                  <polygon points="5 5.5 15.5 12 5 18.5 5 5.5"/>
+                  <rect x="17.6" y="5" width="2.4" height="14" rx="1"/>
+                </svg>
+              </button>
+            </div>
+
+            <div class="capsule-scrubber-wrap">
+              <span id="time-current" class="timecode">00:00</span>
+              <div id="scrubber-container" class="scrubber-container">
+                <canvas id="capsule-waveform" class="capsule-waveform" aria-label="Audio Waveform Scrubber"></canvas>
+                <div id="scrubber-tooltip" class="scrubber-tooltip" aria-hidden="true">00:00 · Chapter</div>
+              </div>
+              <span id="time-duration" class="timecode">04:46</span>
+            </div>
+          </div>
+
+          <!-- Right: Morph (M), Visual (V), Volume, PiP (P), Inspector (I) -->
+          <div class="capsule-right">
+            <button id="btn-capsule-morph" class="capsule-pill-btn" type="button" title="Morph Video ↔ Audio Studio (M)">
+              <span id="capsule-morph-label">Audio</span>
+              <kbd class="mini-key">M</kbd>
+            </button>
+
+            <button id="btn-capsule-vis" class="capsule-icon-btn" type="button" title="Cycle Visualizer Scene (V)" aria-label="Cycle Visualizer">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round">
+                <circle cx="12" cy="12" r="8"/>
+                <path d="M8.5 12c1.2-2.8 2.4-2.8 3.5 0s2.3 2.8 3.5 0"/>
+              </svg>
+            </button>
+
+            <div class="capsule-volume">
+              <button id="btn-mute" class="capsule-icon-btn" type="button" title="Mute / Unmute" aria-label="Mute">
+                <svg id="icon-vol-on" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+                  <polygon points="11 5 6 9 2.5 9 2.5 15 6 15 11 19 11 5"/>
+                  <path d="M15.5 8.5a5 5 0 0 1 0 7"/>
+                </svg>
+                <svg id="icon-vol-off" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" hidden>
+                  <polygon points="11 5 6 9 2.5 9 2.5 15 6 15 11 19 11 5"/>
+                  <line x1="21" y1="9" x2="15" y2="15"/>
+                  <line x1="15" y1="9" x2="21" y2="15"/>
+                </svg>
+              </button>
+              <input id="volume-slider" class="micro-slider" type="range" min="0" max="1" step="0.01" value="0.82" aria-label="Master Volume">
+            </div>
+
+            <button id="btn-capsule-pip" class="capsule-icon-btn" type="button" title="Floating PiP Mini-Player (P)" aria-label="Floating PiP">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="3" y="4" width="18" height="16" rx="2.5"/>
+                <rect x="12" y="12" width="7" height="5" rx="1" fill="currentColor" fill-opacity="0.24"/>
+              </svg>
+            </button>
+
+            <button id="btn-capsule-inspector" class="capsule-icon-btn" type="button" title="Toggle Inspector (I)" aria-label="Toggle Inspector">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+                <line x1="4" y1="7" x2="20" y2="7"/>
+                <line x1="4" y1="12" x2="16" y2="12"/>
+                <line x1="4" y1="17" x2="12" y2="17"/>
+              </svg>
+            </button>
+          </div>
+        </div>
+      </main>
+
+      <!-- =====================================================
+           4. TOGGLEABLE RIGHT INSPECTOR (340px)
+      ====================================================== -->
+      <aside id="right-inspector" class="right-inspector" aria-label="Studio Inspector">
+        <div class="inspector-inner">
+          <div class="inspector-header">
+            <div id="inspector-tabs" class="inspector-tabs" role="tablist">
+              <button class="insp-tab is-active" data-insp-tab="queue" type="button">Queue</button>
+              <button class="insp-tab" data-insp-tab="lyrics" type="button">Lyrics</button>
+              <button class="insp-tab" data-insp-tab="chapters" type="button">Chapters</button>
+              <button class="insp-tab" data-insp-tab="dsp" type="button">EQ</button>
+              <button class="insp-tab" data-insp-tab="ambient" type="button">Ambient</button>
+            </div>
+          </div>
+
+          <div class="inspector-body">
+            <!-- Panel 1: Queue -->
+            <div id="insp-panel-queue" class="insp-panel is-active">
+              <div class="insp-card">
+                <div class="insp-card-row">
+                  <div class="insp-label">Crossfade</div>
+                  <span id="crossfade-val" class="mono-val">4.0s</span>
+                </div>
+                <input id="crossfade-slider" class="studio-slider" type="range" min="0" max="12" step="0.5" value="4" aria-label="Crossfade Duration">
+              </div>
+
+              <div class="insp-section-label">
+                <span>UP NEXT</span>
+                <span id="queue-count" class="mono-micro">6 TRACKS</span>
+              </div>
+              <div id="inspector-queue-list" class="queue-list"></div>
+            </div>
+
+            <!-- Panel 2: Synced Lyrics -->
+            <div id="insp-panel-lyrics" class="insp-panel">
+              <div class="insp-section-label">
+                <span>LYRICS</span>
+                <button id="btn-insp-open-lyrics" class="inline-pill-link" type="button">Stage</button>
+              </div>
+              <div id="inspector-lyrics-list" class="insp-lyrics-list"></div>
+            </div>
+
+            <!-- Panel 3: Chapters & Info -->
+            <div id="insp-panel-chapters" class="insp-panel">
+              <div class="insp-card">
+                <div class="insp-card-row">
+                  <div class="insp-label">
+                    <span class="sponsor-dot"></span>
+                    SponsorBlock
+                  </div>
+                  <label class="toggle-switch">
+                    <input id="toggle-sponsorblock" type="checkbox" checked>
+                    <span class="toggle-track"></span>
+                  </label>
+                </div>
+              </div>
+
+              <div class="insp-section-label">
+                <span>CHAPTERS</span>
+                <span id="chapters-count" class="mono-micro">5</span>
+              </div>
+              <div id="inspector-chapters-list" class="chapters-list"></div>
+
+              <div class="insp-section-label">
+                <span>INFO</span>
+              </div>
+              <div id="inspector-track-notes" class="insp-card insp-notes-card"></div>
+            </div>
+
+            <!-- Panel 4: Equalizer -->
+            <div id="insp-panel-dsp" class="insp-panel">
+              <div class="insp-section-label">
+                <span>EQUALIZER</span>
+                <button id="btn-eq-reset" class="inline-pill-link" type="button">Reset</button>
+              </div>
+
+              <div id="eq-presets" class="eq-preset-grid">
+                <button class="eq-preset-pill is-active" data-eq-preset="flat" type="button">Flat</button>
+                <button class="eq-preset-pill" data-eq-preset="studio" type="button">Studio</button>
+                <button class="eq-preset-pill" data-eq-preset="warm" type="button">Warm</button>
+                <button class="eq-preset-pill" data-eq-preset="bass" type="button">Bass</button>
+                <button class="eq-preset-pill" data-eq-preset="vocal" type="button">Vocal</button>
+                <button class="eq-preset-pill" data-eq-preset="cinema" type="button">Cinema</button>
+              </div>
+
+              <!-- Live SVG EQ Frequency Response Curve -->
+              <div class="eq-curve-box">
+                <svg id="eq-curve-svg" viewBox="0 0 300 92" preserveAspectRatio="none" aria-label="EQ Frequency Curve">
+                  <line x1="0" y1="46" x2="300" y2="46" class="eq-grid-zero"/>
+                  <line x1="0" y1="23" x2="300" y2="23" class="eq-grid-line"/>
+                  <line x1="0" y1="69" x2="300" y2="69" class="eq-grid-line"/>
+                  <path id="eq-curve-fill" class="eq-curve-fill" d=""/>
+                  <path id="eq-curve-path" class="eq-curve-path" d=""/>
+                  <g id="eq-curve-nodes"></g>
+                </svg>
+                <div class="eq-db-axis">
+                  <span>+12</span>
+                  <span>0 dB</span>
+                  <span>-12</span>
+                </div>
+              </div>
+
+              <!-- 10 Vertical Band Sliders -->
+              <div id="eq-bands-container" class="eq-bands-grid"></div>
+
+              <!-- LUFS Normalization -->
+              <div class="insp-card">
+                <div class="insp-card-row">
+                  <div class="insp-label">Loudness (-14 LUFS)</div>
+                  <label class="toggle-switch">
+                    <input id="toggle-lufs" type="checkbox" checked>
+                    <span class="toggle-track"></span>
+                  </label>
+                </div>
+              </div>
+            </div>
+
+            <!-- Panel 5: Ambient Soundscape & Sleep Timer -->
+            <div id="insp-panel-ambient" class="insp-panel">
+              <div class="insp-section-label">
+                <span>SOUNDSCAPE</span>
+                <span id="ambient-active-badge" class="mono-micro">OFF</span>
+              </div>
+
+              <div class="insp-card ambient-card">
+                <div class="ambient-row">
+                  <div class="insp-card-row">
+                    <div class="insp-label">Vinyl</div>
+                    <span id="amb-vinyl-val" class="mono-val">0%</span>
+                  </div>
+                  <input id="amb-vinyl-slider" class="studio-slider" type="range" min="0" max="1" step="0.01" value="0" aria-label="Vinyl Level">
+                </div>
+
+                <div class="ambient-divider"></div>
+
+                <div class="ambient-row">
+                  <div class="insp-card-row">
+                    <div class="insp-label">Rain</div>
+                    <span id="amb-rain-val" class="mono-val">0%</span>
+                  </div>
+                  <input id="amb-rain-slider" class="studio-slider" type="range" min="0" max="1" step="0.01" value="0" aria-label="Rain Level">
+                </div>
+
+                <div class="ambient-divider"></div>
+
+                <div class="ambient-row">
+                  <div class="insp-card-row">
+                    <div class="insp-label">Brown Noise</div>
+                    <span id="amb-brown-val" class="mono-val">0%</span>
+                  </div>
+                  <input id="amb-brown-slider" class="studio-slider" type="range" min="0" max="1" step="0.01" value="0" aria-label="Brown Noise Level">
+                </div>
+              </div>
+
+              <div class="insp-section-label">
+                <span>SLEEP TIMER</span>
+                <span id="sleep-timer-status" class="mono-micro">OFF</span>
+              </div>
+
+              <div class="insp-card">
+                <div id="sleep-timer-pills" class="sleep-pills-grid">
+                  <button class="eq-preset-pill is-active" data-sleep="0" type="button">Off</button>
+                  <button class="eq-preset-pill" data-sleep="15" type="button">15m</button>
+                  <button class="eq-preset-pill" data-sleep="30" type="button">30m</button>
+                  <button class="eq-preset-pill" data-sleep="60" type="button">60m</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </aside>
+    </div>
+
+    <!-- =====================================================
+         6A. macOS MENU BAR COMPANION POPOVER
+    ====================================================== -->
+    <div id="menubar-popover" class="menubar-popover" role="dialog" aria-label="Menu Bar Companion" hidden>
+      <div class="menubar-caret" aria-hidden="true"></div>
+      <div class="menubar-header">
+        <div class="menubar-brand">
+          <svg class="zeflux-mark-mono menubar-glyph" width="16" height="16" viewBox="0 0 64 64" fill="currentColor" aria-hidden="true">
+            <path d="M8 8H50L20 38H8L26 20H8V8Z"/>
+            <path d="M56 56H14L44 26H56L38 44H56V56Z"/>
+          </svg>
+          <span class="brand-wordmark-sm">zeflux</span>
+        </div>
+        <canvas id="menubar-minibars" width="44" height="16" aria-hidden="true"></canvas>
+      </div>
+
+      <div class="menubar-track">
+        <canvas id="menubar-art-canvas" class="menubar-art" width="96" height="96"></canvas>
+        <div class="menubar-track-info">
+          <div id="menubar-title" class="menubar-title">Spaces — Live at Funkhaus Berlin</div>
+          <div id="menubar-artist" class="menubar-artist">Nils Frahm Live</div>
+          <div id="menubar-codec" class="mono-micro">4K60 HDR · OPUS 160K</div>
+        </div>
+      </div>
+
+      <div class="menubar-wave-wrap">
+        <canvas id="menubar-waveform" class="menubar-waveform"></canvas>
+        <div class="menubar-times">
+          <span id="menubar-time-cur" class="mono-micro">00:00</span>
+          <span id="menubar-time-dur" class="mono-micro">04:46</span>
+        </div>
+      </div>
+
+      <div class="menubar-controls">
+        <button id="btn-mb-prev" class="transport-btn" type="button" aria-label="Previous">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor">
+            <rect x="4" y="5" width="2.4" height="14" rx="1"/>
+            <polygon points="19 5.5 8.5 12 19 18.5 19 5.5"/>
+          </svg>
+        </button>
+        <button id="btn-mb-play" class="play-pause-btn play-pause-sm" type="button" aria-label="Play or Pause">
+          <svg id="mb-icon-play" width="13" height="13" viewBox="0 0 24 24" fill="currentColor">
+            <polygon points="7 4.5 20 12 7 19.5 7 4.5"/>
+          </svg>
+          <svg id="mb-icon-pause" width="13" height="13" viewBox="0 0 24 24" fill="currentColor" hidden>
+            <rect x="6" y="4.5" width="4.2" height="15" rx="1.2"/>
+            <rect x="13.8" y="4.5" width="4.2" height="15" rx="1.2"/>
+          </svg>
+        </button>
+        <button id="btn-mb-next" class="transport-btn" type="button" aria-label="Next">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor">
+            <polygon points="5 5.5 15.5 12 5 18.5 5 5.5"/>
+            <rect x="17.6" y="5" width="2.4" height="14" rx="1"/>
+          </svg>
+        </button>
+      </div>
+
+      <div class="menubar-footer-actions">
+        <button id="btn-mb-morph" class="pill-chip" type="button">Video / Audio</button>
+        <button id="btn-mb-stage" class="pill-chip" type="button">Stage</button>
+      </div>
+    </div>
+
+    <!-- =====================================================
+         6B. FLOATING PiP MINI-PLAYER (P)
+    ====================================================== -->
+    <div id="pip-player" class="pip-player" role="dialog" aria-label="Mini-Player" hidden>
+      <div id="pip-drag-handle" class="pip-header">
+        <div class="pip-drag-label">
+          <span class="pip-grip" aria-hidden="true"></span>
+          <span class="mono-micro">MINI-PLAYER</span>
+        </div>
+        <div class="pip-header-btns">
+          <button id="btn-pip-expand" class="icon-btn icon-btn-xs" type="button" title="Return to Stage">
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+              <polyline points="15 3 21 3 21 9"/>
+              <polyline points="9 21 3 21 3 15"/>
+              <line x1="21" y1="3" x2="14" y2="10"/>
+              <line x1="3" y1="21" x2="10" y2="14"/>
+            </svg>
+          </button>
+          <button id="btn-pip-close" class="icon-btn icon-btn-xs" type="button" title="Close Mini-Player (P)">
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+              <line x1="18" y1="6" x2="6" y2="18"/>
+              <line x1="6" y1="6" x2="18" y2="18"/>
+            </svg>
+          </button>
+        </div>
+      </div>
+
+      <div class="pip-body">
+        <div class="pip-media-row">
+          <canvas id="pip-art-canvas" class="pip-art" width="112" height="112"></canvas>
+          <div class="pip-info">
+            <div id="pip-title" class="pip-title">Spaces — Live at Funkhaus Berlin</div>
+            <div id="pip-artist" class="pip-artist">Nils Frahm Live</div>
+            <div class="pip-controls">
+              <button id="btn-pip-prev" class="transport-btn" type="button" aria-label="Previous">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor">
+                  <rect x="4" y="5" width="2.4" height="14" rx="1"/>
+                  <polygon points="19 5.5 8.5 12 19 18.5 19 5.5"/>
+                </svg>
+              </button>
+              <button id="btn-pip-play" class="play-pause-btn play-pause-xs" type="button" aria-label="Play or Pause">
+                <svg id="pip-icon-play" width="12" height="12" viewBox="0 0 24 24" fill="currentColor">
+                  <polygon points="7 4.5 20 12 7 19.5 7 4.5"/>
+                </svg>
+                <svg id="pip-icon-pause" width="12" height="12" viewBox="0 0 24 24" fill="currentColor" hidden>
+                  <rect x="6" y="4.5" width="4.2" height="15" rx="1.2"/>
+                  <rect x="13.8" y="4.5" width="4.2" height="15" rx="1.2"/>
+                </svg>
+              </button>
+              <button id="btn-pip-next" class="transport-btn" type="button" aria-label="Next">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor">
+                  <polygon points="5 5.5 15.5 12 5 18.5 5 5.5"/>
+                  <rect x="17.6" y="5" width="2.4" height="14" rx="1"/>
+                </svg>
+              </button>
+            </div>
+          </div>
+        </div>
+        <canvas id="pip-waveform" class="pip-waveform"></canvas>
+      </div>
+    </div>
+
+    <!-- =====================================================
+         7. UNIFIED COMMAND PALETTE MODAL (⌘K)
+    ====================================================== -->
+    <div id="command-modal" class="command-modal" role="dialog" aria-modal="true" aria-label="Command Palette" hidden>
+      <div id="command-backdrop" class="command-backdrop"></div>
+      <div class="command-dialog">
+        <div class="command-input-row">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
+            <circle cx="11" cy="11" r="7.5"/>
+            <line x1="20" y1="20" x2="16.4" y2="16.4"/>
+          </svg>
+          <input id="command-input" class="command-input" type="text" placeholder="Search tracks, actions, or paste URL…" autocomplete="off" spellcheck="false">
+          <kbd class="keycap">ESC</kbd>
+        </div>
+        <div id="command-results" class="command-results" role="listbox"></div>
+        <div class="command-footer">
+          <span><kbd class="keycap">↑↓</kbd> Navigate</span>
+          <span><kbd class="keycap">↵</kbd> Execute</span>
+          <span><kbd class="keycap">M</kbd> Morph</span>
+          <span><kbd class="keycap">V</kbd> Visual</span>
+          <span><kbd class="keycap">L</kbd> Atmosphere</span>
+        </div>
+      </div>
+    </div>
+
+    <!-- =====================================================
+         8. ABOUT ZEFLUX — BRAND IDENTITY & macOS DOCK ICONS MODAL
+    ====================================================== -->
+    <div id="about-modal" class="about-modal" role="dialog" aria-modal="true" aria-label="About Zeflux Brand Identity" hidden>
+      <div id="about-backdrop" class="command-backdrop"></div>
+      <div class="about-dialog">
+        <div class="about-header">
+          <div class="about-identity">
+            <div class="about-mark-plate">
+              <svg class="zeflux-mark-optical" width="32" height="32" viewBox="0 0 64 64" fill="none" aria-hidden="true">
+                <defs>
+                  <linearGradient id="zf-grad-about-mark" x1="56" y1="8" x2="8" y2="56" gradientUnits="userSpaceOnUse">
+                    <stop offset="0%" stop-color="#0447ff"/>
+                    <stop offset="50%" stop-color="#ff3d8b"/>
+                    <stop offset="100%" stop-color="#ff4704"/>
+                  </linearGradient>
+                </defs>
+                <path d="M8 8H50L20 38H8L26 20H8V8Z" fill="currentColor"/>
+                <path d="M56 56H14L44 26H56L38 44H56V56Z" fill="currentColor"/>
+                <path class="zeflux-mark-beam" d="M53 8H56V11L11 56H8V53L53 8Z" fill="url(#zf-grad-about-mark)"/>
+              </svg>
+            </div>
+            <div>
+              <h2 class="about-title">Zeflux</h2>
+              <p class="mono-micro">v0.1.0</p>
+            </div>
+          </div>
+          <button id="btn-about-close" class="icon-btn" type="button" title="Close (Esc)" aria-label="Close About">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
+              <line x1="18" y1="6" x2="6" y2="18"/>
+              <line x1="6" y1="6" x2="18" y2="18"/>
+            </svg>
+          </button>
+        </div>
+
+        <!-- macOS App Icons -->
+        <div class="about-icons-grid">
+          <button id="btn-about-icon-dark" class="about-icon-card about-icon-dark" type="button" title="Obsidian">
+            <div class="about-icon-stage">
+              <svg class="dock-icon-svg" width="116" height="116" viewBox="0 0 512 512" fill="none" role="img" aria-label="Zeflux Obsidian Cinema macOS App Icon">
+                <defs>
+                  <clipPath id="zf-dark-squircle-clip">
+                    <path d="M160 50H352C426 50 462 86 462 160V352C462 426 426 462 352 462H160C86 462 50 426 50 352V160C50 86 86 50 160 50Z"/>
+                  </clipPath>
+                  <clipPath id="zf-dark-chamber-clip">
+                    <circle cx="256" cy="256" r="166"/>
+                  </clipPath>
+                  <linearGradient id="zf-dark-chassis" x1="256" y1="50" x2="256" y2="462" gradientUnits="userSpaceOnUse">
+                    <stop offset="0%" stop-color="#1d1b18"/>
+                    <stop offset="46%" stop-color="#11100e"/>
+                    <stop offset="100%" stop-color="#080706"/>
+                  </linearGradient>
+                  <radialGradient id="zf-dark-well" cx="50%" cy="46%" r="54%">
+                    <stop offset="0%" stop-color="#171412"/>
+                    <stop offset="72%" stop-color="#0d0c0a"/>
+                    <stop offset="100%" stop-color="#060505"/>
+                  </radialGradient>
+                  <radialGradient id="zf-dark-orb-violet" cx="68%" cy="30%" r="58%">
+                    <stop offset="0%" stop-color="#0447ff" stop-opacity="0.88"/>
+                    <stop offset="42%" stop-color="#0447ff" stop-opacity="0.38"/>
+                    <stop offset="100%" stop-color="#0447ff" stop-opacity="0"/>
+                  </radialGradient>
+                  <radialGradient id="zf-dark-orb-ember" cx="30%" cy="72%" r="56%">
+                    <stop offset="0%" stop-color="#ff4704" stop-opacity="0.86"/>
+                    <stop offset="42%" stop-color="#ff4704" stop-opacity="0.34"/>
+                    <stop offset="100%" stop-color="#ff4704" stop-opacity="0"/>
+                  </radialGradient>
+                  <radialGradient id="zf-dark-orb-rose" cx="50%" cy="50%" r="42%">
+                    <stop offset="0%" stop-color="#ff3d8b" stop-opacity="0.62"/>
+                    <stop offset="55%" stop-color="#ff3d8b" stop-opacity="0.18"/>
+                    <stop offset="100%" stop-color="#ff3d8b" stop-opacity="0"/>
+                  </radialGradient>
+                  <linearGradient id="zf-dark-lens-sheen" x1="160" y1="100" x2="340" y2="380" gradientUnits="userSpaceOnUse">
+                    <stop offset="0%" stop-color="#ffffff" stop-opacity="0.11"/>
+                    <stop offset="35%" stop-color="#ffffff" stop-opacity="0.02"/>
+                    <stop offset="100%" stop-color="#ffffff" stop-opacity="0"/>
+                  </linearGradient>
+                  <linearGradient id="zf-dark-blade" x1="8" y1="8" x2="56" y2="56" gradientUnits="userSpaceOnUse">
+                    <stop offset="0%" stop-color="#ffffff"/>
+                    <stop offset="48%" stop-color="#f7f5f2"/>
+                    <stop offset="100%" stop-color="#dcd7cf"/>
+                  </linearGradient>
+                  <linearGradient id="zf-dark-beam" x1="56" y1="8" x2="8" y2="56" gradientUnits="userSpaceOnUse">
+                    <stop offset="0%" stop-color="#1e62ff"/>
+                    <stop offset="50%" stop-color="#ff3d8b"/>
+                    <stop offset="100%" stop-color="#ff5514"/>
+                  </linearGradient>
+                  <linearGradient id="zf-dark-rim" x1="256" y1="50" x2="256" y2="462" gradientUnits="userSpaceOnUse">
+                    <stop offset="0%" stop-color="#fffcf7" stop-opacity="0.28"/>
+                    <stop offset="28%" stop-color="#fffcf7" stop-opacity="0.09"/>
+                    <stop offset="78%" stop-color="#fffcf7" stop-opacity="0.04"/>
+                    <stop offset="100%" stop-color="#fffcf7" stop-opacity="0.14"/>
+                  </linearGradient>
+                  <linearGradient id="zf-dark-bezel" x1="256" y1="90" x2="256" y2="422" gradientUnits="userSpaceOnUse">
+                    <stop offset="0%" stop-color="#fffcf7" stop-opacity="0.14"/>
+                    <stop offset="50%" stop-color="#fffcf7" stop-opacity="0.03"/>
+                    <stop offset="100%" stop-color="#fffcf7" stop-opacity="0.09"/>
+                  </linearGradient>
+                  <filter id="zf-dark-dock-shadow" x="0" y="0" width="512" height="512" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+                    <feDropShadow dx="0" dy="14" stdDeviation="16" flood-color="#000000" flood-opacity="0.48"/>
+                    <feDropShadow dx="0" dy="3" stdDeviation="4" flood-color="#000000" flood-opacity="0.34"/>
+                  </filter>
+                  <filter id="zf-dark-blade-shadow" x="80" y="80" width="352" height="368" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+                    <feDropShadow dx="0" dy="10" stdDeviation="12" flood-color="#050404" flood-opacity="0.72"/>
+                    <feDropShadow dx="0" dy="2" stdDeviation="3" flood-color="#050404" flood-opacity="0.55"/>
+                  </filter>
+                  <filter id="zf-dark-beam-glow" x="96" y="96" width="320" height="320" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+                    <feGaussianBlur stdDeviation="9"/>
+                  </filter>
+                </defs>
+                <g filter="url(#zf-dark-dock-shadow)">
+                  <path d="M160 50H352C426 50 462 86 462 160V352C462 426 426 462 352 462H160C86 462 50 426 50 352V160C50 86 86 50 160 50Z" fill="url(#zf-dark-chassis)"/>
+                </g>
+                <g clip-path="url(#zf-dark-squircle-clip)">
+                  <ellipse cx="256" cy="56" rx="210" ry="64" fill="#fffcf5" fill-opacity="0.045"/>
+                  <circle cx="256" cy="256" r="166" fill="url(#zf-dark-well)"/>
+                  <g clip-path="url(#zf-dark-chamber-clip)">
+                    <circle cx="256" cy="256" r="166" fill="url(#zf-dark-orb-violet)"/>
+                    <circle cx="256" cy="256" r="166" fill="url(#zf-dark-orb-ember)"/>
+                    <circle cx="256" cy="256" r="142" fill="url(#zf-dark-orb-rose)"/>
+                    <circle cx="256" cy="256" r="126" stroke="#ffffff" stroke-opacity="0.065" stroke-width="1"/>
+                    <circle cx="256" cy="256" r="88" stroke="#ffffff" stroke-opacity="0.045" stroke-width="0.75"/>
+                    <circle cx="256" cy="256" r="166" fill="url(#zf-dark-lens-sheen)"/>
+                  </g>
+                  <circle cx="256" cy="256" r="166" stroke="url(#zf-dark-bezel)" stroke-width="1.5"/>
+                  <g filter="url(#zf-dark-beam-glow)" opacity="0.82">
+                    <g transform="translate(108.8, 108.8) scale(4.6)">
+                      <path d="M53 8H56V11L11 56H8V53L53 8Z" fill="url(#zf-dark-beam)"/>
+                    </g>
+                  </g>
+                  <g filter="url(#zf-dark-blade-shadow)">
+                    <g transform="translate(108.8, 108.8) scale(4.6)">
+                      <path d="M8 8H50L20 38H8L26 20H8V8Z" fill="url(#zf-dark-blade)"/>
+                      <path d="M56 56H14L44 26H56L38 44H56V56Z" fill="url(#zf-dark-blade)"/>
+                    </g>
+                  </g>
+                  <g transform="translate(108.8, 108.8) scale(4.6)">
+                    <path d="M53 8H56V11L11 56H8V53L53 8Z" fill="url(#zf-dark-beam)"/>
+                    <path d="M54.3 8.8L55.2 9.7L9.7 55.2L8.8 54.3L54.3 8.8Z" fill="#ffffff" fill-opacity="0.38"/>
+                  </g>
+                  <path d="M160 50.75H352C425.6 50.75 461.25 86.4 461.25 160V352C461.25 425.6 425.6 461.25 352 461.25H160C86.4 461.25 50.75 425.6 50.75 352V160C50.75 86.4 86.4 50.75 160 50.75Z" stroke="url(#zf-dark-rim)" stroke-width="1.5"/>
+                </g>
+              </svg>
+            </div>
+            <div class="about-icon-meta">
+              <span class="about-icon-name">Obsidian</span>
+            </div>
+          </button>
+
+          <button id="btn-about-icon-light" class="about-icon-card about-icon-light" type="button" title="Light">
+            <div class="about-icon-stage">
+              <svg class="dock-icon-svg" width="116" height="116" viewBox="0 0 512 512" fill="none" role="img" aria-label="Zeflux Editorial Ceramic Light macOS App Icon">
+                <defs>
+                  <clipPath id="zf-light-squircle-clip">
+                    <path d="M160 50H352C426 50 462 86 462 160V352C462 426 426 462 352 462H160C86 462 50 426 50 352V160C50 86 86 50 160 50Z"/>
+                  </clipPath>
+                  <clipPath id="zf-light-chamber-clip">
+                    <circle cx="256" cy="256" r="166"/>
+                  </clipPath>
+                  <linearGradient id="zf-light-chassis" x1="256" y1="50" x2="256" y2="462" gradientUnits="userSpaceOnUse">
+                    <stop offset="0%" stop-color="#ffffff"/>
+                    <stop offset="48%" stop-color="#fdfcfc"/>
+                    <stop offset="100%" stop-color="#ede9e3"/>
+                  </linearGradient>
+                  <linearGradient id="zf-light-well" x1="256" y1="90" x2="256" y2="422" gradientUnits="userSpaceOnUse">
+                    <stop offset="0%" stop-color="#ebe7e1"/>
+                    <stop offset="38%" stop-color="#f6f4f1"/>
+                    <stop offset="100%" stop-color="#ffffff"/>
+                  </linearGradient>
+                  <radialGradient id="zf-light-orb-violet" cx="69%" cy="29%" r="55%">
+                    <stop offset="0%" stop-color="#0447ff" stop-opacity="0.40"/>
+                    <stop offset="46%" stop-color="#0447ff" stop-opacity="0.15"/>
+                    <stop offset="100%" stop-color="#0447ff" stop-opacity="0"/>
+                  </radialGradient>
+                  <radialGradient id="zf-light-orb-ember" cx="29%" cy="73%" r="55%">
+                    <stop offset="0%" stop-color="#ff4704" stop-opacity="0.40"/>
+                    <stop offset="46%" stop-color="#ff4704" stop-opacity="0.15"/>
+                    <stop offset="100%" stop-color="#ff4704" stop-opacity="0"/>
+                  </radialGradient>
+                  <radialGradient id="zf-light-orb-rose" cx="50%" cy="50%" r="44%">
+                    <stop offset="0%" stop-color="#ff3d8b" stop-opacity="0.28"/>
+                    <stop offset="56%" stop-color="#ff3d8b" stop-opacity="0.08"/>
+                    <stop offset="100%" stop-color="#ff3d8b" stop-opacity="0"/>
+                  </radialGradient>
+                  <linearGradient id="zf-light-blade" x1="8" y1="8" x2="56" y2="56" gradientUnits="userSpaceOnUse">
+                    <stop offset="0%" stop-color="#22201d"/>
+                    <stop offset="42%" stop-color="#0b0a09"/>
+                    <stop offset="100%" stop-color="#000000"/>
+                  </linearGradient>
+                  <linearGradient id="zf-light-beam" x1="56" y1="8" x2="8" y2="56" gradientUnits="userSpaceOnUse">
+                    <stop offset="0%" stop-color="#0447ff"/>
+                    <stop offset="50%" stop-color="#ff3d8b"/>
+                    <stop offset="100%" stop-color="#ff4704"/>
+                  </linearGradient>
+                  <linearGradient id="zf-light-bezel" x1="256" y1="90" x2="256" y2="422" gradientUnits="userSpaceOnUse">
+                    <stop offset="0%" stop-color="#cfc9c0" stop-opacity="0.72"/>
+                    <stop offset="50%" stop-color="#e5e1db" stop-opacity="0.35"/>
+                    <stop offset="100%" stop-color="#ffffff" stop-opacity="0.95"/>
+                  </linearGradient>
+                  <linearGradient id="zf-light-rim" x1="256" y1="50" x2="256" y2="462" gradientUnits="userSpaceOnUse">
+                    <stop offset="0%" stop-color="#ffffff" stop-opacity="1"/>
+                    <stop offset="45%" stop-color="#ffffff" stop-opacity="0.45"/>
+                    <stop offset="100%" stop-color="#d4cfc7" stop-opacity="0.85"/>
+                  </linearGradient>
+                  <filter id="zf-light-dock-shadow" x="0" y="0" width="512" height="512" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+                    <feDropShadow dx="0" dy="14" stdDeviation="16" flood-color="#181410" flood-opacity="0.24"/>
+                    <feDropShadow dx="0" dy="3" stdDeviation="4" flood-color="#181410" flood-opacity="0.14"/>
+                  </filter>
+                  <filter id="zf-light-blade-shadow" x="80" y="80" width="352" height="368" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+                    <feDropShadow dx="0" dy="9" stdDeviation="10" flood-color="#1c1814" flood-opacity="0.22"/>
+                    <feDropShadow dx="0" dy="2" stdDeviation="2.5" flood-color="#0b0a09" flood-opacity="0.16"/>
+                  </filter>
+                  <filter id="zf-light-beam-glow" x="96" y="96" width="320" height="320" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+                    <feGaussianBlur stdDeviation="8"/>
+                  </filter>
+                </defs>
+                <g filter="url(#zf-light-dock-shadow)">
+                  <path d="M160 50H352C426 50 462 86 462 160V352C462 426 426 462 352 462H160C86 462 50 426 50 352V160C50 86 86 50 160 50Z" fill="url(#zf-light-chassis)"/>
+                </g>
+                <g clip-path="url(#zf-light-squircle-clip)">
+                  <circle cx="256" cy="256" r="166" fill="url(#zf-light-well)"/>
+                  <g clip-path="url(#zf-light-chamber-clip)">
+                    <circle cx="256" cy="256" r="166" fill="url(#zf-light-orb-violet)"/>
+                    <circle cx="256" cy="256" r="166" fill="url(#zf-light-orb-ember)"/>
+                    <circle cx="256" cy="256" r="142" fill="url(#zf-light-orb-rose)"/>
+                    <circle cx="256" cy="256" r="126" stroke="#000000" stroke-opacity="0.055" stroke-width="1"/>
+                    <circle cx="256" cy="256" r="88" stroke="#000000" stroke-opacity="0.04" stroke-width="0.75"/>
+                  </g>
+                  <circle cx="256" cy="256" r="166" stroke="url(#zf-light-bezel)" stroke-width="1.5"/>
+                  <g filter="url(#zf-light-beam-glow)" opacity="0.45">
+                    <g transform="translate(108.8, 108.8) scale(4.6)">
+                      <path d="M53 8H56V11L11 56H8V53L53 8Z" fill="url(#zf-light-beam)"/>
+                    </g>
+                  </g>
+                  <g filter="url(#zf-light-blade-shadow)">
+                    <g transform="translate(108.8, 108.8) scale(4.6)">
+                      <path d="M8 8H50L20 38H8L26 20H8V8Z" fill="url(#zf-light-blade)"/>
+                      <path d="M56 56H14L44 26H56L38 44H56V56Z" fill="url(#zf-light-blade)"/>
+                    </g>
+                  </g>
+                  <g transform="translate(108.8, 108.8) scale(4.6)">
+                    <path d="M53 8H56V11L11 56H8V53L53 8Z" fill="url(#zf-light-beam)"/>
+                    <path d="M54.3 8.8L55.2 9.7L9.7 55.2L8.8 54.3L54.3 8.8Z" fill="#ffffff" fill-opacity="0.32"/>
+                  </g>
+                  <path d="M160 51.25H352C425.2 51.25 460.75 86.8 460.75 160V352C460.75 425.2 425.2 460.75 352 460.75H160C86.8 460.75 51.25 425.2 51.25 352V160C51.25 86.8 86.8 51.25 160 51.25Z" stroke="url(#zf-light-rim)" stroke-width="2"/>
+                  <path d="M160 50.5H352C425.7 50.5 461.5 86.3 461.5 160V352C461.5 425.7 425.7 461.5 352 461.5H160C86.3 461.5 50.5 425.7 50.5 352V160C50.5 86.3 86.3 50.5 160 50.5Z" stroke="#d5d0c8" stroke-opacity="0.72" stroke-width="1"/>
+                </g>
+              </svg>
+            </div>
+            <div class="about-icon-meta">
+              <span class="about-icon-name">Light</span>
+            </div>
+          </button>
+        </div>
+
+        <div class="about-footer">
+          <button id="btn-about-done" class="btn-pill btn-pill-primary btn-pill-sm" type="button">Done</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Classic Script Tags (Zero ES modules — works via file:// and http://) -->
+  <script src="audio-engine.js"></script>
+  <script src="visualizers.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,153 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none" role="img" aria-label="Zeflux macOS App Icon (Obsidian Cinema)">
+  <defs>
+    <!-- Authentic Apple macOS continuous superellipse squircle (412x412 centered in 512x512) -->
+    <clipPath id="zf-dark-squircle-clip">
+      <path d="M160 50H352C426 50 462 86 462 160V352C462 426 426 462 352 462H160C86 462 50 426 50 352V160C50 86 86 50 160 50Z"/>
+    </clipPath>
+
+    <!-- Recessed optical chamber clip -->
+    <clipPath id="zf-dark-chamber-clip">
+      <circle cx="256" cy="256" r="166"/>
+    </clipPath>
+
+    <!-- Tactile matte anodized obsidian chassis gradient -->
+    <linearGradient id="zf-dark-chassis" x1="256" y1="50" x2="256" y2="462" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1d1b18"/>
+      <stop offset="46%" stop-color="#11100e"/>
+      <stop offset="100%" stop-color="#080706"/>
+    </linearGradient>
+
+    <!-- Recessed lens chamber ambient floor -->
+    <radialGradient id="zf-dark-well" cx="50%" cy="46%" r="54%">
+      <stop offset="0%" stop-color="#171412"/>
+      <stop offset="72%" stop-color="#0d0c0a"/>
+      <stop offset="100%" stop-color="#060505"/>
+    </radialGradient>
+
+    <!-- Fresnel Chromatic Core layers (#0447ff / #ff3d8b / #ff4704) -->
+    <radialGradient id="zf-dark-orb-violet" cx="68%" cy="30%" r="58%">
+      <stop offset="0%" stop-color="#0447ff" stop-opacity="0.88"/>
+      <stop offset="42%" stop-color="#0447ff" stop-opacity="0.38"/>
+      <stop offset="100%" stop-color="#0447ff" stop-opacity="0"/>
+    </radialGradient>
+
+    <radialGradient id="zf-dark-orb-ember" cx="30%" cy="72%" r="56%">
+      <stop offset="0%" stop-color="#ff4704" stop-opacity="0.86"/>
+      <stop offset="42%" stop-color="#ff4704" stop-opacity="0.34"/>
+      <stop offset="100%" stop-color="#ff4704" stop-opacity="0"/>
+    </radialGradient>
+
+    <radialGradient id="zf-dark-orb-rose" cx="50%" cy="50%" r="42%">
+      <stop offset="0%" stop-color="#ff3d8b" stop-opacity="0.62"/>
+      <stop offset="55%" stop-color="#ff3d8b" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#ff3d8b" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Subtle glass lens dome specular sheen -->
+    <linearGradient id="zf-dark-lens-sheen" x1="160" y1="100" x2="340" y2="380" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.11"/>
+      <stop offset="35%" stop-color="#ffffff" stop-opacity="0.02"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0"/>
+    </linearGradient>
+
+    <!-- Precision-milled Chalk-Titanium blade material -->
+    <linearGradient id="zf-dark-blade" x1="8" y1="8" x2="56" y2="56" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="48%" stop-color="#f7f5f2"/>
+      <stop offset="100%" stop-color="#dcd7cf"/>
+    </linearGradient>
+
+    <!-- Piercing optical refraction beam gradient -->
+    <linearGradient id="zf-dark-beam" x1="56" y1="8" x2="8" y2="56" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1e62ff"/>
+      <stop offset="50%" stop-color="#ff3d8b"/>
+      <stop offset="100%" stop-color="#ff5514"/>
+    </linearGradient>
+
+    <!-- Specular bevel stroke along the superellipse rim -->
+    <linearGradient id="zf-dark-rim" x1="256" y1="50" x2="256" y2="462" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#fffcf7" stop-opacity="0.28"/>
+      <stop offset="28%" stop-color="#fffcf7" stop-opacity="0.09"/>
+      <stop offset="78%" stop-color="#fffcf7" stop-opacity="0.04"/>
+      <stop offset="100%" stop-color="#fffcf7" stop-opacity="0.14"/>
+    </linearGradient>
+
+    <!-- Lens bezel ring catchlight -->
+    <linearGradient id="zf-dark-bezel" x1="256" y1="90" x2="256" y2="422" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#fffcf7" stop-opacity="0.14"/>
+      <stop offset="50%" stop-color="#fffcf7" stop-opacity="0.03"/>
+      <stop offset="100%" stop-color="#fffcf7" stop-opacity="0.09"/>
+    </linearGradient>
+
+    <!-- Calibrated macOS Dock icon shadow -->
+    <filter id="zf-dark-dock-shadow" x="0" y="0" width="512" height="512" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+      <feDropShadow dx="0" dy="14" stdDeviation="16" flood-color="#000000" flood-opacity="0.48"/>
+      <feDropShadow dx="0" dy="3" stdDeviation="4" flood-color="#000000" flood-opacity="0.34"/>
+    </filter>
+
+    <!-- Elevated architectural Z blade cast shadow -->
+    <filter id="zf-dark-blade-shadow" x="80" y="80" width="352" height="368" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+      <feDropShadow dx="0" dy="10" stdDeviation="12" flood-color="#050404" flood-opacity="0.72"/>
+      <feDropShadow dx="0" dy="2" stdDeviation="3" flood-color="#050404" flood-opacity="0.55"/>
+    </filter>
+
+    <!-- Chromatic beam bloom glow -->
+    <filter id="zf-dark-beam-glow" x="96" y="96" width="320" height="320" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+      <feGaussianBlur stdDeviation="9"/>
+    </filter>
+  </defs>
+
+  <!-- Main sculpted macOS squircle shell with dock shadow -->
+  <g filter="url(#zf-dark-dock-shadow)">
+    <path d="M160 50H352C426 50 462 86 462 160V352C462 426 426 462 352 462H160C86 462 50 426 50 352V160C50 86 86 50 160 50Z" fill="url(#zf-dark-chassis)"/>
+  </g>
+
+  <!-- Internal optical hardware architecture clipped to squircle -->
+  <g clip-path="url(#zf-dark-squircle-clip)">
+    <!-- Subtle top brushed obsidian lighting veil -->
+    <ellipse cx="256" cy="56" rx="210" ry="64" fill="#fffcf5" fill-opacity="0.045"/>
+
+    <!-- Recessed Leica/Braun circular acoustic-optical lens chamber -->
+    <circle cx="256" cy="256" r="166" fill="url(#zf-dark-well)"/>
+
+    <!-- Internal Volumetric Fresnel Chromatic Refraction Orb -->
+    <g clip-path="url(#zf-dark-chamber-clip)">
+      <circle cx="256" cy="256" r="166" fill="url(#zf-dark-orb-violet)"/>
+      <circle cx="256" cy="256" r="166" fill="url(#zf-dark-orb-ember)"/>
+      <circle cx="256" cy="256" r="142" fill="url(#zf-dark-orb-rose)"/>
+      <!-- Subtle internal optical diffraction rings -->
+      <circle cx="256" cy="256" r="126" stroke="#ffffff" stroke-opacity="0.065" stroke-width="1"/>
+      <circle cx="256" cy="256" r="88" stroke="#ffffff" stroke-opacity="0.045" stroke-width="0.75"/>
+      <!-- Glass dome top specular sweep -->
+      <circle cx="256" cy="256" r="166" fill="url(#zf-dark-lens-sheen)"/>
+    </g>
+
+    <!-- Precision-milled lens chamber rim bevel -->
+    <circle cx="256" cy="256" r="166" stroke="url(#zf-dark-bezel)" stroke-width="1.5"/>
+
+    <!-- Subtle optical bloom escaping through the diagonal Z aperture slit -->
+    <g filter="url(#zf-dark-beam-glow)" opacity="0.82">
+      <g transform="translate(108.8, 108.8) scale(4.6)">
+        <path d="M53 8H56V11L11 56H8V53L53 8Z" fill="url(#zf-dark-beam)"/>
+      </g>
+    </g>
+
+    <!-- Suspended Architectural Zeflux Aperture Blades (Exact 64x64 modular geometry) -->
+    <g filter="url(#zf-dark-blade-shadow)">
+      <g transform="translate(108.8, 108.8) scale(4.6)">
+        <path d="M8 8H50L20 38H8L26 20H8V8Z" fill="url(#zf-dark-blade)"/>
+        <path d="M56 56H14L44 26H56L38 44H56V56Z" fill="url(#zf-dark-blade)"/>
+      </g>
+    </g>
+
+    <!-- Crisp razor-sharp Chromatic Optical Refraction Beam inside the 12u aperture slit -->
+    <g transform="translate(108.8, 108.8) scale(4.6)">
+      <path d="M53 8H56V11L11 56H8V53L53 8Z" fill="url(#zf-dark-beam)"/>
+      <!-- Ultra-fine white-hot axial light filament along x+y=64 -->
+      <path d="M54.3 8.8L55.2 9.7L9.7 55.2L8.8 54.3L54.3 8.8Z" fill="#ffffff" fill-opacity="0.38"/>
+    </g>
+
+    <!-- Machined inner specular squircle rim -->
+    <path d="M160 50.75H352C425.6 50.75 461.25 86.4 461.25 160V352C461.25 425.6 425.6 461.25 352 461.25H160C86.4 461.25 50.75 425.6 50.75 352V160C50.75 86.4 86.4 50.75 160 50.75Z" stroke="url(#zf-dark-rim)" stroke-width="1.5"/>
+  </g>
+</svg>

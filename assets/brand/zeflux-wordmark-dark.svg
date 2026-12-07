@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 220 48" fill="none" role="img" aria-label="Zeflux">
+  <defs>
+    <linearGradient id="zeflux-wm-dark-beam" x1="56" y1="8" x2="8" y2="56" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0447ff"/>
+      <stop offset="50%" stop-color="#ff3d8b"/>
+      <stop offset="100%" stop-color="#ff4704"/>
+    </linearGradient>
+  </defs>
+  <!-- Optically centered horizontal lockup inside 220x48 (x: 14..206) -->
+  <!-- Geometric Zeflux Mark: exact 34x34 active glyph at x=14..48, y=7..41 -->
+  <g transform="translate(8.3333, 1.3333) scale(0.708333)">
+    <path d="M8 8H50L20 38H8L26 20H8V8Z" fill="#f7f5f2"/>
+    <path d="M56 56H14L44 26H56L38 44H56V56Z" fill="#f7f5f2"/>
+    <path d="M53 8H56V11L11 56H8V53L53 8Z" fill="url(#zeflux-wm-dark-beam)"/>
+  </g>
+  <!-- Custom optically-tracked lowercase geometric grotesque wordmark "zeflux" (zero font dependency) -->
+  <g fill="#f7f5f2" transform="translate(8, 0)">
+    <!-- z -->
+    <path d="M58.5 16.5H79.2V19.9L63.5 35.1H79.6V38.5H58V35.2L73.7 19.9H58.5V16.5Z"/>
+    <!-- e -->
+    <path fill-rule="evenodd" clip-rule="evenodd" d="M97.4 16C104.5 16 109.2 20.8 109.2 27.6V29H89.5C89.9 33.2 93.0 35.7 97.7 35.7C101.0 35.7 103.5 34.4 105.0 32.3L108.1 34.3C106.0 37.3 102.4 39.1 97.5 39.1C90.0 39.1 85.3 34.2 85.3 27.5C85.3 20.8 90.0 16 97.4 16ZM104.9 25.8C104.6 21.8 101.7 19.3 97.4 19.3C93.2 19.3 90.1 21.9 89.6 25.8H104.9Z"/>
+    <!-- f -->
+    <path d="M118.2 19.9H113.8V16.5H118.2V14.2C118.2 9.1 121.3 6.5 126.3 6.5C127.9 6.5 129.2 6.7 130.1 7.0V10.4C129.2 10.1 128.3 9.9 127.1 9.9C123.8 9.9 122.3 11.4 122.3 14.5V16.5H129.1V19.9H122.3V38.5H118.2V19.9Z"/>
+    <!-- l -->
+    <path d="M135.2 7.0H139.3V38.5H135.2V7.0Z"/>
+    <!-- u -->
+    <path d="M168.0 38.5H164.0V34.9C162.3 37.5 159.4 39.1 155.6 39.1C149.9 39.1 146.1 35.5 146.1 29.4V16.5H150.2V28.7C150.2 33.1 152.5 35.5 156.6 35.5C160.9 35.5 163.9 32.5 163.9 27.8V16.5H168.0V38.5Z"/>
+    <!-- x -->
+    <path d="M174.5 16.5H179.4L185.9 24.9L192.4 16.5H197.2L188.3 27.3L197.7 38.5H192.8L185.8 29.8L178.9 38.5H174.0L183.3 27.3L174.5 16.5Z"/>
+  </g>
+</svg>

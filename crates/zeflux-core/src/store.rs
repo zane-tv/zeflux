@@ -1,0 +1,1524 @@
+use crate::auth::{AccountProfile, AuthMethod};
+use crate::model::{
+    AppSettings, ChannelSubscription, CustomEqPreset, DownloadKind, DownloadRecord, DownloadStatus,
+    DspSettings, HistoryEntry, MediaItem, Playlist, UserPreferences,
+};
+use anyhow::{Context, Result};
+use chrono::Utc;
+use parking_lot::Mutex;
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::de::DeserializeOwned;
+use serde::Serialize;
+use std::path::{Path, PathBuf};
+use uuid::Uuid;
+
+const PREF_KEY_USER: &str = "user_preferences";
+const PREF_KEY_APP_SETTINGS: &str = "app_settings";
+
+const SCHEMA_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS subscriptions (
+    channel_id    TEXT PRIMARY KEY,
+    name          TEXT NOT NULL,
+    handle        TEXT,
+    avatar_url    TEXT,
+    subscribed_at INTEGER NOT NULL,
+    unread        INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS playlists (
+    id          TEXT PRIMARY KEY,
+    name        TEXT NOT NULL,
+    description TEXT,
+    created_at  INTEGER NOT NULL,
+    updated_at  INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS playlist_items (
+    playlist_id TEXT NOT NULL REFERENCES playlists(id) ON DELETE CASCADE,
+    position    INTEGER NOT NULL,
+    item_id     TEXT NOT NULL,
+    item_json   TEXT NOT NULL,
+    added_at    INTEGER NOT NULL,
+    PRIMARY KEY (playlist_id, item_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_playlist_items_order
+    ON playlist_items(playlist_id, position ASC);
+
+CREATE TABLE IF NOT EXISTS history (
+    item_id      TEXT PRIMARY KEY,
+    item_json    TEXT NOT NULL,
+    position_sec REAL NOT NULL DEFAULT 0.0,
+    played_at    INTEGER NOT NULL,
+    play_count   INTEGER NOT NULL DEFAULT 1
+);
+
+CREATE INDEX IF NOT EXISTS idx_history_played_at
+    ON history(played_at DESC);
+
+CREATE TABLE IF NOT EXISTS waveform_peaks (
+    media_id   TEXT PRIMARY KEY,
+    peaks_blob BLOB NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS dsp_presets (
+    name          TEXT PRIMARY KEY,
+    settings_json TEXT NOT NULL,
+    updated_at    INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS custom_eq_presets (
+    name          TEXT PRIMARY KEY,
+    preamp_db     REAL NOT NULL DEFAULT 0.0,
+    gains_json    TEXT NOT NULL,
+    updated_at    INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS downloads (
+    id              TEXT PRIMARY KEY,
+    media_id        TEXT NOT NULL,
+    title           TEXT NOT NULL,
+    channel         TEXT NOT NULL,
+    thumbnail_url   TEXT,
+    kind_json       TEXT NOT NULL,
+    status_json     TEXT NOT NULL,
+    progress_pct    REAL NOT NULL DEFAULT 0.0,
+    speed_text      TEXT,
+    eta_text        TEXT,
+    output_path     TEXT,
+    file_size_bytes INTEGER,
+    created_at      INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_downloads_media_id
+    ON downloads(media_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS preferences (
+    key        TEXT PRIMARY KEY,
+    value_json TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS accounts (
+    id             TEXT PRIMARY KEY,
+    display_name   TEXT NOT NULL,
+    handle         TEXT,
+    email          TEXT,
+    avatar_url     TEXT,
+    channel_id     TEXT,
+    auth_method    TEXT NOT NULL,
+    is_premium     INTEGER NOT NULL DEFAULT 0,
+    is_active      INTEGER NOT NULL DEFAULT 0,
+    keychain_key   TEXT NOT NULL,
+    added_at       INTEGER NOT NULL,
+    last_synced_at INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS inbox_seen (
+    account_id TEXT NOT NULL,
+    video_id   TEXT NOT NULL,
+    seen_at    INTEGER NOT NULL,
+    PRIMARY KEY (account_id, video_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_inbox_seen_account
+    ON inbox_seen(account_id, seen_at DESC);
+"#;
+
+/// Local-first SQLite persistence layer for Zeflux (`WAL` mode).
+///
+/// Thread-safe (`Send + Sync`) so it can be shared directly via `Arc<ZefluxStore>`.
+pub struct ZefluxStore {
+    conn: Mutex<Connection>,
+    db_path: Option<PathBuf>,
+}
+
+impl ZefluxStore {
+    /// Default macOS Application Support database path:
+    /// `~/Library/Application Support/Zeflux/zeflux.db`.
+    pub fn default_db_path() -> Result<PathBuf> {
+        let base = dirs::data_dir()
+            .context("could not resolve system application support directory")?;
+        Ok(base.join("Zeflux").join("zeflux.db"))
+    }
+
+    /// Open (or create) the persistent SQLite database at the default application support path.
+    pub fn open_default() -> Result<Self> {
+        let path = Self::default_db_path()?;
+        Self::open(path)
+    }
+
+    /// Open (or create) a persistent SQLite database at the given path.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref().to_path_buf();
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).with_context(|| {
+                format!("failed to create database directory {}", parent.display())
+            })?;
+        }
+        let conn = Connection::open(&path)
+            .with_context(|| format!("failed to open SQLite database at {}", path.display()))?;
+        Self::init(conn, Some(path))
+    }
+
+    /// Open an isolated in-memory SQLite database (ideal for unit tests).
+    pub fn open_in_memory() -> Result<Self> {
+        let conn = Connection::open_in_memory().context("failed to open in-memory SQLite")?;
+        Self::init(conn, None)
+    }
+
+    fn init(conn: Connection, db_path: Option<PathBuf>) -> Result<Self> {
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA foreign_keys = ON;
+             PRAGMA busy_timeout = 5000;",
+        )
+        .context("failed to configure SQLite pragmas")?;
+        conn.execute_batch(SCHEMA_SQL)
+            .context("failed to initialize Zeflux SQLite schema")?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+            db_path,
+        })
+    }
+
+    /// Returns total SQLite database footprint in bytes (including `-wal` and `-shm` sidecars
+    /// for file-backed databases, or `page_count * page_size` for in-memory databases).
+    pub fn db_size_bytes(&self) -> u64 {
+        if let Some(ref path) = self.db_path {
+            let mut total = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+            let base = path.as_os_str();
+            for suffix in ["-wal", "-shm"] {
+                let mut sidecar = base.to_os_string();
+                sidecar.push(suffix);
+                total += std::fs::metadata(PathBuf::from(sidecar))
+                    .map(|m| m.len())
+                    .unwrap_or(0);
+            }
+            if total > 0 {
+                return total;
+            }
+        }
+        let conn = self.conn.lock();
+        let pages: i64 = conn
+            .query_row("PRAGMA page_count;", [], |row| row.get(0))
+            .unwrap_or(0);
+        let page_size: i64 = conn
+            .query_row("PRAGMA page_size;", [], |row| row.get(0))
+            .unwrap_or(0);
+        (pages.max(0) as u64).saturating_mul(page_size.max(0) as u64)
+    }
+
+    // -------------------------------------------------------------------------
+    // Subscriptions
+    // -------------------------------------------------------------------------
+
+    pub fn upsert_subscription(&self, sub: &ChannelSubscription) -> Result<()> {
+        let conn = self.conn.lock();
+        let ts = if sub.subscribed_at > 0 {
+            sub.subscribed_at
+        } else {
+            Utc::now().timestamp()
+        };
+        conn.execute(
+            "INSERT INTO subscriptions (channel_id, name, handle, avatar_url, subscribed_at, unread)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(channel_id) DO UPDATE SET
+                 name = excluded.name,
+                 handle = COALESCE(excluded.handle, subscriptions.handle),
+                 avatar_url = COALESCE(excluded.avatar_url, subscriptions.avatar_url),
+                 unread = excluded.unread",
+            params![
+                sub.channel_id,
+                sub.name,
+                sub.handle,
+                sub.avatar_url,
+                ts,
+                i32::from(sub.unread),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_subscription(&self, channel_id: &str) -> Result<bool> {
+        let conn = self.conn.lock();
+        let deleted = conn.execute(
+            "DELETE FROM subscriptions WHERE channel_id = ?1",
+            params![channel_id],
+        )?;
+        Ok(deleted > 0)
+    }
+
+    pub fn is_subscribed(&self, channel_id: &str) -> Result<bool> {
+        let conn = self.conn.lock();
+        let exists: Option<i32> = conn
+            .query_row(
+                "SELECT 1 FROM subscriptions WHERE channel_id = ?1",
+                params![channel_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(exists.is_some())
+    }
+
+    pub fn list_subscriptions(&self) -> Result<Vec<ChannelSubscription>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT channel_id, name, handle, avatar_url, subscribed_at, unread
+             FROM subscriptions
+             ORDER BY name COLLATE NOCASE ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let unread: i32 = row.get(5)?;
+            Ok(ChannelSubscription {
+                channel_id: row.get(0)?,
+                name: row.get(1)?,
+                handle: row.get(2)?,
+                avatar_url: row.get(3)?,
+                subscribed_at: row.get(4)?,
+                unread: unread != 0,
+            })
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
+    pub fn mark_subscription_read(&self, channel_id: &str) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE subscriptions SET unread = 0 WHERE channel_id = ?1",
+            params![channel_id],
+        )?;
+        Ok(())
+    }
+
+    // -------------------------------------------------------------------------
+    // Playlists & Playlist Items
+    // -------------------------------------------------------------------------
+
+    pub fn create_playlist(&self, name: &str, description: Option<&str>) -> Result<Playlist> {
+        let conn = self.conn.lock();
+        let now = Utc::now().timestamp();
+        let id = Uuid::new_v4().to_string();
+        conn.execute(
+            "INSERT INTO playlists (id, name, description, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![id, name, description, now, now],
+        )?;
+        Ok(Playlist {
+            id,
+            name: name.to_string(),
+            description: description.map(ToString::to_string),
+            created_at: now,
+            updated_at: now,
+            item_count: 0,
+        })
+    }
+
+    pub fn rename_playlist(&self, playlist_id: &str, new_name: &str) -> Result<bool> {
+        let conn = self.conn.lock();
+        let now = Utc::now().timestamp();
+        let updated = conn.execute(
+            "UPDATE playlists SET name = ?1, updated_at = ?2 WHERE id = ?3",
+            params![new_name, now, playlist_id],
+        )?;
+        Ok(updated > 0)
+    }
+
+    pub fn delete_playlist(&self, playlist_id: &str) -> Result<bool> {
+        let conn = self.conn.lock();
+        let deleted = conn.execute("DELETE FROM playlists WHERE id = ?1", params![playlist_id])?;
+        Ok(deleted > 0)
+    }
+
+    pub fn list_playlists(&self) -> Result<Vec<Playlist>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT p.id, p.name, p.description, p.created_at, p.updated_at,
+                    COUNT(pi.item_id) AS item_count
+             FROM playlists p
+             LEFT JOIN playlist_items pi ON pi.playlist_id = p.id
+             GROUP BY p.id
+             ORDER BY p.updated_at DESC, p.name COLLATE NOCASE ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let count: i64 = row.get(5)?;
+            Ok(Playlist {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                description: row.get(2)?,
+                created_at: row.get(3)?,
+                updated_at: row.get(4)?,
+                item_count: count.max(0) as usize,
+            })
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
+    pub fn add_to_playlist(&self, playlist_id: &str, item: &MediaItem) -> Result<()> {
+        let conn = self.conn.lock();
+        let now = Utc::now().timestamp();
+        let next_pos: i64 = conn.query_row(
+            "SELECT COALESCE(MAX(position), -1) + 1 FROM playlist_items WHERE playlist_id = ?1",
+            params![playlist_id],
+            |row| row.get(0),
+        )?;
+        let item_json = serde_json::to_string(item)?;
+        conn.execute(
+            "INSERT INTO playlist_items (playlist_id, position, item_id, item_json, added_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(playlist_id, item_id) DO UPDATE SET
+                 item_json = excluded.item_json,
+                 added_at = excluded.added_at",
+            params![playlist_id, next_pos, item.id, item_json, now],
+        )?;
+        conn.execute(
+            "UPDATE playlists SET updated_at = ?1 WHERE id = ?2",
+            params![now, playlist_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_from_playlist(&self, playlist_id: &str, item_id: &str) -> Result<bool> {
+        let conn = self.conn.lock();
+        let deleted = conn.execute(
+            "DELETE FROM playlist_items WHERE playlist_id = ?1 AND item_id = ?2",
+            params![playlist_id, item_id],
+        )?;
+        if deleted > 0 {
+            let now = Utc::now().timestamp();
+            conn.execute(
+                "UPDATE playlists SET updated_at = ?1 WHERE id = ?2",
+                params![now, playlist_id],
+            )?;
+        }
+        Ok(deleted > 0)
+    }
+
+    pub fn list_playlist_items(&self, playlist_id: &str) -> Result<Vec<MediaItem>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT item_json FROM playlist_items
+             WHERE playlist_id = ?1
+             ORDER BY position ASC",
+        )?;
+        let rows = stmt.query_map(params![playlist_id], |row| row.get::<_, String>(0))?;
+        let mut items = Vec::new();
+        for row in rows {
+            let json = row?;
+            let item: MediaItem = serde_json::from_str(&json)?;
+            items.push(item);
+        }
+        Ok(items)
+    }
+
+    // -------------------------------------------------------------------------
+    // Watch / Listen History
+    // -------------------------------------------------------------------------
+
+    pub fn record_history(&self, item: &MediaItem, position_sec: f64) -> Result<()> {
+        let conn = self.conn.lock();
+        let now = Utc::now().timestamp();
+        let item_json = serde_json::to_string(item)?;
+        conn.execute(
+            "INSERT INTO history (item_id, item_json, position_sec, played_at, play_count)
+             VALUES (?1, ?2, ?3, ?4, 1)
+             ON CONFLICT(item_id) DO UPDATE SET
+                 item_json = excluded.item_json,
+                 position_sec = excluded.position_sec,
+                 played_at = excluded.played_at,
+                 play_count = history.play_count + 1",
+            params![item.id, item_json, position_sec.max(0.0), now],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_playback_position(&self, item_id: &str, position_sec: f64) -> Result<()> {
+        let conn = self.conn.lock();
+        let now = Utc::now().timestamp();
+        conn.execute(
+            "UPDATE history SET position_sec = ?1, played_at = ?2 WHERE item_id = ?3",
+            params![position_sec.max(0.0), now, item_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_resume_position(&self, item_id: &str) -> Result<Option<f64>> {
+        let conn = self.conn.lock();
+        let pos: Option<f64> = conn
+            .query_row(
+                "SELECT position_sec FROM history WHERE item_id = ?1",
+                params![item_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(pos)
+    }
+
+    pub fn list_history(&self, limit: usize) -> Result<Vec<HistoryEntry>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT item_json, position_sec, played_at, play_count
+             FROM history
+             ORDER BY played_at DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, f64>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, u32>(3)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (json, position_sec, played_at, play_count) = row?;
+            let item: MediaItem = serde_json::from_str(&json)?;
+            out.push(HistoryEntry {
+                item,
+                position_sec,
+                played_at,
+                play_count,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn remove_history_item(&self, item_id: &str) -> Result<bool> {
+        let conn = self.conn.lock();
+        let deleted = conn.execute("DELETE FROM history WHERE item_id = ?1", params![item_id])?;
+        Ok(deleted > 0)
+    }
+
+    pub fn delete_history_item(&self, media_id: &str) -> Result<bool> {
+        self.remove_history_item(media_id)
+    }
+
+    pub fn clear_history(&self) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute("DELETE FROM history", [])?;
+        Ok(())
+    }
+
+    // -------------------------------------------------------------------------
+    // Cached Waveform Peaks (compact little-endian f32 BLOB)
+    // -------------------------------------------------------------------------
+
+    pub fn save_waveform_peaks(&self, media_id: &str, peaks: &[f32]) -> Result<()> {
+        let conn = self.conn.lock();
+        let now = Utc::now().timestamp();
+        let mut blob = Vec::with_capacity(peaks.len() * 4);
+        for &p in peaks {
+            blob.extend_from_slice(&p.to_le_bytes());
+        }
+        conn.execute(
+            "INSERT INTO waveform_peaks (media_id, peaks_blob, updated_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(media_id) DO UPDATE SET
+                 peaks_blob = excluded.peaks_blob,
+                 updated_at = excluded.updated_at",
+            params![media_id, blob, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_waveform_peaks(&self, media_id: &str) -> Result<Option<Vec<f32>>> {
+        let conn = self.conn.lock();
+        let blob: Option<Vec<u8>> = conn
+            .query_row(
+                "SELECT peaks_blob FROM waveform_peaks WHERE media_id = ?1",
+                params![media_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(blob.map(|bytes| {
+            bytes
+                .chunks_exact(4)
+                .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+                .collect()
+        }))
+    }
+
+    // -------------------------------------------------------------------------
+    // Named DSP / EQ Presets
+    // -------------------------------------------------------------------------
+
+    pub fn save_dsp_preset(&self, name: &str, settings: &DspSettings) -> Result<()> {
+        let conn = self.conn.lock();
+        let now = Utc::now().timestamp();
+        let json = serde_json::to_string(settings)?;
+        conn.execute(
+            "INSERT INTO dsp_presets (name, settings_json, updated_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(name) DO UPDATE SET
+                 settings_json = excluded.settings_json,
+                 updated_at = excluded.updated_at",
+            params![name, json, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_dsp_preset(&self, name: &str) -> Result<Option<DspSettings>> {
+        let conn = self.conn.lock();
+        let json: Option<String> = conn
+            .query_row(
+                "SELECT settings_json FROM dsp_presets WHERE name = ?1",
+                params![name],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match json {
+            Some(s) => Ok(Some(serde_json::from_str(&s)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn list_dsp_presets(&self) -> Result<Vec<(String, DspSettings)>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT name, settings_json FROM dsp_presets ORDER BY name COLLATE NOCASE ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (name, json) = row?;
+            let settings: DspSettings = serde_json::from_str(&json)?;
+            out.push((name, settings));
+        }
+        Ok(out)
+    }
+
+    pub fn delete_dsp_preset(&self, name: &str) -> Result<bool> {
+        let conn = self.conn.lock();
+        let deleted = conn.execute("DELETE FROM dsp_presets WHERE name = ?1", params![name])?;
+        Ok(deleted > 0)
+    }
+
+    // -------------------------------------------------------------------------
+    // Pro Custom 10-Band EQ Presets
+    // -------------------------------------------------------------------------
+
+    pub fn save_custom_eq_preset(
+        &self,
+        name: &str,
+        preamp_db: f32,
+        gains_db: [f32; 10],
+    ) -> Result<CustomEqPreset> {
+        let clamped_preamp = preamp_db.clamp(-12.0, 12.0);
+        let mut clamped_gains = [0.0f32; 10];
+        for (dst, &src) in clamped_gains.iter_mut().zip(gains_db.iter()) {
+            *dst = src.clamp(-12.0, 12.0);
+        }
+        let now = Utc::now().timestamp();
+        let gains_json = serde_json::to_string(&clamped_gains)?;
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO custom_eq_presets (name, preamp_db, gains_json, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(name) DO UPDATE SET
+                 preamp_db = excluded.preamp_db,
+                 gains_json = excluded.gains_json,
+                 updated_at = excluded.updated_at",
+            params![name, clamped_preamp, gains_json, now],
+        )?;
+        Ok(CustomEqPreset {
+            name: name.to_string(),
+            preamp_db: clamped_preamp,
+            gains_db: clamped_gains,
+            updated_at: now,
+        })
+    }
+
+    pub fn list_custom_eq_presets(&self) -> Result<Vec<CustomEqPreset>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT name, preamp_db, gains_json, updated_at
+             FROM custom_eq_presets
+             ORDER BY updated_at DESC, name COLLATE NOCASE ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, f32>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (name, preamp_db, gains_json, updated_at) = row?;
+            let gains_db: [f32; 10] = serde_json::from_str(&gains_json)?;
+            out.push(CustomEqPreset {
+                name,
+                preamp_db,
+                gains_db,
+                updated_at,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn delete_custom_eq_preset(&self, name: &str) -> Result<bool> {
+        let conn = self.conn.lock();
+        let deleted = conn.execute(
+            "DELETE FROM custom_eq_presets WHERE name = ?1",
+            params![name],
+        )?;
+        Ok(deleted > 0)
+    }
+
+    // -------------------------------------------------------------------------
+    // Dual-Mode Smart Downloads
+    // -------------------------------------------------------------------------
+
+    pub fn upsert_download(&self, record: &DownloadRecord) -> Result<()> {
+        let conn = self.conn.lock();
+        let kind_json = serde_json::to_string(&record.kind)?;
+        let status_json = serde_json::to_string(&record.status)?;
+        let output_path_str = record
+            .output_path
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned());
+        let file_size = record.file_size_bytes.map(|b| b as i64);
+        let created_at = if record.created_at > 0 {
+            record.created_at
+        } else {
+            Utc::now().timestamp()
+        };
+        conn.execute(
+            "INSERT INTO downloads (
+                 id, media_id, title, channel, thumbnail_url, kind_json, status_json,
+                 progress_pct, speed_text, eta_text, output_path, file_size_bytes, created_at
+             )
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+             ON CONFLICT(id) DO UPDATE SET
+                 media_id = excluded.media_id,
+                 title = excluded.title,
+                 channel = excluded.channel,
+                 thumbnail_url = COALESCE(excluded.thumbnail_url, downloads.thumbnail_url),
+                 kind_json = excluded.kind_json,
+                 status_json = excluded.status_json,
+                 progress_pct = excluded.progress_pct,
+                 speed_text = excluded.speed_text,
+                 eta_text = excluded.eta_text,
+                 output_path = COALESCE(excluded.output_path, downloads.output_path),
+                 file_size_bytes = COALESCE(excluded.file_size_bytes, downloads.file_size_bytes)",
+            params![
+                record.id,
+                record.media_id,
+                record.title,
+                record.channel,
+                record.thumbnail_url,
+                kind_json,
+                status_json,
+                record.progress_pct.clamp(0.0, 100.0),
+                record.speed_text,
+                record.eta_text,
+                output_path_str,
+                file_size,
+                created_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_downloads(&self) -> Result<Vec<DownloadRecord>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT id, media_id, title, channel, thumbnail_url, kind_json, status_json,
+                    progress_pct, speed_text, eta_text, output_path, file_size_bytes, created_at
+             FROM downloads
+             ORDER BY created_at DESC",
+        )?;
+        let rows = stmt.query_map([], Self::read_download_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(Self::decode_download_row(row?)?);
+        }
+        Ok(out)
+    }
+
+    /// Finds the most recent completed download for `media_id` whose output file still exists on disk.
+    pub fn find_completed_download(&self, media_id: &str) -> Result<Option<DownloadRecord>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT id, media_id, title, channel, thumbnail_url, kind_json, status_json,
+                    progress_pct, speed_text, eta_text, output_path, file_size_bytes, created_at
+             FROM downloads
+             WHERE media_id = ?1
+             ORDER BY created_at DESC",
+        )?;
+        let rows = stmt.query_map(params![media_id], Self::read_download_row)?;
+        for row in rows {
+            let record = Self::decode_download_row(row?)?;
+            if record.status == DownloadStatus::Completed {
+                if let Some(ref path) = record.output_path {
+                    if path.exists() && path.is_file() {
+                        return Ok(Some(record));
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn delete_download(&self, id: &str) -> Result<bool> {
+        let conn = self.conn.lock();
+        let deleted = conn.execute("DELETE FROM downloads WHERE id = ?1", params![id])?;
+        Ok(deleted > 0)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn read_download_row(
+        row: &rusqlite::Row<'_>,
+    ) -> rusqlite::Result<(
+        String,
+        String,
+        String,
+        String,
+        Option<String>,
+        String,
+        String,
+        f32,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<i64>,
+        i64,
+    )> {
+        Ok((
+            row.get(0)?,
+            row.get(1)?,
+            row.get(2)?,
+            row.get(3)?,
+            row.get(4)?,
+            row.get(5)?,
+            row.get(6)?,
+            row.get(7)?,
+            row.get(8)?,
+            row.get(9)?,
+            row.get(10)?,
+            row.get(11)?,
+            row.get(12)?,
+        ))
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn decode_download_row(
+        raw: (
+            String,
+            String,
+            String,
+            String,
+            Option<String>,
+            String,
+            String,
+            f32,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<i64>,
+            i64,
+        ),
+    ) -> Result<DownloadRecord> {
+        let (
+            id,
+            media_id,
+            title,
+            channel,
+            thumbnail_url,
+            kind_json,
+            status_json,
+            progress_pct,
+            speed_text,
+            eta_text,
+            output_path,
+            file_size_bytes,
+            created_at,
+        ) = raw;
+        let kind: DownloadKind = serde_json::from_str(&kind_json)?;
+        let status: DownloadStatus = serde_json::from_str(&status_json)?;
+        Ok(DownloadRecord {
+            id,
+            media_id,
+            title,
+            channel,
+            thumbnail_url,
+            kind,
+            status,
+            progress_pct,
+            speed_text,
+            eta_text,
+            output_path: output_path.map(PathBuf::from),
+            file_size_bytes: file_size_bytes.and_then(|v| u64::try_from(v).ok()),
+            created_at,
+        })
+    }
+
+    // -------------------------------------------------------------------------
+    // User Preferences
+    // -------------------------------------------------------------------------
+
+    pub fn set_pref_raw<T: Serialize>(&self, key: &str, value: &T) -> Result<()> {
+        let conn = self.conn.lock();
+        let now = Utc::now().timestamp();
+        let json = serde_json::to_string(value)?;
+        conn.execute(
+            "INSERT INTO preferences (key, value_json, updated_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET
+                 value_json = excluded.value_json,
+                 updated_at = excluded.updated_at",
+            params![key, json, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_pref_raw<T: DeserializeOwned>(&self, key: &str) -> Result<Option<T>> {
+        let conn = self.conn.lock();
+        let json: Option<String> = conn
+            .query_row(
+                "SELECT value_json FROM preferences WHERE key = ?1",
+                params![key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match json {
+            Some(s) => Ok(Some(serde_json::from_str(&s)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn load_preferences(&self) -> Result<UserPreferences> {
+        Ok(self
+            .get_pref_raw::<UserPreferences>(PREF_KEY_USER)?
+            .unwrap_or_default())
+    }
+
+    pub fn save_preferences(&self, prefs: &UserPreferences) -> Result<()> {
+        self.set_pref_raw(PREF_KEY_USER, prefs)
+    }
+
+    pub fn load_app_settings(&self) -> Result<AppSettings> {
+        let mut settings = self
+            .get_pref_raw::<AppSettings>(PREF_KEY_APP_SETTINGS)?
+            .unwrap_or_default();
+        settings.max_concurrent_downloads = settings.clamped_max_concurrent_downloads();
+        Ok(settings)
+    }
+
+    pub fn save_app_settings(&self, settings: &AppSettings) -> Result<()> {
+        let mut normalized = settings.clone();
+        normalized.max_concurrent_downloads = normalized.clamped_max_concurrent_downloads();
+        self.set_pref_raw(PREF_KEY_APP_SETTINGS, &normalized)
+    }
+
+    // -------------------------------------------------------------------------
+    // Multi-Account Profiles (non-secret metadata; secrets live in KeychainStore)
+    // -------------------------------------------------------------------------
+
+    pub fn upsert_account(&self, profile: &AccountProfile) -> Result<()> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        if profile.is_active {
+            tx.execute("UPDATE accounts SET is_active = 0", [])?;
+        }
+        let auth_method_json = serde_json::to_string(&profile.auth_method)?;
+        let added_at = if profile.added_at > 0 {
+            profile.added_at
+        } else {
+            Utc::now().timestamp()
+        };
+        tx.execute(
+            "INSERT INTO accounts (
+                 id, display_name, handle, email, avatar_url, channel_id,
+                 auth_method, is_premium, is_active, keychain_key, added_at, last_synced_at
+             )
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+             ON CONFLICT(id) DO UPDATE SET
+                 display_name = excluded.display_name,
+                 handle = COALESCE(excluded.handle, accounts.handle),
+                 email = COALESCE(excluded.email, accounts.email),
+                 avatar_url = COALESCE(excluded.avatar_url, accounts.avatar_url),
+                 channel_id = COALESCE(excluded.channel_id, accounts.channel_id),
+                 auth_method = excluded.auth_method,
+                 is_premium = excluded.is_premium,
+                 is_active = excluded.is_active,
+                 keychain_key = excluded.keychain_key,
+                 last_synced_at = COALESCE(excluded.last_synced_at, accounts.last_synced_at)",
+            params![
+                profile.id,
+                profile.display_name,
+                profile.handle,
+                profile.email,
+                profile.avatar_url,
+                profile.channel_id,
+                auth_method_json,
+                i32::from(profile.is_premium),
+                i32::from(profile.is_active),
+                profile.keychain_key,
+                added_at,
+                profile.last_synced_at,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn list_accounts(&self) -> Result<Vec<AccountProfile>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT id, display_name, handle, email, avatar_url, channel_id,
+                    auth_method, is_premium, is_active, keychain_key, added_at, last_synced_at
+             FROM accounts
+             ORDER BY is_active DESC, added_at DESC, display_name COLLATE NOCASE ASC",
+        )?;
+        let rows = stmt.query_map([], Self::read_account_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(Self::decode_account_row(row?)?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_active_account(&self) -> Result<Option<AccountProfile>> {
+        let conn = self.conn.lock();
+        let raw = conn
+            .query_row(
+                "SELECT id, display_name, handle, email, avatar_url, channel_id,
+                        auth_method, is_premium, is_active, keychain_key, added_at, last_synced_at
+                 FROM accounts
+                 WHERE is_active = 1
+                 LIMIT 1",
+                [],
+                Self::read_account_row,
+            )
+            .optional()?;
+        match raw {
+            Some(r) => Ok(Some(Self::decode_account_row(r)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn set_active_account(&self, id: &str) -> Result<bool> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let exists: Option<i32> = tx
+            .query_row(
+                "SELECT 1 FROM accounts WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if exists.is_none() {
+            return Ok(false);
+        }
+        tx.execute("UPDATE accounts SET is_active = 0", [])?;
+        tx.execute("UPDATE accounts SET is_active = 1 WHERE id = ?1", params![id])?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    pub fn clear_active_account(&self) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute("UPDATE accounts SET is_active = 0", [])?;
+        Ok(())
+    }
+
+    pub fn update_account_synced_at(&self, id: &str, synced_at: i64) -> Result<bool> {
+        let conn = self.conn.lock();
+        let updated = conn.execute(
+            "UPDATE accounts SET last_synced_at = ?1 WHERE id = ?2",
+            params![synced_at, id],
+        )?;
+        Ok(updated > 0)
+    }
+
+    pub fn delete_account(&self, id: &str) -> Result<bool> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM inbox_seen WHERE account_id = ?1", params![id])?;
+        let deleted = tx.execute("DELETE FROM accounts WHERE id = ?1", params![id])?;
+        tx.commit()?;
+        Ok(deleted > 0)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn read_account_row(
+        row: &rusqlite::Row<'_>,
+    ) -> rusqlite::Result<(
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        String,
+        i32,
+        i32,
+        String,
+        i64,
+        Option<i64>,
+    )> {
+        Ok((
+            row.get(0)?,
+            row.get(1)?,
+            row.get(2)?,
+            row.get(3)?,
+            row.get(4)?,
+            row.get(5)?,
+            row.get(6)?,
+            row.get(7)?,
+            row.get(8)?,
+            row.get(9)?,
+            row.get(10)?,
+            row.get(11)?,
+        ))
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn decode_account_row(
+        raw: (
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            String,
+            i32,
+            i32,
+            String,
+            i64,
+            Option<i64>,
+        ),
+    ) -> Result<AccountProfile> {
+        let (
+            id,
+            display_name,
+            handle,
+            email,
+            avatar_url,
+            channel_id,
+            auth_method_json,
+            is_premium,
+            is_active,
+            keychain_key,
+            added_at,
+            last_synced_at,
+        ) = raw;
+        let auth_method: AuthMethod = serde_json::from_str(&auth_method_json)?;
+        Ok(AccountProfile {
+            id,
+            display_name,
+            handle,
+            email,
+            avatar_url,
+            channel_id,
+            auth_method,
+            is_premium: is_premium != 0,
+            is_active: is_active != 0,
+            keychain_key,
+            added_at,
+            last_synced_at,
+        })
+    }
+
+    // -------------------------------------------------------------------------
+    // Smart Subscription Inbox Seen State
+    // -------------------------------------------------------------------------
+
+    pub fn mark_inbox_seen(&self, account_id: &str, video_id: &str) -> Result<()> {
+        let conn = self.conn.lock();
+        let now = Utc::now().timestamp();
+        conn.execute(
+            "INSERT INTO inbox_seen (account_id, video_id, seen_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(account_id, video_id) DO UPDATE SET
+                 seen_at = excluded.seen_at",
+            params![account_id, video_id, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn unmark_inbox_seen(&self, account_id: &str, video_id: &str) -> Result<bool> {
+        let conn = self.conn.lock();
+        let deleted = conn.execute(
+            "DELETE FROM inbox_seen WHERE account_id = ?1 AND video_id = ?2",
+            params![account_id, video_id],
+        )?;
+        Ok(deleted > 0)
+    }
+
+    pub fn is_inbox_seen(&self, account_id: &str, video_id: &str) -> Result<bool> {
+        let conn = self.conn.lock();
+        let exists: Option<i32> = conn
+            .query_row(
+                "SELECT 1 FROM inbox_seen WHERE account_id = ?1 AND video_id = ?2",
+                params![account_id, video_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(exists.is_some())
+    }
+
+    pub fn list_seen_video_ids(&self, account_id: &str) -> Result<Vec<String>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT video_id FROM inbox_seen
+             WHERE account_id = ?1
+             ORDER BY seen_at DESC",
+        )?;
+        let rows = stmt.query_map(params![account_id], |row| row.get::<_, String>(0))?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Atmosphere, EcoRenderPolicy, EqPreset, VisualizerMode};
+    use std::path::PathBuf;
+
+    #[test]
+    fn subscriptions_crud() {
+        let store = ZefluxStore::open_in_memory().unwrap();
+        assert!(store.list_subscriptions().unwrap().is_empty());
+
+        let sub = ChannelSubscription {
+            channel_id: "UC_test_01".into(),
+            name: "Channel A".into(),
+            handle: Some("@channel_a".into()),
+            avatar_url: None,
+            subscribed_at: 1_700_000_000,
+            unread: true,
+        };
+        store.upsert_subscription(&sub).unwrap();
+        assert!(store.is_subscribed("UC_test_01").unwrap());
+
+        let subs = store.list_subscriptions().unwrap();
+        assert_eq!(subs.len(), 1);
+        assert!(subs[0].unread);
+
+        store.mark_subscription_read("UC_test_01").unwrap();
+        assert!(!store.list_subscriptions().unwrap()[0].unread);
+
+        assert!(store.remove_subscription("UC_test_01").unwrap());
+        assert!(!store.is_subscribed("UC_test_01").unwrap());
+    }
+
+    #[test]
+    fn playlists_and_cascade_delete() {
+        let store = ZefluxStore::open_in_memory().unwrap();
+        let pl = store.create_playlist("Queue A", Some("Notes")).unwrap();
+        assert_eq!(pl.item_count, 0);
+
+        let item1 = MediaItem::from_local_file(PathBuf::from("/tmp/a.flac"), "Track 1", "Artist 1");
+        let item2 = MediaItem::from_local_file(PathBuf::from("/tmp/b.flac"), "Track 2", "Artist 2");
+        store.add_to_playlist(&pl.id, &item1).unwrap();
+        store.add_to_playlist(&pl.id, &item2).unwrap();
+
+        let lists = store.list_playlists().unwrap();
+        assert_eq!(lists.len(), 1);
+        assert_eq!(lists[0].item_count, 2);
+
+        let items = store.list_playlist_items(&pl.id).unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].title, "Track 1");
+        assert_eq!(items[1].title, "Track 2");
+
+        assert!(store.rename_playlist(&pl.id, "Renamed").unwrap());
+        assert_eq!(store.list_playlists().unwrap()[0].name, "Renamed");
+
+        assert!(store.remove_from_playlist(&pl.id, &item1.id).unwrap());
+        assert_eq!(store.list_playlist_items(&pl.id).unwrap().len(), 1);
+
+        assert!(store.delete_playlist(&pl.id).unwrap());
+        assert!(store.list_playlist_items(&pl.id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn history_resume_and_play_count() {
+        let store = ZefluxStore::open_in_memory().unwrap();
+        let item = MediaItem::from_local_file(PathBuf::from("/tmp/song.wav"), "Song", "Artist");
+
+        store.record_history(&item, 12.5).unwrap();
+        store.record_history(&item, 48.25).unwrap();
+
+        assert_eq!(store.get_resume_position(&item.id).unwrap(), Some(48.25));
+        let hist = store.list_history(10).unwrap();
+        assert_eq!(hist.len(), 1);
+        assert_eq!(hist[0].play_count, 2);
+
+        store.update_playback_position(&item.id, 99.0).unwrap();
+        assert_eq!(store.get_resume_position(&item.id).unwrap(), Some(99.0));
+
+        store.clear_history().unwrap();
+        assert!(store.list_history(10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn waveform_peaks_blob_roundtrip() {
+        let store = ZefluxStore::open_in_memory().unwrap();
+        let peaks: Vec<f32> = (0..140).map(|i| (i as f32) / 140.0).collect();
+        store.save_waveform_peaks("media-1", &peaks).unwrap();
+
+        let loaded = store.load_waveform_peaks("media-1").unwrap().unwrap();
+        assert_eq!(loaded, peaks);
+        assert!(store.load_waveform_peaks("missing").unwrap().is_none());
+    }
+
+    #[test]
+    fn dsp_presets_and_user_preferences_roundtrip() {
+        let store = ZefluxStore::open_in_memory().unwrap();
+
+        let mut dsp = DspSettings::default();
+        dsp.apply_preset(EqPreset::Warm);
+        dsp.crossfade_sec = 4.0;
+        store.save_dsp_preset("Late Night", &dsp).unwrap();
+        assert_eq!(store.load_dsp_preset("Late Night").unwrap(), Some(dsp.clone()));
+        assert_eq!(store.list_dsp_presets().unwrap().len(), 1);
+        assert!(store.delete_dsp_preset("Late Night").unwrap());
+
+        let defaults = store.load_preferences().unwrap();
+        assert_eq!(defaults, UserPreferences::default());
+
+        let updated = UserPreferences {
+            atmosphere: Atmosphere::ObsidianCinema,
+            visualizer_mode: VisualizerMode::Silk,
+            eco_policy: EcoRenderPolicy::Balanced60Fps,
+            volume: 0.62,
+            sponsorblock_enabled: false,
+            rail_collapsed: true,
+            dsp,
+            ambient: Default::default(),
+        };
+        store.save_preferences(&updated).unwrap();
+        assert_eq!(store.load_preferences().unwrap(), updated);
+    }
+
+    #[test]
+    fn custom_eq_presets_crud() {
+        let store = ZefluxStore::open_in_memory().unwrap();
+        assert!(store.list_custom_eq_presets().unwrap().is_empty());
+
+        let saved = store
+            .save_custom_eq_preset(
+                "Studio Reference",
+                -1.5,
+                [1.0, 2.0, 0.5, 0.0, -0.5, 0.0, 1.0, 1.5, 2.0, 1.0],
+            )
+            .unwrap();
+        assert_eq!(saved.name, "Studio Reference");
+        assert_eq!(saved.preamp_db, -1.5);
+
+        // Overwrite clamps out-of-range values cleanly
+        let updated = store
+            .save_custom_eq_preset("Studio Reference", 24.0, [20.0; 10])
+            .unwrap();
+        assert_eq!(updated.preamp_db, 12.0);
+        assert_eq!(updated.gains_db, [12.0; 10]);
+
+        let list = store.list_custom_eq_presets().unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].preamp_db, 12.0);
+
+        assert!(store.delete_custom_eq_preset("Studio Reference").unwrap());
+        assert!(store.list_custom_eq_presets().unwrap().is_empty());
+    }
+
+    #[test]
+    fn downloads_crud_and_disk_existence_check() {
+        let store = ZefluxStore::open_in_memory().unwrap();
+        let tmp_file = std::env::temp_dir().join(format!("zeflux_dl_test_{}.m4a", Uuid::new_v4()));
+        std::fs::write(&tmp_file, b"audio-bytes").unwrap();
+
+        let rec = DownloadRecord {
+            id: "job-1".into(),
+            media_id: "vid-abc".into(),
+            title: "Sample Track".into(),
+            channel: "Sample Artist".into(),
+            thumbnail_url: None,
+            kind: DownloadKind::AudioM4a,
+            status: DownloadStatus::Completed,
+            progress_pct: 100.0,
+            speed_text: Some("4.2 MiB/s".into()),
+            eta_text: Some("00:00".into()),
+            output_path: Some(tmp_file.clone()),
+            file_size_bytes: Some(11),
+            created_at: 1_700_000_001,
+        };
+        store.upsert_download(&rec).unwrap();
+
+        let listed = store.list_downloads().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0], rec);
+
+        // File exists on disk -> found
+        let found = store.find_completed_download("vid-abc").unwrap();
+        assert_eq!(found, Some(rec));
+
+        // Remove file from disk -> find_completed_download returns None
+        std::fs::remove_file(&tmp_file).unwrap();
+        assert!(store.find_completed_download("vid-abc").unwrap().is_none());
+
+        assert!(store.delete_download("job-1").unwrap());
+        assert!(store.list_downloads().unwrap().is_empty());
+    }
+
+    #[test]
+    fn accounts_multi_account_switching_and_delete() {
+        use crate::auth::{AuthMethod, BrowserKind};
+
+        let store = ZefluxStore::open_in_memory().unwrap();
+        assert!(store.list_accounts().unwrap().is_empty());
+        assert!(store.get_active_account().unwrap().is_none());
+
+        let acct1 = AccountProfile {
+            id: "acct-1".into(),
+            display_name: "Personal".into(),
+            handle: Some("@personal".into()),
+            email: Some("personal@example.com".into()),
+            avatar_url: None,
+            channel_id: Some("UC111".into()),
+            auth_method: AuthMethod::BrowserSession(BrowserKind::Chrome),
+            is_premium: true,
+            is_active: true,
+            keychain_key: "zeflux-acct-1".into(),
+            added_at: 1_700_000_001,
+            last_synced_at: None,
+        };
+        let acct2 = AccountProfile {
+            id: "acct-2".into(),
+            display_name: "Studio".into(),
+            handle: Some("@studio".into()),
+            email: None,
+            avatar_url: None,
+            channel_id: Some("UC222".into()),
+            auth_method: AuthMethod::CookiesFile,
+            is_premium: false,
+            is_active: true,
+            keychain_key: "zeflux-acct-2".into(),
+            added_at: 1_700_000_002,
+            last_synced_at: Some(1_700_000_100),
+        };
+
+        store.upsert_account(&acct1).unwrap();
+        assert_eq!(store.get_active_account().unwrap().unwrap().id, "acct-1");
+
+        // Upserting acct2 as active automatically deactivates acct1
+        store.upsert_account(&acct2).unwrap();
+        assert_eq!(store.get_active_account().unwrap().unwrap().id, "acct-2");
+        let accounts = store.list_accounts().unwrap();
+        assert_eq!(accounts.len(), 2);
+        assert_eq!(accounts[0].id, "acct-2");
+        assert!(accounts[0].is_active);
+        assert!(!accounts[1].is_active);
+
+        // Switch active back to acct-1
+        assert!(store.set_active_account("acct-1").unwrap());
+        assert!(!store.set_active_account("missing").unwrap());
+        assert_eq!(store.get_active_account().unwrap().unwrap().id, "acct-1");
+
+        assert!(store.update_account_synced_at("acct-1", 1_700_000_999).unwrap());
+        assert_eq!(
+            store.get_active_account().unwrap().unwrap().last_synced_at,
+            Some(1_700_000_999)
+        );
+
+        assert!(store.delete_account("acct-1").unwrap());
+        assert!(store.get_active_account().unwrap().is_none());
+        assert_eq!(store.list_accounts().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn inbox_seen_isolated_per_account_and_account_settings() {
+        let store = ZefluxStore::open_in_memory().unwrap();
+        assert!(!store.is_inbox_seen("acct-1", "vid-1").unwrap());
+
+        store.mark_inbox_seen("acct-1", "vid-1").unwrap();
+        store.mark_inbox_seen("acct-1", "vid-2").unwrap();
+        assert!(store.is_inbox_seen("acct-1", "vid-1").unwrap());
+        assert!(!store.is_inbox_seen("acct-2", "vid-1").unwrap());
+
+        let seen = store.list_seen_video_ids("acct-1").unwrap();
+        assert_eq!(seen.len(), 2);
+        assert!(seen.contains(&"vid-1".to_string()));
+        assert!(seen.contains(&"vid-2".to_string()));
+
+        assert!(store.unmark_inbox_seen("acct-1", "vid-1").unwrap());
+        assert!(!store.is_inbox_seen("acct-1", "vid-1").unwrap());
+
+        let defaults = store.load_app_settings().unwrap();
+        assert!(!defaults.incognito_mode);
+        assert!(defaults.filter_shorts);
+        assert_eq!(defaults.max_concurrent_downloads, 3);
+
+        let updated = AppSettings {
+            language: crate::model::AppLanguage::Vi,
+            preferred_video_quality: crate::model::VideoQuality::Max4k,
+            marquee_enabled: false,
+            marquee_speed_px_sec: 48.0,
+            auto_cinema_on_video: false,
+            video_morph_grace_sec: 0,
+            max_concurrent_downloads: 10, // clamped to 4 on save
+            incognito_mode: true,
+            filter_shorts: false,
+            ..AppSettings::default()
+        };
+        store.save_app_settings(&updated).unwrap();
+        let reloaded = store.load_app_settings().unwrap();
+        assert_eq!(reloaded.language, crate::model::AppLanguage::Vi);
+        assert_eq!(
+            reloaded.preferred_video_quality,
+            crate::model::VideoQuality::Max4k
+        );
+        assert_eq!(reloaded.max_concurrent_downloads, 4);
+        assert!(reloaded.incognito_mode);
+        assert!(!reloaded.filter_shorts);
+
+        // In-memory DB reports non-zero SQLite page footprint
+        assert!(store.db_size_bytes() > 0);
+    }
+
+    #[test]
+    fn file_backed_db_reports_size_bytes() {
+        let tmp_db = std::env::temp_dir().join(format!("zeflux_size_test_{}.db", Uuid::new_v4()));
+        {
+            let store = ZefluxStore::open(&tmp_db).unwrap();
+            store.save_app_settings(&AppSettings::default()).unwrap();
+            assert!(store.db_size_bytes() > 0);
+        }
+        for suffix in ["", "-wal", "-shm"] {
+            let mut p = tmp_db.as_os_str().to_os_string();
+            p.push(suffix);
+            let _ = std::fs::remove_file(PathBuf::from(p));
+        }
+    }
+
+    #[test]
+    fn delete_history_item_removes_matching_entry() {
+        let store = ZefluxStore::open_in_memory().unwrap();
+        let item_a = MediaItem::from_youtube("vid_a", "Video A", "Channel A");
+        let item_b = MediaItem::from_youtube("vid_b", "Video B", "Channel B");
+
+        store.record_history(&item_a, 30.0).unwrap();
+        store.record_history(&item_b, 45.0).unwrap();
+
+        assert!(store.delete_history_item("vid_a").unwrap());
+        assert!(!store.delete_history_item("vid_a").unwrap());
+        assert!(store.get_resume_position("vid_a").unwrap().is_none());
+        assert_eq!(store.get_resume_position("vid_b").unwrap(), Some(45.0));
+
+        let remaining = store.list_history(10).unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].item.id, "vid_b");
+    }
+}

@@ -1,0 +1,89 @@
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+# Internal workspace crates
+zeflux-core = { path = "crates/zeflux-core" }
+
+# UI & GPU
+# IMPORTANT: `runtime_shaders` compiles Metal shaders at runtime via `newLibraryWithSource`,
+# enabling clean builds on macOS with CommandLineTools only (no Xcode / `xcrun metal` needed).
+gpui = { version = "0.2.2", features = ["runtime_shaders"] }
+wgpu = "24"
+image = "0.25"
+bytemuck = { version = "1", features = ["derive"] }
+pollster = "0.4"
+smallvec = "1"
+raw-window-handle = "0.6"
+
+# Async & Networking
+tokio = { version = "1", features = ["full"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "http2", "gzip"] }
+url = "2"
+sha2 = "0.10"
+
+# Audio & DSP
+cpal = "0.15"
+rustfft = "6"
+ringbuf = "0.4"
+symphonia = { version = "0.5", features = ["all"] }
+
+# Storage & Serialization
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rusqlite = { version = "0.32", features = ["bundled"] }
+dirs = "5"
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+
+# Native macOS & Desktop Integration
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", features = [
+    "NSApplication",
+    "NSButton",
+    "NSColor",
+    "NSControl",
+    "NSCursor",
+    "NSHapticFeedback",
+    "NSImage",
+    "NSPanel",
+    "NSResponder",
+    "NSRunningApplication",
+    "NSStatusBar",
+    "NSStatusBarButton",
+    "NSStatusItem",
+    "NSView",
+    "NSVisualEffectView",
+    "NSWindow",
+] }
+objc2-foundation = { version = "0.3", features = [
+    "NSArray",
+    "NSDictionary",
+    "NSGeometry",
+    "NSNotification",
+    "NSObject",
+    "NSProcessInfo",
+    "NSString",
+    "NSUserDefaults",
+] }
+rfd = "0.15"
+
+# Diagnostics & Utilities
+anyhow = "1"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+parking_lot = "0.12"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "unwind"

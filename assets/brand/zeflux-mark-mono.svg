@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="currentColor" role="img" aria-label="Zeflux monochrome mark">
+  <!-- Pure monochrome 16px-safe architectural aperture Z (zero chromatic fill, 12u negative-space optical slit) -->
+  <path d="M8 8H50L20 38H8L26 20H8V8Z"/>
+  <path d="M56 56H14L44 26H56L38 44H56V56Z"/>
+</svg>

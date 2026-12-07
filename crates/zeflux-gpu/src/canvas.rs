@@ -1,0 +1,1896 @@
+use gpui::{
+    fill, linear_color_stop, linear_gradient, point, px, quad, rgba, size, BorderStyle, Bounds,
+    Corners, Edges, Hsla, Path, PathBuilder, Pixels, Point, RenderImage, Rgba, Window,
+};
+use std::sync::Arc;
+use zeflux_core::{
+    AudioMetrics, Chapter, SponsorSegment, ZefluxPalette, LOWER_BLADE, OPTICAL_BEAM,
+    OPTICAL_BEAM_MIN_PX, UPPER_BLADE,
+};
+
+/// Upper-right half of the 45-degree chromatic Fresnel beam (`#0447ff -> #ff3d8b`)
+/// with a 0.25/64 overlap along the diagonal midpoint so Retina AA shows zero seam.
+const OPTICAL_BEAM_UPPER_HALF: [(f32, f32); 5] = [
+    (0.828125, 0.125),
+    (0.875, 0.125),
+    (0.875, 0.171875),
+    (0.51953125, 0.52734375),
+    (0.47265625, 0.48046875),
+];
+
+/// Lower-left half of the 45-degree chromatic Fresnel beam (`#ff3d8b -> #ff4704`).
+const OPTICAL_BEAM_LOWER_HALF: [(f32, f32); 5] = [
+    (0.48046875, 0.47265625),
+    (0.52734375, 0.51953125),
+    (0.171875, 0.875),
+    (0.125, 0.875),
+    (0.125, 0.828125),
+];
+
+/// Soft expanded beam silhouette painted behind the active Fresnel beam when `playing_glow > 0`.
+const OPTICAL_BEAM_GLOW: [(f32, f32); 6] = [
+    (0.808, 0.115),
+    (0.885, 0.115),
+    (0.885, 0.192),
+    (0.192, 0.885),
+    (0.115, 0.885),
+    (0.115, 0.808),
+];
+
+/// Paint a `ShaderEngine` offscreen `RenderImage` directly inside a GPUI canvas/element paint pass.
+pub fn paint_shader_image(
+    window: &mut Window,
+    bounds: Bounds<Pixels>,
+    corner_radius: Pixels,
+    image: &Arc<RenderImage>,
+) {
+    let _ = window.paint_image(
+        bounds,
+        Corners::all(corner_radius),
+        Arc::clone(image),
+        0,
+        false,
+    );
+}
+
+fn build_normalized_poly(bounds: Bounds<Pixels>, verts: &[(f32, f32)]) -> Option<Path<Pixels>> {
+    if verts.len() < 3 {
+        return None;
+    }
+    let w = f32::from(bounds.size.width);
+    let h = f32::from(bounds.size.height);
+    if w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    let side = w.min(h);
+    let ox = f32::from(bounds.origin.x) + (w - side) * 0.5;
+    let oy = f32::from(bounds.origin.y) + (h - side) * 0.5;
+
+    let mut builder = PathBuilder::fill();
+    let (u0, v0) = verts[0];
+    builder.move_to(point(px(ox + u0 * side), px(oy + v0 * side)));
+    for &(u, v) in &verts[1..] {
+        builder.line_to(point(px(ox + u * side), px(oy + v * side)));
+    }
+    builder.close();
+    builder.build().ok()
+}
+
+/// Renders the Zeflux **Resonant Aperture "Z"** (`64x64` Euclidean dyadic vertices from
+/// `zeflux_core::brand`) natively using GPUI `PathBuilder`.
+///
+/// - At `<= 17px` (e.g. `16px` macOS Menu Bar), renders crisp pure monochrome blades only,
+///   strictly obeying `OPTICAL_BEAM_MIN_PX` silhouette discipline.
+/// - At `>= 18px` with `optical_beam == true`, renders the 3-stop `#0447ff -> #ff3d8b -> #ff4704`
+///   diagonal Fresnel refraction beam centered inside the `3:6:3` aperture slit, subtly
+///   illuminated by `playing_glow` (`0.0..=1.0`) while keeping both prism blades static.
+pub fn paint_brand_mark(
+    window: &mut Window,
+    bounds: Bounds<Pixels>,
+    color: Hsla,
+    optical_beam: bool,
+    playing_glow: f32,
+) {
+    let min_side = f32::from(bounds.size.width).min(f32::from(bounds.size.height));
+    if min_side <= 0.0 {
+        return;
+    }
+
+    let glow = if playing_glow.is_finite() {
+        playing_glow.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+
+    let show_beam = optical_beam && min_side >= OPTICAL_BEAM_MIN_PX;
+
+    // Subtle chromatic bloom strictly behind the Fresnel slit during live playback
+    if show_beam && glow > 0.01 {
+        if let Some(glow_path) = build_normalized_poly(bounds, &OPTICAL_BEAM_GLOW) {
+            let glow_alpha = (0.14 + 0.24 * glow).clamp(0.0, 0.42);
+            let glow_bg = linear_gradient(
+                225.0,
+                linear_color_stop(with_alpha(rgb_hsla(0x0447ff), glow_alpha), 0.0),
+                linear_color_stop(with_alpha(rgb_hsla(0xff4704), glow_alpha), 1.0),
+            );
+            window.paint_path(glow_path, glow_bg);
+        }
+    }
+
+    // Two opposing 180-degree point-symmetric aperture prism blades
+    if let Some(upper) = build_normalized_poly(bounds, &UPPER_BLADE) {
+        window.paint_path(upper, color);
+    }
+    if let Some(lower) = build_normalized_poly(bounds, &LOWER_BLADE) {
+        window.paint_path(lower, color);
+    }
+
+    // Diagonal 45-degree Fresnel refraction beam (#0447ff -> #ff3d8b -> #ff4704)
+    if show_beam {
+        let beam_alpha = (0.88 + 0.12 * glow).clamp(0.0, 1.0);
+        let violet = with_alpha(rgb_hsla(0x0447ff), beam_alpha);
+        let rose = with_alpha(rgb_hsla(0xff3d8b), beam_alpha);
+        let ember = with_alpha(rgb_hsla(0xff4704), beam_alpha);
+
+        if min_side >= 22.0 {
+            if let Some(upper_half) = build_normalized_poly(bounds, &OPTICAL_BEAM_UPPER_HALF) {
+                let grad_upper = linear_gradient(
+                    225.0,
+                    linear_color_stop(violet, 0.0),
+                    linear_color_stop(rose, 1.0),
+                );
+                window.paint_path(upper_half, grad_upper);
+            }
+            if let Some(lower_half) = build_normalized_poly(bounds, &OPTICAL_BEAM_LOWER_HALF) {
+                let grad_lower = linear_gradient(
+                    225.0,
+                    linear_color_stop(rose, 0.0),
+                    linear_color_stop(ember, 1.0),
+                );
+                window.paint_path(lower_half, grad_lower);
+            }
+        } else if let Some(beam) = build_normalized_poly(bounds, &OPTICAL_BEAM) {
+            let grad = linear_gradient(
+                225.0,
+                linear_color_stop(violet, 0.0),
+                linear_color_stop(ember, 1.0),
+            );
+            window.paint_path(beam, grad);
+        }
+    }
+}
+
+/// High-DPI Tactile Waveform Scrubber renderer (`gpui::canvas` hardware quads).
+///
+/// Renders rounded amplitude bars with live acoustic playhead deflection, `#12a574`
+/// SponsorBlock segment underlines, hairline chapter tick notches, hover preview highlight,
+/// and a reactive `#ff4704` Ember Orange playhead spark.
+///
+/// When chapter/sponsor timestamps are in seconds rather than normalized `0.0..=1.0`,
+/// prefer [`paint_waveform_scrubber_with_duration`] when total track duration is known;
+/// this 9-argument entry point infers total duration gracefully if timestamps exceed `1.0`.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_waveform_scrubber(
+    window: &mut Window,
+    bounds: Bounds<Pixels>,
+    peaks: &[f32],
+    progress: f32,
+    hover_progress: Option<f32>,
+    chapters: &[Chapter],
+    sponsors: &[SponsorSegment],
+    metrics: &AudioMetrics,
+    palette: &ZefluxPalette,
+) {
+    paint_waveform_scrubber_with_duration(
+        window,
+        bounds,
+        peaks,
+        progress,
+        hover_progress,
+        chapters,
+        sponsors,
+        None,
+        metrics,
+        palette,
+    );
+}
+
+/// Full-precision variant of [`paint_waveform_scrubber`] accepting explicit `duration_sec`
+/// for pinpoint SponsorBlock and chapter alignment on tracks of any length.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_waveform_scrubber_with_duration(
+    window: &mut Window,
+    bounds: Bounds<Pixels>,
+    peaks: &[f32],
+    progress: f32,
+    hover_progress: Option<f32>,
+    chapters: &[Chapter],
+    sponsors: &[SponsorSegment],
+    duration_sec: Option<f64>,
+    metrics: &AudioMetrics,
+    palette: &ZefluxPalette,
+) {
+    let w = f32::from(bounds.size.width);
+    let h = f32::from(bounds.size.height);
+    if w < 8.0 || h < 8.0 {
+        return;
+    }
+
+    let ox = f32::from(bounds.origin.x);
+    let oy = f32::from(bounds.origin.y);
+
+    let progress = if progress.is_finite() {
+        progress.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let hover = hover_progress.filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 1.0));
+
+    let rms = metrics.rms.clamp(0.0, 1.0);
+    let beat = metrics.beat_pulse.clamp(0.0, 1.0);
+    let sub_bass = metrics.sub_bass.clamp(0.0, 1.0);
+    let is_active = rms > 0.015 || beat > 0.015;
+
+    let top_pad = 3.0_f32;
+    let bottom_rail = 6.0_f32;
+    let wave_h = (h - top_pad - bottom_rail).max(6.0);
+    let center_y = oy + top_pad + wave_h * 0.5;
+    let pad_x = 2.0_f32;
+    let usable_w = (w - pad_x * 2.0).max(8.0);
+
+    let desired_bars = ((usable_w / 4.2).floor() as usize).clamp(24, 180);
+    let desired_bars = if peaks.is_empty() {
+        desired_bars.min(96)
+    } else {
+        desired_bars.min(peaks.len().max(24))
+    };
+    let step_x = usable_w / (desired_bars as f32);
+    let bar_w = (step_x * 0.56).clamp(1.5, 2.8);
+    let playhead_idx = progress * ((desired_bars.saturating_sub(1)) as f32);
+
+    let hover_ahead_col = lerp_hsla(palette.waveform_unplayed, palette.waveform_played, 0.45);
+
+    // 1. Vertical rounded amplitude micro-bars with live acoustic playhead deflection
+    for i in 0..desired_bars {
+        let frac = if desired_bars > 1 {
+            (i as f32) / ((desired_bars - 1) as f32)
+        } else {
+            0.0
+        };
+
+        let raw_amp = if peaks.is_empty() {
+            // Subtle architectural placeholder envelope while real peaks analyze asynchronously
+            let fi = i as f32;
+            0.22 + 0.46 * (fi * 0.23).sin().abs() * (0.45 + 0.55 * (fi * 0.09).cos().abs())
+        } else {
+            // Peak-max downsample across the bin window so sharp transients are preserved
+            let start_idx = (i * peaks.len()) / desired_bars;
+            let end_idx = (((i + 1) * peaks.len()) / desired_bars)
+                .max(start_idx + 1)
+                .min(peaks.len());
+            let mut max_v = 0.0_f32;
+            for &v in &peaks[start_idx..end_idx] {
+                if v.is_finite() && v > max_v {
+                    max_v = v;
+                }
+            }
+            max_v
+        };
+        let amp = if raw_amp.is_finite() {
+            raw_amp.clamp(0.08, 1.0)
+        } else {
+            0.15
+        };
+
+        let dist = ((i as f32) - playhead_idx).abs();
+        // Optical lens magnifier ripple within +/-4 slots of playhead (1.0 -> 1.24 + beat*0.18)
+        let lens_scale = if dist < 4.5 {
+            let u = (dist / 4.5).clamp(0.0, 1.0);
+            let bell = 0.5 * (1.0 + (u * std::f32::consts::PI).cos());
+            let lift = if is_active {
+                0.24 + beat * 0.18 + rms * 0.08
+            } else {
+                0.10
+            };
+            1.0 + bell * lift
+        } else {
+            1.0
+        };
+        let acoustic_ripple = if is_active && dist < 6.0 {
+            let gauss = (-(dist * dist) / 10.0).exp();
+            gauss * (rms * 0.12 + sub_bass * 0.10)
+        } else {
+            0.0
+        };
+
+        let bar_h = (amp * wave_h * 0.84 * (lens_scale + acoustic_ripple)).clamp(3.0, wave_h);
+        let bx = ox + pad_x + (i as f32) * step_x + (step_x - bar_w) * 0.5;
+        let by = center_y - bar_h * 0.5;
+
+        let is_played = frac <= progress;
+        let is_hover_ahead = hover.is_some_and(|hp| frac > progress && frac <= hp);
+        let is_hover_behind = hover.is_some_and(|hp| frac < progress && frac >= hp);
+
+        let mut bar_col = if is_played {
+            let alpha = if is_hover_behind { 0.56 } else { 0.96 };
+            // Smooth luminous gradient along played bars warming toward Ember (#ff4704) near playhead
+            let trail_span = (desired_bars as f32 * 0.24).clamp(6.0, 22.0);
+            let approach =
+                (1.0 - (playhead_idx - (i as f32)).max(0.0) / trail_span).clamp(0.0, 1.0);
+            let approach_curve = approach * approach;
+            let ember_tint = approach_curve * if is_active { 0.62 + beat * 0.34 } else { 0.38 };
+            let grad_col = lerp_hsla(
+                palette.waveform_played,
+                palette.spark_ember,
+                ember_tint.clamp(0.0, 1.0),
+            );
+            with_alpha(grad_col, alpha)
+        } else if is_hover_ahead {
+            with_alpha(hover_ahead_col, 0.78)
+        } else {
+            with_alpha(palette.waveform_unplayed, 0.88)
+        };
+
+        // Crisp Ember Orange (#ff4704) ignition on bars immediately straddling the live playhead
+        if dist < 1.55 {
+            let spark_mix =
+                (1.0 - dist / 1.55) * if is_active { 0.68 + beat * 0.32 } else { 0.44 };
+            bar_col = with_alpha(
+                lerp_hsla(bar_col, palette.spark_ember, spark_mix.clamp(0.0, 1.0)),
+                1.0,
+            );
+        }
+
+        let bar_bounds = Bounds::new(point(px(bx), px(by)), size(px(bar_w), px(bar_h)));
+        window.paint_quad(fill(bar_bounds, bar_col).corner_radii(Corners::all(px(bar_w * 0.5))));
+    }
+
+    // Resolve total duration for chapter/sponsor normalization
+    let inferred_max = chapters
+        .iter()
+        .map(|c| c.end_sec.max(c.start_sec))
+        .chain(sponsors.iter().map(|s| s.end_sec.max(s.start_sec)))
+        .fold(0.0_f64, f64::max);
+    let norm_denom = match duration_sec.filter(|&d| d.is_finite() && d > 0.0) {
+        Some(d) => Some(d),
+        None if inferred_max > 1.0 => Some(inferred_max),
+        None => None, // Already normalized 0..1 ratios
+    };
+    let to_ratio = |sec: f64| -> f32 {
+        if !sec.is_finite() || sec <= 0.0 {
+            return 0.0;
+        }
+        match norm_denom {
+            Some(d) if d > 0.0 => (sec / d).clamp(0.0, 1.0) as f32,
+            _ => sec.clamp(0.0, 1.0) as f32,
+        }
+    };
+
+    // 2. Chapter architectural hairline tick notches on the bottom rail
+    let tick_y = oy + h - 5.0;
+    for ch in chapters {
+        let frac = to_ratio(ch.start_sec);
+        if frac > 0.008 && frac < 0.992 {
+            let tx = ox + pad_x + frac * usable_w;
+            let near_hover = hover.is_some_and(|hp| (hp - frac).abs() < 0.025);
+            let tick_col = if near_hover {
+                with_alpha(palette.waveform_played, 0.95)
+            } else {
+                with_alpha(palette.text_tertiary, 0.72)
+            };
+            let tick_bounds = Bounds::new(point(px(tx - 0.6), px(tick_y)), size(px(1.2), px(4.2)));
+            window.paint_quad(fill(tick_bounds, tick_col));
+        }
+    }
+
+    // 3. SponsorBlock Mint (#12a574) 3px rounded segment underlines
+    let sponsor_y = oy + h - 3.6;
+    for seg in sponsors {
+        let s_frac = to_ratio(seg.start_sec);
+        let e_frac = to_ratio(seg.end_sec).max(s_frac);
+        if e_frac > s_frac {
+            let sx = ox + pad_x + s_frac * usable_w;
+            let sw = ((e_frac - s_frac) * usable_w).max(4.0);
+            // Soft mint aura underline
+            let glow_bounds = Bounds::new(
+                point(px(sx - 1.0), px(sponsor_y - 1.0)),
+                size(px(sw + 2.0), px(4.8)),
+            );
+            window.paint_quad(
+                fill(glow_bounds, with_alpha(palette.semantic_sponsor, 0.28))
+                    .corner_radii(Corners::all(px(2.4))),
+            );
+            // Crisp 3px SponsorBlock mint indicator bar
+            let bar_bounds = Bounds::new(point(px(sx), px(sponsor_y)), size(px(sw), px(2.8)));
+            window.paint_quad(
+                fill(bar_bounds, palette.semantic_sponsor).corner_radii(Corners::all(px(1.4))),
+            );
+        }
+    }
+
+    // 4. Hover ghost hairline
+    if let Some(hp) = hover {
+        let hx = ox + pad_x + hp * usable_w;
+        let ghost = Bounds::new(
+            point(px(hx - 0.5), px(oy + top_pad)),
+            size(px(1.0), px(wave_h)),
+        );
+        window.paint_quad(fill(ghost, with_alpha(palette.waveform_played, 0.34)));
+    }
+
+    // 5. Reactive Ember Orange (#ff4704) playhead spark with layered soft radial bloom
+    let px_pos = ox + pad_x + progress * usable_w;
+    let bloom_base = if is_active { 1.0 } else { 0.45 };
+
+    // Outer wide radial bloom halo flaring subtly on beat_pulse
+    let outer_w = 22.0 + rms * 6.0 + beat * 12.0;
+    let outer_h = wave_h + 6.0 + beat * 4.0;
+    let outer_bounds = Bounds::new(
+        point(px(px_pos - outer_w * 0.5), px(center_y - outer_h * 0.5)),
+        size(px(outer_w), px(outer_h)),
+    );
+    window.paint_quad(
+        fill(
+            outer_bounds,
+            with_alpha(
+                lerp_hsla(palette.spark_ember, palette.spark_rose, 0.28),
+                ((0.065 + beat * 0.085) * bloom_base).clamp(0.0, 0.20),
+            ),
+        )
+        .corner_radii(Corners::all(px(outer_w * 0.5))),
+    );
+
+    // Mid warm radial ember bloom
+    let mid_w = 12.0 + rms * 3.5 + beat * 6.5;
+    let mid_h = wave_h + 4.0 + beat * 2.0;
+    let mid_bounds = Bounds::new(
+        point(px(px_pos - mid_w * 0.5), px(center_y - mid_h * 0.5)),
+        size(px(mid_w), px(mid_h)),
+    );
+    window.paint_quad(
+        fill(
+            mid_bounds,
+            with_alpha(
+                palette.spark_ember,
+                ((0.13 + beat * 0.16) * bloom_base).clamp(0.0, 0.34),
+            ),
+        )
+        .corner_radii(Corners::all(px(mid_w * 0.5))),
+    );
+
+    // Tight inner spark sheath
+    let halo_w = 6.0 + rms * 2.5 + beat * 4.0;
+    let halo_bounds = Bounds::new(
+        point(px(px_pos - halo_w * 0.5), px(oy + top_pad - 1.5)),
+        size(px(halo_w), px(wave_h + 3.0)),
+    );
+    window.paint_quad(
+        fill(
+            halo_bounds,
+            with_alpha(
+                palette.spark_ember,
+                ((0.24 + beat * 0.26) * bloom_base).clamp(0.0, 0.56),
+            ),
+        )
+        .corner_radii(Corners::all(px(halo_w * 0.5))),
+    );
+
+    let line_bounds = Bounds::new(
+        point(px(px_pos - 1.0), px(oy + top_pad - 1.0)),
+        size(px(2.0), px(wave_h + 2.0)),
+    );
+    window.paint_quad(fill(line_bounds, palette.spark_ember).corner_radii(Corners::all(px(1.0))));
+
+    // Glowing top spark tip + subtle hot core on beat
+    let tip_r = 2.3 + beat * 1.2 + if is_active { rms * 0.55 } else { 0.0 };
+    let tip_bounds = circle_bounds(px_pos, oy + top_pad + 1.0, tip_r);
+    window.paint_quad(fill(tip_bounds, rgb_hsla(0xff6a2b)).corner_radii(Corners::all(px(tip_r))));
+    if is_active && beat > 0.12 {
+        let core_r = (tip_r * 0.48).max(1.0);
+        window.paint_quad(
+            fill(
+                circle_bounds(px_pos, oy + top_pad + 1.0, core_r),
+                with_alpha(rgb_hsla(0xfff4ea), (0.45 + beat * 0.50).clamp(0.0, 0.95)),
+            )
+            .corner_radii(Corners::all(px(core_r))),
+        );
+    }
+}
+
+/// Renders a crisp 5-bar live acoustic micro-spectrum for the Custom App Bar and Menu Bar.
+///
+/// Honors `color` (97% achromatic chrome discipline) while subtly warming extreme peaks
+/// (`> 0.66`) toward Zeflux's Violet/Ember acoustic sparks.
+pub fn paint_mini_bars(
+    window: &mut Window,
+    bounds: Bounds<Pixels>,
+    metrics: &AudioMetrics,
+    color: Hsla,
+) {
+    let w = f32::from(bounds.size.width);
+    let h = f32::from(bounds.size.height);
+    if w < 6.0 || h < 4.0 {
+        return;
+    }
+    let ox = f32::from(bounds.origin.x);
+    let oy = f32::from(bounds.origin.y);
+
+    let vals = [
+        (metrics.sub_bass * 1.05).clamp(0.14, 1.0),
+        (metrics.bass * 1.08).clamp(0.18, 1.0),
+        (metrics.mid * 1.15).clamp(0.22, 1.0),
+        (metrics.vocal * 1.18).clamp(0.18, 1.0),
+        (metrics.treble * 1.12).clamp(0.14, 1.0),
+    ];
+
+    let count = vals.len();
+    let gap = (w * 0.08).max(1.5);
+    let bar_w = ((w - gap * ((count - 1) as f32) - 2.0) / (count as f32)).max(1.8);
+    let total_w = (count as f32) * bar_w + ((count - 1) as f32) * gap;
+    let start_x = ox + (w - total_w) * 0.5;
+    let max_bar_h = (h - 2.0).max(2.5);
+    let violet = rgb_hsla(0x0447ff);
+    let ember = rgb_hsla(0xff4704);
+
+    for (i, &v) in vals.iter().enumerate() {
+        let bh = (v * max_bar_h).clamp(2.5, max_bar_h);
+        let bx = start_x + (i as f32) * (bar_w + gap);
+        let by = oy + (h - bh) * 0.5;
+
+        let peak_blend = if v > 0.66 {
+            ((v - 0.66) * 2.2).clamp(0.0, 0.78)
+        } else {
+            0.0
+        };
+        let accent = if i < 2 { violet } else { ember };
+        let bar_col = with_alpha(lerp_hsla(color, accent, peak_blend), 0.94);
+
+        let bar_bounds = Bounds::new(point(px(bx), px(by)), size(px(bar_w), px(bh)));
+        window.paint_quad(fill(bar_bounds, bar_col).corner_radii(Corners::all(px(bar_w * 0.5))));
+    }
+}
+
+/// Renders a crisp multi-layer ElevenLabs-style Audio Sphere for Listen Quick Picks.
+pub fn paint_mini_orb(
+    window: &mut Window,
+    bounds: Bounds<Pixels>,
+    palette_colors: [Hsla; 3],
+    energy: f32,
+) {
+    paint_mini_orb_with_phase(window, bounds, palette_colors, energy, 0.0);
+}
+
+/// Animated phase variant of [`paint_mini_orb`] allowing gentle continuous internal caustic drift.
+pub fn paint_mini_orb_with_phase(
+    window: &mut Window,
+    bounds: Bounds<Pixels>,
+    palette_colors: [Hsla; 3],
+    energy: f32,
+    phase: f32,
+) {
+    let w = f32::from(bounds.size.width);
+    let h = f32::from(bounds.size.height);
+    let min_side = w.min(h);
+    if min_side < 6.0 {
+        return;
+    }
+
+    let eng = if energy.is_finite() {
+        energy.clamp(0.0, 1.0)
+    } else {
+        0.15
+    };
+    let cx = f32::from(bounds.origin.x) + w * 0.5;
+    let cy = f32::from(bounds.origin.y) + h * 0.5;
+    let base_r = min_side * 0.40 * (1.0 + eng * 0.055);
+    let [c_a, c_b, c_c] = palette_colors;
+
+    // 1. Soft outer optical whisper halo
+    let halo_r = base_r * 1.24;
+    let halo_bounds = circle_bounds(cx, cy, halo_r);
+    let halo_grad = linear_gradient(
+        135.0 + phase.to_degrees() * 0.15,
+        linear_color_stop(with_alpha(c_a, 0.22 + eng * 0.14), 0.0),
+        linear_color_stop(with_alpha(c_c, 0.14 + eng * 0.10), 1.0),
+    );
+    window.paint_quad(fill(halo_bounds, halo_grad).corner_radii(Corners::all(px(halo_r))));
+
+    // 2. Main spherical glass body with deep diagonal luminous gradient
+    let body_bounds = circle_bounds(cx, cy, base_r);
+    let body_grad = linear_gradient(
+        135.0,
+        linear_color_stop(lerp_hsla(c_a, rgb_hsla(0xffffff), 0.18), 0.0),
+        linear_color_stop(lerp_hsla(c_a, rgb_hsla(0x0b0a14), 0.48), 1.0),
+    );
+    window.paint_quad(fill(body_bounds, body_grad).corner_radii(Corners::all(px(base_r))));
+
+    // 3. Secondary orbiting chromatic caustic lobe (kept strictly inside sphere radius)
+    let lobe1_r = base_r * 0.76;
+    let lobe1_cx = cx + phase.cos() * (base_r - lobe1_r) * 0.85;
+    let lobe1_cy = cy + (phase * 0.85 + 0.9).sin() * (base_r - lobe1_r) * 0.85;
+    let lobe1_bounds = circle_bounds(lobe1_cx, lobe1_cy, lobe1_r);
+    let lobe1_grad = linear_gradient(
+        45.0,
+        linear_color_stop(with_alpha(c_c, 0.86), 0.0),
+        linear_color_stop(with_alpha(c_b, 0.18), 1.0),
+    );
+    window.paint_quad(fill(lobe1_bounds, lobe1_grad).corner_radii(Corners::all(px(lobe1_r))));
+
+    // 4. Third rose-harmonic iridescent pocket
+    let lobe2_r = base_r * 0.56;
+    let lobe2_cx = cx + (-phase * 0.75 + 2.6).cos() * (base_r - lobe2_r) * 0.78;
+    let lobe2_cy = cy + (phase * 1.1 + 2.2).sin() * (base_r - lobe2_r) * 0.78;
+    let lobe2_bounds = circle_bounds(lobe2_cx, lobe2_cy, lobe2_r);
+    let lobe2_grad = linear_gradient(
+        215.0,
+        linear_color_stop(
+            with_alpha(lerp_hsla(c_b, rgb_hsla(0xfff8f4), 0.32), 0.68 + eng * 0.22),
+            0.0,
+        ),
+        linear_color_stop(with_alpha(c_b, 0.0), 1.0),
+    );
+    window.paint_quad(fill(lobe2_bounds, lobe2_grad).corner_radii(Corners::all(px(lobe2_r))));
+
+    // 5. Crisp top-left studio softbox specular crescent
+    let spec_r = base_r * 0.34;
+    let spec_cx = cx - base_r * 0.30;
+    let spec_cy = cy - base_r * 0.32;
+    let spec_bounds = circle_bounds(spec_cx, spec_cy, spec_r);
+    let spec_grad = linear_gradient(
+        135.0,
+        linear_color_stop(rgba(0xfffdfab8), 0.0),
+        linear_color_stop(rgba(0xfffdfa00), 1.0),
+    );
+    window.paint_quad(fill(spec_bounds, spec_grad).corner_radii(Corners::all(px(spec_r))));
+
+    // 6. Delicate inner Fresnel glass rim
+    let rim_w = (base_r * 0.045).clamp(0.8, 1.6);
+    window.paint_quad(quad(
+        body_bounds,
+        Corners::all(px(base_r)),
+        gpui::transparent_black(),
+        Edges::all(px(rim_w)),
+        rgba(0xfffcf858),
+        BorderStyle::Solid,
+    ));
+}
+
+/// Renders a smooth 10-band Parametric EQ Catmull-Rom spline curve directly on `gpui::canvas`.
+///
+/// Expects `gains_db` in `-12.0..=+12.0` dB across the 10 bands (`32Hz..16kHz`).
+pub fn paint_eq_curve(
+    window: &mut Window,
+    bounds: Bounds<Pixels>,
+    gains_db: &[f32; 10],
+    palette: &ZefluxPalette,
+) {
+    paint_eq_curve_pro(window, bounds, gains_db, 0.0, false, None, palette);
+}
+
+/// Interactive Pro 10-Band EQ curve renderer supporting Pre-Amp offset visualization,
+/// click-free Bypass dimming, and active hovered/dragged band highlighting.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_eq_curve_pro(
+    window: &mut Window,
+    bounds: Bounds<Pixels>,
+    gains_db: &[f32; 10],
+    preamp_db: f32,
+    bypass: bool,
+    active_band: Option<usize>,
+    palette: &ZefluxPalette,
+) {
+    let w = f32::from(bounds.size.width);
+    let h = f32::from(bounds.size.height);
+    if w < 24.0 || h < 20.0 {
+        return;
+    }
+    let ox = f32::from(bounds.origin.x);
+    let oy = f32::from(bounds.origin.y);
+
+    let (pad_x, pad_y, inner_w, inner_h, zero_y) = eq_curve_layout(ox, oy, w, h);
+
+    // 1. Architectural hairline dB gridlines (+12, +6, 0, -6, -12 dB)
+    for step in 0..=4 {
+        let frac = (step as f32) / 4.0;
+        let gy = oy + pad_y + frac * inner_h;
+        let is_center = step == 2;
+        let col = if is_center {
+            with_alpha(palette.border_strong, 0.85)
+        } else {
+            with_alpha(palette.border_hairline, 0.65)
+        };
+        let line_bounds = Bounds::new(
+            point(px(ox + pad_x), px(gy - 0.5)),
+            size(px(inner_w), px(1.0)),
+        );
+        window.paint_quad(fill(line_bounds, col));
+    }
+
+    // Subtle Pre-Amp reference offset hairline when non-zero
+    let preamp = if preamp_db.is_finite() {
+        preamp_db.clamp(-12.0, 12.0)
+    } else {
+        0.0
+    };
+    if preamp.abs() > 0.15 {
+        let preamp_y = zero_y - (preamp / 12.0) * (inner_h * 0.5);
+        let preamp_bounds = Bounds::new(
+            point(px(ox + pad_x), px(preamp_y - 0.5)),
+            size(px(inner_w), px(1.0)),
+        );
+        let alpha = if bypass { 0.18 } else { 0.42 };
+        window.paint_quad(fill(preamp_bounds, with_alpha(palette.spark_ember, alpha)));
+    }
+
+    // Compute 10 band control points (visualized including preamp shift clamped to -12..+12)
+    let mut pts: [(f32, f32); 10] = [(0.0, 0.0); 10];
+    for i in 0..10 {
+        let t = (i as f32) / 9.0;
+        let db = if gains_db[i].is_finite() {
+            gains_db[i].clamp(-12.0, 12.0)
+        } else {
+            0.0
+        };
+        let effective_db = (db + preamp * 0.5).clamp(-12.0, 12.0);
+        let x = ox + pad_x + t * inner_w;
+        let y = zero_y - (effective_db / 12.0) * (inner_h * 0.5);
+        pts[i] = (x, y);
+
+        // Subtle vertical band hairline
+        let vtick = Bounds::new(
+            point(px(x - 0.5), px(oy + pad_y)),
+            size(px(1.0), px(inner_h)),
+        );
+        window.paint_quad(fill(vtick, with_alpha(palette.border_hairline, 0.35)));
+    }
+
+    // 2. Sample smooth Catmull-Rom spline through all 10 bands
+    let samples = sample_catmull_rom_eq(&pts, 10);
+    let curve_opacity = if bypass { 0.32 } else { 1.0 };
+
+    // 3. Soft translucent tinted area fill between spline and 0 dB center axis
+    if samples.len() >= 2 {
+        let mut area_builder = PathBuilder::fill();
+        area_builder.move_to(point(px(samples[0].0), px(zero_y)));
+        for &(sx, sy) in &samples {
+            area_builder.line_to(point(
+                px(sx),
+                px(sy.clamp(oy + pad_y, oy + pad_y + inner_h)),
+            ));
+        }
+        let last = samples[samples.len() - 1];
+        area_builder.line_to(point(px(last.0), px(zero_y)));
+        area_builder.close();
+        if let Ok(area_path) = area_builder.build() {
+            let fill_alpha = if bypass { 0.05 } else { 0.16 };
+            let area_grad = linear_gradient(
+                90.0,
+                linear_color_stop(with_alpha(palette.spark_violet, fill_alpha), 0.0),
+                linear_color_stop(with_alpha(palette.spark_ember, fill_alpha), 1.0),
+            );
+            window.paint_path(area_path, area_grad);
+        }
+
+        // 4. Crisp 2.0px stroked spline curve
+        let mut stroke_builder = PathBuilder::stroke(px(2.0));
+        stroke_builder.move_to(point(
+            px(samples[0].0),
+            px(samples[0].1.clamp(oy + pad_y, oy + pad_y + inner_h)),
+        ));
+        for &(sx, sy) in &samples[1..] {
+            stroke_builder.line_to(point(
+                px(sx),
+                px(sy.clamp(oy + pad_y, oy + pad_y + inner_h)),
+            ));
+        }
+        if let Ok(stroke_path) = stroke_builder.build() {
+            let curve_grad = if bypass {
+                linear_gradient(
+                    90.0,
+                    linear_color_stop(with_alpha(palette.text_muted, 0.45), 0.0),
+                    linear_color_stop(with_alpha(palette.text_muted, 0.45), 1.0),
+                )
+            } else {
+                linear_gradient(
+                    90.0,
+                    linear_color_stop(
+                        with_alpha(
+                            lerp_hsla(palette.text_primary, palette.spark_violet, 0.45),
+                            curve_opacity,
+                        ),
+                        0.0,
+                    ),
+                    linear_color_stop(
+                        with_alpha(
+                            lerp_hsla(palette.text_primary, palette.spark_ember, 0.45),
+                            curve_opacity,
+                        ),
+                        1.0,
+                    ),
+                )
+            };
+            window.paint_path(stroke_path, curve_grad);
+        }
+    }
+
+    // 5. Architectural tactile control nodes at each of the 10 bands
+    for (i, &(nx, ny)) in pts.iter().enumerate() {
+        let is_selected = active_band == Some(i);
+        let active_offset = gains_db[i].abs() > 0.25;
+        let dot_col = if i < 5 {
+            palette.spark_violet
+        } else {
+            palette.spark_ember
+        };
+
+        if is_selected && !bypass {
+            let halo_r = 8.0;
+            window.paint_quad(
+                fill(circle_bounds(nx, ny, halo_r), with_alpha(dot_col, 0.22))
+                    .corner_radii(Corners::all(px(halo_r))),
+            );
+        }
+
+        let r = if is_selected {
+            4.8
+        } else if active_offset {
+            3.8
+        } else {
+            3.0
+        };
+        let node_bounds = circle_bounds(nx, ny, r);
+        let border_col = if bypass {
+            with_alpha(palette.text_muted, 0.45)
+        } else if is_selected || active_offset {
+            palette.text_primary
+        } else {
+            palette.text_muted
+        };
+        window.paint_quad(quad(
+            node_bounds,
+            Corners::all(px(r)),
+            palette.canvas,
+            Edges::all(px(if is_selected { 2.0 } else { 1.5 })),
+            border_col,
+            BorderStyle::Solid,
+        ));
+
+        if (active_offset || is_selected) && !bypass {
+            let dot_r = if is_selected { 1.9 } else { 1.4 };
+            window.paint_quad(
+                fill(circle_bounds(nx, ny, dot_r), dot_col).corner_radii(Corners::all(px(dot_r))),
+            );
+        }
+    }
+}
+
+/// Maps a pointer coordinate inside `paint_eq_curve` bounds to `(band_index 0..10, gain_db -12..=12)`
+/// for direct mouse click/drag EQ node manipulation on `gpui::canvas`.
+pub fn eq_curve_hit_test(bounds: Bounds<Pixels>, pos: Point<Pixels>) -> Option<(usize, f32)> {
+    let w = f32::from(bounds.size.width);
+    let h = f32::from(bounds.size.height);
+    if w < 24.0 || h < 20.0 {
+        return None;
+    }
+    let ox = f32::from(bounds.origin.x);
+    let oy = f32::from(bounds.origin.y);
+    let px_x = f32::from(pos.x);
+    let px_y = f32::from(pos.y);
+
+    let (pad_x, _pad_y, inner_w, inner_h, zero_y) = eq_curve_layout(ox, oy, w, h);
+    let norm_x = ((px_x - (ox + pad_x)) / inner_w).clamp(0.0, 1.0);
+    let band = (norm_x * 9.0).round() as usize;
+    let gain_db = (((zero_y - px_y) / (inner_h * 0.5)) * 12.0).clamp(-12.0, 12.0);
+    Some((band.min(9), (gain_db * 2.0).round() * 0.5))
+}
+
+#[inline]
+fn eq_curve_layout(ox: f32, oy: f32, w: f32, h: f32) -> (f32, f32, f32, f32, f32) {
+    let pad_x = 12.0_f32.min(w * 0.08);
+    let pad_y = 10.0_f32.min(h * 0.14);
+    let inner_w = (w - pad_x * 2.0).max(8.0);
+    let inner_h = (h - pad_y * 2.0).max(8.0);
+    let zero_y = oy + pad_y + inner_h * 0.5;
+    let _ = ox;
+    (pad_x, pad_y, inner_w, inner_h, zero_y)
+}
+
+/// Evaluate a centripetal-like clamped Catmull-Rom spline across the 10 EQ control points.
+pub(crate) fn sample_catmull_rom_eq(pts: &[(f32, f32); 10], subdivisions: usize) -> Vec<(f32, f32)> {
+    let mut out = Vec::with_capacity(9 * subdivisions + 1);
+    for seg in 0usize..9 {
+        let p0 = pts[seg.saturating_sub(1)];
+        let p1 = pts[seg];
+        let p2 = pts[seg + 1];
+        let p3 = pts[(seg + 2).min(9)];
+
+        let steps = subdivisions.max(1);
+        for s in 0..steps {
+            let t = (s as f32) / (steps as f32);
+            let t2 = t * t;
+            let t3 = t2 * t;
+            let x = 0.5
+                * ((2.0 * p1.0)
+                    + (-p0.0 + p2.0) * t
+                    + (2.0 * p0.0 - 5.0 * p1.0 + 4.0 * p2.0 - p3.0) * t2
+                    + (-p0.0 + 3.0 * p1.0 - 3.0 * p2.0 + p3.0) * t3);
+            let y = 0.5
+                * ((2.0 * p1.1)
+                    + (-p0.1 + p2.1) * t
+                    + (2.0 * p0.1 - 5.0 * p1.1 + 4.0 * p2.1 - p3.1) * t2
+                    + (-p0.1 + 3.0 * p1.1 - 3.0 * p2.1 + p3.1) * t3);
+            out.push((x, y));
+        }
+    }
+    out.push(pts[9]);
+    out
+}
+
+/// Paints the **Breathing Sub-Bass Aura Under-Glow** and **Specular Glass Top Rim + Beat Shimmer**
+/// around a `9999px` floating optical-glass playbar island (zero heap allocations).
+///
+/// - Blends artwork/video `aura_rgb` with subtle `#0447ff` / `#ff4704` chromatic accents on
+///   beat onset, expanding smoothly with `sub_bass` and settling calmly when paused.
+/// - Adapts feathered optical opacity cleanly across Dual-Atmosphere (`atmosphere_t`:
+///   `0.0` Editorial Light ↔ `1.0` Obsidian Cinema).
+/// - Draws a razor-crisp `1.0px` glass rim plus a traveling specular highlight sweep (`shimmer_t`)
+///   along the upper pill arc.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_island_aura_and_rim(
+    window: &mut Window,
+    bounds: Bounds<Pixels>,
+    corner_radius: Pixels,
+    aura_rgb: [f32; 3],
+    sub_bass: f32,
+    beat_pulse: f32,
+    shimmer_t: f32,
+    atmosphere_t: f32,
+    is_playing: bool,
+) {
+    let w = f32::from(bounds.size.width);
+    let h = f32::from(bounds.size.height);
+    if w < 12.0 || h < 12.0 {
+        return;
+    }
+
+    let ox = f32::from(bounds.origin.x);
+    let oy = f32::from(bounds.origin.y);
+    let r = f32::from(corner_radius).clamp(0.0, h * 0.5);
+
+    let sub = clamp01(sub_bass);
+    let beat = clamp01(beat_pulse);
+    let atm = clamp01(atmosphere_t);
+    let shimmer = if shimmer_t.is_finite() {
+        shimmer_t.rem_euclid(1.0)
+    } else {
+        0.5
+    };
+    let live = if is_playing { 1.0_f32 } else { 0.28_f32 };
+
+    let violet = rgb_hsla(0x0447ff);
+    let ember = rgb_hsla(0xff4704);
+    let base_aura = aura_rgb_to_hsla(aura_rgb);
+    let left_aura = lerp_hsla(base_aura, violet, (0.28 + beat * 0.28) * live);
+    let right_aura = lerp_hsla(base_aura, ember, (0.26 + beat * 0.34) * live);
+
+    // 1. Layered Breathing Sub-Bass Aura Under-Glow (3 soft concentric feathered pill rings)
+    let base_alpha = (0.055 + 0.145 * atm) * live * (0.78 + sub * 0.48 + beat * 0.36);
+    let rings: [(f32, f32, f32); 3] = [
+        (7.0 + sub * 9.0 + beat * 5.0, 3.0, 0.36),
+        (4.0 + sub * 5.5 + beat * 3.0, 2.0, 0.62),
+        (1.5 + sub * 2.5 + beat * 1.5, 1.0, 0.90),
+    ];
+
+    for (expand, y_bias, weight) in rings {
+        let a = (base_alpha * weight).clamp(0.0, 0.38);
+        if a <= 0.002 {
+            continue;
+        }
+        let glow_bounds = Bounds::new(
+            point(px(ox - expand), px(oy - expand * 0.55 + y_bias)),
+            size(px(w + expand * 2.0), px(h + expand * 1.45)),
+        );
+        let glow_r = r + expand;
+        let grad = linear_gradient(
+            90.0,
+            linear_color_stop(with_alpha(left_aura, a), 0.0),
+            linear_color_stop(with_alpha(right_aura, a), 1.0),
+        );
+        window.paint_quad(fill(glow_bounds, grad).corner_radii(Corners::all(px(glow_r))));
+    }
+
+    // 2. Crisp 1px Optical Glass Perimeter Rim
+    let rim_col = lerp_hsla(
+        with_alpha(rgb_hsla(0x000000), 0.075),
+        with_alpha(rgb_hsla(0xfffaf4), 0.12 + beat * 0.06 * live),
+        atm,
+    );
+    window.paint_quad(quad(
+        bounds,
+        Corners::all(px(r)),
+        gpui::transparent_black(),
+        Edges::all(px(1.0)),
+        rim_col,
+        BorderStyle::Solid,
+    ));
+
+    // 3. Specular Glass Top Rim Hairline & Traveling Beat Shimmer Sweep
+    let inset_x = (r * 0.72).min(w * 0.35);
+    let track_w = (w - inset_x * 2.0).max(8.0);
+    let top_y = oy + 0.5;
+
+    // Quiet static top glass catch-light
+    let catch_col = lerp_hsla(
+        with_alpha(rgb_hsla(0xffffff), 0.68),
+        with_alpha(rgb_hsla(0xfffcf8), 0.18 + beat * 0.08 * live),
+        atm,
+    );
+    let catch_bounds = Bounds::new(point(px(ox + inset_x), px(top_y)), size(px(track_w), px(1.0)));
+    window.paint_quad(fill(catch_bounds, catch_col).corner_radii(Corners::all(px(0.5))));
+
+    // Traveling specular shimmer glint sweeping smoothly across top rim
+    let shimmer_w = (track_w * 0.30).clamp(24.0, 128.0);
+    let shimmer_cx = ox + inset_x + shimmer * track_w;
+    let sx0 = (shimmer_cx - shimmer_w * 0.5).max(ox + inset_x);
+    let sx1 = (shimmer_cx + shimmer_w * 0.5).min(ox + inset_x + track_w);
+    let sw = (sx1 - sx0).max(0.0);
+    if sw > 4.0 {
+        let shimmer_intensity = ((0.18 + beat * 0.52) * live).clamp(0.05, 0.78);
+        let shimmer_tint = lerp_hsla(
+            rgb_hsla(0xfffcf8),
+            lerp_hsla(left_aura, right_aura, shimmer),
+            0.35 + beat * 0.30,
+        );
+        // Feathered specular halo along the rim
+        let halo_b = Bounds::new(point(px(sx0), px(top_y - 0.5)), size(px(sw), px(2.5)));
+        let halo_grad = linear_gradient(
+            90.0,
+            linear_color_stop(with_alpha(shimmer_tint, 0.0), 0.0),
+            linear_color_stop(with_alpha(shimmer_tint, shimmer_intensity * 0.45), 0.5),
+        );
+        window.paint_quad(fill(halo_b, halo_grad).corner_radii(Corners::all(px(1.25))));
+
+        // Razor-crisp bright glint core at center of sweep
+        let core_w = (sw * 0.55).max(4.0);
+        let core_x = sx0 + (sw - core_w) * 0.5;
+        let core_b = Bounds::new(point(px(core_x), px(top_y)), size(px(core_w), px(1.2)));
+        let core_grad = linear_gradient(
+            90.0,
+            linear_color_stop(with_alpha(rgb_hsla(0xfffcf8), shimmer_intensity * 0.25), 0.0),
+            linear_color_stop(with_alpha(shimmer_tint, shimmer_intensity * 0.92), 1.0),
+        );
+        window.paint_quad(fill(core_b, core_grad).corner_radii(Corners::all(px(0.6))));
+    }
+}
+
+/// Paints a razor-fine luminous acoustic halo ring and rotating vinyl specular glint
+/// around a circular `44x44` artwork disc (zero heap allocations).
+///
+/// - Outer acoustic aura and fine rim breathe organically with `vocal`, `rms`, and `beat_pulse`.
+/// - Orbiting specular glints follow `phase_rad` smoothly as the disc rotates during playback.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_vinyl_halo(
+    window: &mut Window,
+    center_bounds: Bounds<Pixels>,
+    vocal: f32,
+    rms: f32,
+    beat_pulse: f32,
+    aura_rgb: [f32; 3],
+    phase_rad: f32,
+    is_playing: bool,
+) {
+    let w = f32::from(center_bounds.size.width);
+    let h = f32::from(center_bounds.size.height);
+    let min_side = w.min(h);
+    if min_side < 8.0 {
+        return;
+    }
+
+    let cx = f32::from(center_bounds.origin.x) + w * 0.5;
+    let cy = f32::from(center_bounds.origin.y) + h * 0.5;
+    let disc_r = min_side * 0.5;
+
+    let voc = clamp01(vocal);
+    let energy = clamp01(rms);
+    let beat = clamp01(beat_pulse);
+    let breath = voc * 0.58 + energy * 0.42;
+    let live = if is_playing { 1.0_f32 } else { 0.28_f32 };
+    let angle = if phase_rad.is_finite() { phase_rad } else { 0.0 };
+
+    let base_aura = aura_rgb_to_hsla(aura_rgb);
+    let vocal_col = lerp_hsla(base_aura, rgb_hsla(0xff3d8b), (0.28 + voc * 0.36) * live);
+    let beat_col = lerp_hsla(vocal_col, rgb_hsla(0xff4704), (beat * 0.48) * live);
+
+    // 1. Soft breathing outer vocal halo ring
+    let outer_r = disc_r + 2.6 + (breath * 3.4 + beat * 2.2) * live;
+    let outer_alpha = ((0.14 + breath * 0.22 + beat * 0.16) * live).clamp(0.03, 0.48);
+    window.paint_quad(quad(
+        circle_bounds(cx, cy, outer_r),
+        Corners::all(px(outer_r)),
+        with_alpha(vocal_col, outer_alpha * 0.32),
+        Edges::all(px(1.5)),
+        with_alpha(beat_col, outer_alpha),
+        BorderStyle::Solid,
+    ));
+
+    // 2. Razor-fine luminous acoustic ring hugging the vinyl disc perimeter
+    let ring_r = disc_r + 1.0 + (breath * 1.1 + beat * 0.6) * live;
+    let ring_alpha = (0.30 + (breath * 0.42 + beat * 0.24) * live).clamp(0.18, 0.94);
+    window.paint_quad(quad(
+        circle_bounds(cx, cy, ring_r),
+        Corners::all(px(ring_r)),
+        gpui::transparent_black(),
+        Edges::all(px(1.15)),
+        with_alpha(lerp_hsla(beat_col, rgb_hsla(0xfffaf4), 0.34), ring_alpha),
+        BorderStyle::Solid,
+    ));
+
+    // 3. Rotating liquid-glass specular glint arc orbiting the spinning vinyl edge (`phase_rad`)
+    let glint_offsets: [(f32, f32, f32); 5] = [
+        (0.0, 2.1, 0.95),
+        (-0.15, 1.65, 0.62),
+        (-0.30, 1.25, 0.34),
+        (0.14, 1.45, 0.46),
+        (std::f32::consts::PI, 1.55, 0.42), // 180-deg counterweight reflection glint
+    ];
+
+    let glint_col = lerp_hsla(rgb_hsla(0xfffdf9), beat_col, 0.24);
+    for (d_ang, base_sz, falloff) in glint_offsets {
+        let a = angle + d_ang;
+        let gx = cx + a.cos() * ring_r;
+        let gy = cy + a.sin() * ring_r;
+        let r_dot = (base_sz + beat * 0.65 * live) * (0.78 + 0.22 * live);
+        let alpha = (falloff * (0.45 + 0.55 * live) * (0.72 + beat * 0.28)).clamp(0.08, 0.96);
+        window.paint_quad(
+            fill(circle_bounds(gx, gy, r_dot), with_alpha(glint_col, alpha))
+                .corner_radii(Corners::all(px(r_dot))),
+        );
+    }
+}
+
+/// Paints Zeflux's **3-Layer Dark Glass Cinematic Lighting** atmosphere behind smoked-glass chrome
+/// (zero heap allocations, pure hardware quads).
+///
+/// - No-op when `glass_t <= 0.01` so Editorial Light & Obsidian Cinema pay zero render cost.
+/// - **Layer 1 — Overhead Cinema Projector Wash:** Layered conical/elliptical volumetric wash
+///   radiating downward from the top center of `bounds`, tinted with active Hero/Video/Track
+///   `aura_rgb` blended with warm projection white and breathing subtly with `sub_bass`.
+/// - **Layer 2 — Reactive Ambient Corner Spotlights:** Upper-left Cobalt (`#0447ff` × `aura_rgb`)
+///   and lower-right Ember (`#ff4704` × `aura_rgb`) multi-ring ambient pools softly pulsing with
+///   `vocal` and `beat_pulse` while preserving full Chalk text contrast.
+/// - **Layer 3 — Pointer Flashlight Hover Specular:** When `allow_pointer_glow` is true and
+///   `pointer_pos` is `Some(pt)`, paints a delicate architectural optical bloom (`radius ~130px`)
+///   centered at `pt` so gliding across smoked glass catches light organically.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_cinematic_lighting(
+    window: &mut Window,
+    bounds: Bounds<Pixels>,
+    aura_rgb: [f32; 3],
+    sub_bass: f32,
+    vocal: f32,
+    beat_pulse: f32,
+    glass_t: f32,
+    pointer_pos: Option<Point<Pixels>>,
+    allow_pointer_glow: bool,
+    is_playing: bool,
+) {
+    let gt = clamp01(glass_t);
+    if gt <= 0.01 {
+        return;
+    }
+
+    let w = f32::from(bounds.size.width);
+    let h = f32::from(bounds.size.height);
+    if w < 32.0 || h < 32.0 {
+        return;
+    }
+
+    let ox = f32::from(bounds.origin.x);
+    let oy = f32::from(bounds.origin.y);
+    let sub = clamp01(sub_bass);
+    let voc = clamp01(vocal);
+    let beat = clamp01(beat_pulse);
+    let live = if is_playing { 1.0_f32 } else { 0.35_f32 };
+
+    let aura = aura_rgb_to_hsla(aura_rgb);
+    let cobalt = rgb_hsla(0x0447ff);
+    let ember = rgb_hsla(0xff4704);
+    let warm_white = rgb_hsla(0xfaf6f0);
+
+    // -------------------------------------------------------------------------
+    // Layer 1: Overhead Cinema Projector Wash (conical top-center volumetric falloff)
+    // -------------------------------------------------------------------------
+    let proj_tint = lerp_hsla(aura, warm_white, 0.42);
+    let proj_crown = lerp_hsla(aura, warm_white, 0.68);
+    let proj_breath = 0.86 + (sub * 0.28 + beat * 0.12) * live;
+    let cx = ox + w * 0.5;
+
+    let wash_layers: [(f32, f32, f32, Hsla); 4] = [
+        (0.88 + sub * 0.07 * live, 0.56 + sub * 0.06 * live, 0.040, proj_tint),
+        (0.60 + sub * 0.05 * live, 0.40 + sub * 0.05 * live, 0.050, proj_tint),
+        (0.36 + sub * 0.04 * live, 0.25 + sub * 0.03 * live, 0.056, proj_crown),
+        (0.20 + sub * 0.02 * live, 0.12 + beat * 0.02 * live, 0.052, warm_white),
+    ];
+
+    for (w_frac, h_frac, base_a, tint) in wash_layers {
+        let ew = w * w_frac;
+        let eh = h * h_frac;
+        let a = (base_a * gt * proj_breath).clamp(0.0, 0.12);
+        if a <= 0.002 {
+            continue;
+        }
+        let wash_bounds = Bounds::new(
+            point(px(cx - ew * 0.5), px(oy - eh * 0.48)),
+            size(px(ew), px(eh)),
+        );
+        let grad = linear_gradient(
+            180.0,
+            linear_color_stop(with_alpha(tint, a), 0.18),
+            linear_color_stop(with_alpha(tint, 0.0), 1.0),
+        );
+        window.paint_quad(
+            fill(wash_bounds, grad).corner_radii(Corners::all(px(eh * 0.5))),
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // Layer 2: Reactive Ambient Corner Spotlights (Upper-Left Cobalt & Lower-Right Ember)
+    // -------------------------------------------------------------------------
+    let min_dim = w.min(h);
+    let spot_ul_col = lerp_hsla(cobalt, aura, 0.50);
+    let spot_lr_col = lerp_hsla(ember, aura, 0.50);
+
+    // Upper-left Cobalt spotlight softly breathing with vocal + beat_pulse
+    let ul_cx = ox + w * 0.09;
+    let ul_cy = oy + h * 0.14;
+    let ul_base_r = min_dim * (0.46 + voc * 0.08 * live + beat * 0.04 * live);
+    let ul_gain = gt * (0.84 + (voc * 0.34 + beat * 0.16) * live);
+    let ul_rings: [(f32, f32); 3] = [(1.0, 0.036), (0.64, 0.046), (0.34, 0.044)];
+    for (r_scale, base_a) in ul_rings {
+        let r = ul_base_r * r_scale;
+        let a = (base_a * ul_gain).clamp(0.0, 0.095);
+        if a <= 0.002 {
+            continue;
+        }
+        let grad = linear_gradient(
+            135.0,
+            linear_color_stop(with_alpha(spot_ul_col, a), 0.0),
+            linear_color_stop(with_alpha(spot_ul_col, a * 0.15), 1.0),
+        );
+        window.paint_quad(
+            fill(circle_bounds(ul_cx, ul_cy, r), grad).corner_radii(Corners::all(px(r))),
+        );
+    }
+
+    // Lower-right Ember spotlight softly pulsing with beat_pulse + vocal
+    let lr_cx = ox + w * 0.91;
+    let lr_cy = oy + h * 0.88;
+    let lr_base_r = min_dim * (0.44 + beat * 0.09 * live + voc * 0.05 * live);
+    let lr_gain = gt * (0.82 + (beat * 0.38 + voc * 0.18) * live);
+    let lr_rings: [(f32, f32); 3] = [(1.0, 0.034), (0.62, 0.044), (0.32, 0.040)];
+    for (r_scale, base_a) in lr_rings {
+        let r = lr_base_r * r_scale;
+        let a = (base_a * lr_gain).clamp(0.0, 0.09);
+        if a <= 0.002 {
+            continue;
+        }
+        let grad = linear_gradient(
+            315.0,
+            linear_color_stop(with_alpha(spot_lr_col, a), 0.0),
+            linear_color_stop(with_alpha(spot_lr_col, a * 0.15), 1.0),
+        );
+        window.paint_quad(
+            fill(circle_bounds(lr_cx, lr_cy, r), grad).corner_radii(Corners::all(px(r))),
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // Layer 3: Pointer Flashlight Hover Specular (architectural smoked-glass sheen)
+    // -------------------------------------------------------------------------
+    if allow_pointer_glow {
+        if let Some(pt) = pointer_pos {
+            let px_x = f32::from(pt.x);
+            let px_y = f32::from(pt.y);
+            if pointer_within_glow_margin(bounds, px_x, px_y, 148.0) {
+                let outer_tint = lerp_hsla(warm_white, aura, 0.22);
+                let mid_tint = lerp_hsla(warm_white, aura, 0.12);
+                let spec_rings: [(f32, f32, Hsla); 4] = [
+                    (132.0, 0.018, outer_tint),
+                    (86.0, 0.024, mid_tint),
+                    (46.0, 0.026, warm_white),
+                    (18.0, 0.020, rgb_hsla(0xffffff)),
+                ];
+                for (r, base_a, tint) in spec_rings {
+                    let a = (base_a * gt).clamp(0.0, 0.065);
+                    if a <= 0.0015 {
+                        continue;
+                    }
+                    window.paint_quad(
+                        fill(circle_bounds(px_x, px_y, r), with_alpha(tint, a))
+                            .corner_radii(Corners::all(px(r))),
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Paints a razor-fine **Dark Glass Specular Rim & Chromatic Backlight Bevel** along a panel's
+/// top and left glass edges (zero heap allocations, pure hardware quads).
+///
+/// - No-op when `glass_t <= 0.01`.
+/// - Draws a `1px` top-edge specular catch-light hairline (`rgba(255, 255, 255, 0.16 * glass_t)`)
+///   and a whisper-soft chromatic backlight kiss along the top/left glass bevel tinted by
+///   `aura_rgb` and `beat_pulse`.
+pub fn paint_glass_panel_rim(
+    window: &mut Window,
+    bounds: Bounds<Pixels>,
+    corner_radius: Pixels,
+    aura_rgb: [f32; 3],
+    glass_t: f32,
+    beat_pulse: f32,
+) {
+    let gt = clamp01(glass_t);
+    if gt <= 0.01 {
+        return;
+    }
+
+    let w = f32::from(bounds.size.width);
+    let h = f32::from(bounds.size.height);
+    if w < 8.0 || h < 8.0 {
+        return;
+    }
+
+    let ox = f32::from(bounds.origin.x);
+    let oy = f32::from(bounds.origin.y);
+    let r = f32::from(corner_radius).clamp(0.0, w.min(h) * 0.5);
+    let beat = clamp01(beat_pulse);
+
+    let aura = aura_rgb_to_hsla(aura_rgb);
+    let white = rgb_hsla(0xffffff);
+    let warm_spec = rgb_hsla(0xfffcf8);
+
+    // 1. Subtle perimeter bevel hairline on rounded glass surfaces
+    if r > 0.5 {
+        let rim_a = (0.095 * gt).clamp(0.0, 0.14);
+        window.paint_quad(quad(
+            bounds,
+            Corners::all(px(r)),
+            gpui::transparent_black(),
+            Edges::all(px(1.0)),
+            with_alpha(white, rim_a),
+            BorderStyle::Solid,
+        ));
+    }
+
+    // 2. Razor-fine top-edge specular catch-light hairline (`rgba(255,255,255, 0.16 * glass_t)`)
+    let inset_x = (r * 0.65).min(w * 0.30);
+    let span_w = (w - inset_x * 2.0).max(4.0);
+    let top_spec_a = ((0.16 + beat * 0.045) * gt).clamp(0.0, 0.24);
+    let top_spec_bounds = Bounds::new(point(px(ox + inset_x), px(oy + 0.5)), size(px(span_w), px(1.0)));
+    let top_spec_grad = linear_gradient(
+        90.0,
+        linear_color_stop(with_alpha(white, top_spec_a), 0.0),
+        linear_color_stop(with_alpha(warm_spec, top_spec_a * 0.42), 1.0),
+    );
+    window.paint_quad(
+        fill(top_spec_bounds, top_spec_grad).corner_radii(Corners::all(px(0.5))),
+    );
+
+    // 3. Whisper-soft chromatic backlight kiss directly beneath the top specular bevel
+    let top_kiss_a = ((0.075 + beat * 0.065) * gt).clamp(0.0, 0.16);
+    let top_kiss_tint = lerp_hsla(aura, warm_spec, 0.28);
+    let top_kiss_bounds = Bounds::new(point(px(ox + inset_x), px(oy + 1.2)), size(px(span_w), px(2.0)));
+    let top_kiss_grad = linear_gradient(
+        90.0,
+        linear_color_stop(with_alpha(top_kiss_tint, top_kiss_a), 0.0),
+        linear_color_stop(with_alpha(aura, top_kiss_a * 0.18), 1.0),
+    );
+    window.paint_quad(
+        fill(top_kiss_bounds, top_kiss_grad).corner_radii(Corners::all(px(1.0))),
+    );
+
+    // 4. Delicate left-edge vertical glass bevel & chromatic backlight kiss
+    let inset_y = (r * 0.65).min(h * 0.30);
+    let span_h = (h - inset_y * 2.0).max(0.0);
+    if span_h >= 6.0 {
+        let left_spec_a = ((0.12 + beat * 0.04) * gt).clamp(0.0, 0.18);
+        let left_spec_tint = lerp_hsla(white, aura, 0.22);
+        let left_spec_bounds = Bounds::new(point(px(ox + 0.5), px(oy + inset_y)), size(px(1.0), px(span_h)));
+        let left_spec_grad = linear_gradient(
+            180.0,
+            linear_color_stop(with_alpha(left_spec_tint, left_spec_a), 0.0),
+            linear_color_stop(with_alpha(aura, 0.0), 1.0),
+        );
+        window.paint_quad(
+            fill(left_spec_bounds, left_spec_grad).corner_radii(Corners::all(px(0.5))),
+        );
+
+        let left_kiss_a = ((0.055 + beat * 0.045) * gt).clamp(0.0, 0.12);
+        let left_kiss_bounds = Bounds::new(point(px(ox + 1.5), px(oy + inset_y)), size(px(2.0), px(span_h)));
+        let left_kiss_grad = linear_gradient(
+            180.0,
+            linear_color_stop(with_alpha(aura, left_kiss_a), 0.0),
+            linear_color_stop(with_alpha(aura, 0.0), 1.0),
+        );
+        window.paint_quad(
+            fill(left_kiss_bounds, left_kiss_grad).corner_radii(Corners::all(px(1.0))),
+        );
+    }
+}
+
+/// Checks whether a finite pointer coordinate sits within `margin` px of `bounds`.
+#[inline]
+pub(crate) fn pointer_within_glow_margin(
+    bounds: Bounds<Pixels>,
+    px_x: f32,
+    px_y: f32,
+    margin: f32,
+) -> bool {
+    if !px_x.is_finite() || !px_y.is_finite() {
+        return false;
+    }
+    let ox = f32::from(bounds.origin.x);
+    let oy = f32::from(bounds.origin.y);
+    let w = f32::from(bounds.size.width);
+    let h = f32::from(bounds.size.height);
+    px_x >= ox - margin && px_x <= ox + w + margin && px_y >= oy - margin && px_y <= oy + h + margin
+}
+
+/// Paints Zeflux's **Zero-Shader Pure-Vector `Pulse` Acoustic Instrument Visualizer** directly
+/// via GPUI native Retina vectors & hardware quads (`0 MB` `wgpu` VRAM, `<0.2 ms/frame`).
+///
+/// Art-directed as a Braun / Dieter Rams precision acoustic dial × Bauhaus geometry instrument
+/// with a **transparent backdrop** so it adapts seamlessly across all 3 atmospheres:
+/// - **Editorial Light (`atmosphere_t = 0.0`):** Crisp architectural ink/cobalt/ember drafting print
+///   over Eggshell (`#fdfcfc`).
+/// - **Obsidian Cinema (`atmosphere_t = 1.0, glass_t = 0.0`):** Luminous jewel precision optics.
+/// - **Dark Glass (`glass_t = 1.0`):** Floats cleanly over native macOS frosted vibrancy & 4-layer
+///   Cinematic Lighting without filling an opaque background.
+///
+/// Framed around a centered `176x176` (`r = 88px`) spinning circular album artwork disc.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_pulse_visualizer(
+    window: &mut Window,
+    bounds: Bounds<Pixels>,
+    metrics: &AudioMetrics,
+    aura_rgb: [f32; 3],
+    time_sec: f32,
+    vinyl_angle_rad: f32,
+    atmosphere_t: f32,
+    glass_t: f32,
+    is_playing: bool,
+) {
+    let w = f32::from(bounds.size.width);
+    let h = f32::from(bounds.size.height);
+    if w < 64.0 || h < 64.0 {
+        return;
+    }
+
+    let ox = f32::from(bounds.origin.x);
+    let oy = f32::from(bounds.origin.y);
+    let cx = ox + w * 0.5;
+    let cy = oy + h * 0.5;
+    let min_side = w.min(h);
+    // Exact 1:1 scale on standard desktop Stage heights (>= 420px) so r=98..168px hugs a 176px disc;
+    // scales down gracefully on compact split viewports.
+    let scale = (min_side / 420.0).clamp(0.42, 1.0);
+
+    let t = if time_sec.is_finite() { time_sec } else { 0.0 };
+    let angle_base = if vinyl_angle_rad.is_finite() {
+        vinyl_angle_rad
+    } else {
+        0.0
+    };
+    let atm = clamp01(atmosphere_t);
+    let gt = clamp01(glass_t);
+    let live = if is_playing { 1.0_f32 } else { 0.22_f32 };
+
+    let sub = clamp01(metrics.sub_bass);
+    let low_mid = clamp01(metrics.low_mid);
+    let mid = clamp01(metrics.mid);
+    let vocal = clamp01(metrics.vocal);
+    let treble = clamp01(metrics.treble);
+    let rms = clamp01(metrics.rms);
+    let beat = clamp01(metrics.beat_pulse);
+
+    let cobalt = rgb_hsla(0x0447ff);
+    let rose = rgb_hsla(0xff3d8b);
+    let ember = rgb_hsla(0xff4704);
+    let aura = aura_rgb_to_hsla(aura_rgb);
+    let ink_dark = rgb_hsla(0x161514);
+    let chalk = rgb_hsla(0xf7f5f2);
+    let white = rgb_hsla(0xffffff);
+
+    // Chromatic anchors delicately harmonized with active track aura_rgb
+    let c_low = lerp_hsla(cobalt, aura, 0.30);
+    let c_mid = lerp_hsla(rose, aura, 0.28);
+    let c_high = lerp_hsla(ember, aura, 0.28);
+    let chrome_line = lerp_hsla(
+        ink_dark,
+        lerp_hsla(chalk, white, gt * 0.55),
+        atm,
+    );
+
+    // -------------------------------------------------------------------------
+    // 0. Whisper Focal Aura behind center 176x176 artwork disc (transparent canvas!)
+    // -------------------------------------------------------------------------
+    let aura_r_outer = (156.0 + (sub * 22.0 + beat * 12.0) * live) * scale;
+    let aura_r_inner = (112.0 + (sub * 10.0 + beat * 6.0) * live) * scale;
+    let aura_a_outer = ((0.032 + 0.036 * atm + 0.014 * gt) * (0.65 + rms * 0.55) * live).clamp(0.01, 0.11);
+    let aura_a_inner = ((0.045 + 0.055 * atm + 0.018 * gt) * (0.70 + beat * 0.45) * live).clamp(0.015, 0.15);
+
+    let outer_grad = linear_gradient(
+        135.0,
+        linear_color_stop(with_alpha(c_low, aura_a_outer), 0.0),
+        linear_color_stop(with_alpha(c_high, aura_a_outer * 0.82), 1.0),
+    );
+    window.paint_quad(
+        fill(circle_bounds(cx, cy, aura_r_outer), outer_grad)
+            .corner_radii(Corners::all(px(aura_r_outer))),
+    );
+    let inner_grad = linear_gradient(
+        225.0,
+        linear_color_stop(with_alpha(c_mid, aura_a_inner), 0.0),
+        linear_color_stop(with_alpha(aura, aura_a_inner * 0.60), 1.0),
+    );
+    window.paint_quad(
+        fill(circle_bounds(cx, cy, aura_r_inner), inner_grad)
+            .corner_radii(Corners::all(px(aura_r_inner))),
+    );
+
+    // -------------------------------------------------------------------------
+    // 1. Architectural Horizon Datum Hairline + Twin Harmonic Vector Curves
+    // -------------------------------------------------------------------------
+    let ring3_r = (168.0 + (sub * 11.0 + beat * 5.0) * live) * scale;
+    let axis_margin = (w * 0.06).clamp(16.0, 56.0);
+    let left_end = (cx - ring3_r - 14.0 * scale).max(ox + axis_margin);
+    let right_start = (cx + ring3_r + 14.0 * scale).min(ox + w - axis_margin);
+    let axis_alpha = (0.09 + 0.06 * atm + 0.04 * gt).clamp(0.05, 0.22);
+
+    if left_end > ox + axis_margin + 8.0 {
+        let b = Bounds::new(
+            point(px(ox + axis_margin), px(cy - 0.5)),
+            size(px(left_end - (ox + axis_margin)), px(1.0)),
+        );
+        let grad = linear_gradient(
+            90.0,
+            linear_color_stop(with_alpha(chrome_line, 0.0), 0.0),
+            linear_color_stop(with_alpha(chrome_line, axis_alpha), 1.0),
+        );
+        window.paint_quad(fill(b, grad));
+    }
+    if ox + w - axis_margin > right_start + 8.0 {
+        let b = Bounds::new(
+            point(px(right_start), px(cy - 0.5)),
+            size(px((ox + w - axis_margin) - right_start), px(1.0)),
+        );
+        let grad = linear_gradient(
+            90.0,
+            linear_color_stop(with_alpha(chrome_line, axis_alpha), 0.0),
+            linear_color_stop(with_alpha(chrome_line, 0.0), 1.0),
+        );
+        window.paint_quad(fill(b, grad));
+    }
+
+    // Twin delicate multi-harmonic sine/spline curves sweeping horizontally behind focal center
+    let wave_x0 = ox + axis_margin * 0.5;
+    let wave_w = (w - axis_margin).max(32.0);
+    let segments: usize = 64;
+    let max_amp = (h * 0.14).clamp(18.0, 74.0) * scale;
+    let amp_primary = max_amp * (0.14 + (vocal * 0.56 + mid * 0.30 + beat * 0.14) * live);
+    let amp_secondary = max_amp * (0.10 + (mid * 0.44 + low_mid * 0.28 + treble * 0.24) * live);
+
+    let mut primary_curve = PathBuilder::stroke(px(1.55));
+    let mut secondary_curve = PathBuilder::stroke(px(1.10));
+    for i in 0..=segments {
+        let u = (i as f32) / (segments as f32);
+        let x = wave_x0 + u * wave_w;
+        // Smooth edge feathering so curves dissolve effortlessly before viewport borders
+        let env = (u * std::f32::consts::PI).sin().max(0.0).powf(1.35);
+        let band_idx = ((u * 48.0).round() as usize).min(63);
+        let band_v = clamp01(metrics.bands[band_idx]) * live;
+
+        let p1 = (u * std::f32::consts::TAU * 2.0 - t * 1.45).sin() * 0.62
+            + (u * std::f32::consts::TAU * 4.5 + t * 2.10).sin() * 0.24
+            + (u * std::f32::consts::TAU * 7.0 - t * 2.85).cos() * (0.14 + band_v * 0.28);
+        let y1 = cy + p1 * amp_primary * env;
+
+        let p2 = (u * std::f32::consts::TAU * 2.5 + t * 1.18 + 1.15).sin() * 0.58
+            + (u * std::f32::consts::TAU * 5.5 - t * 1.92).cos() * 0.28
+            + (u * std::f32::consts::TAU * 9.0 + t * 2.60).sin() * (0.14 + band_v * 0.22);
+        let y2 = cy + p2 * amp_secondary * env;
+
+        let pt1 = point(px(x), px(y1));
+        let pt2 = point(px(x), px(y2));
+        if i == 0 {
+            primary_curve.move_to(pt1);
+            secondary_curve.move_to(pt2);
+        } else {
+            primary_curve.line_to(pt1);
+            secondary_curve.line_to(pt2);
+        }
+    }
+
+    if let Ok(path1) = primary_curve.build() {
+        let a1 = (0.34 + (0.28 + vocal * 0.26) * live + atm * 0.10 + gt * 0.08).clamp(0.22, 0.88);
+        let c1_start = lerp_hsla(c_low, ink_dark, (1.0 - atm) * 0.18);
+        let c1_end = lerp_hsla(c_mid, c_high, 0.35);
+        let grad1 = linear_gradient(
+            90.0,
+            linear_color_stop(with_alpha(c1_start, a1), 0.0),
+            linear_color_stop(with_alpha(c1_end, a1), 1.0),
+        );
+        window.paint_path(path1, grad1);
+    }
+
+    if let Ok(path2) = secondary_curve.build() {
+        let a2 = (0.20 + (0.22 + mid * 0.22) * live + atm * 0.08 + gt * 0.06).clamp(0.14, 0.66);
+        let grad2 = linear_gradient(
+            90.0,
+            linear_color_stop(with_alpha(c_mid, a2), 0.0),
+            linear_color_stop(with_alpha(c_high, a2), 1.0),
+        );
+        window.paint_path(path2, grad2);
+    }
+
+    // -------------------------------------------------------------------------
+    // 2. Expanding Beat-Onset Resonance Ripples
+    // -------------------------------------------------------------------------
+    let ripple_span = 112.0 * scale;
+    let ripple_start = 96.0 * scale;
+
+    // Immediate beat-onset pulse ring expanding outward as beat_pulse decays
+    if beat > 0.04 {
+        let p_beat = (1.0 - beat).clamp(0.0, 1.0);
+        let r_beat = ripple_start + p_beat * ripple_span * 0.92;
+        let fade = (1.0 - p_beat) * (1.0 - p_beat);
+        let a_beat = (fade * (0.44 + 0.16 * atm + 0.10 * gt) * live).clamp(0.0, 0.62);
+        if a_beat > 0.01 {
+            let ripple_col = lerp_hsla(c_high, c_mid, p_beat);
+            window.paint_quad(quad(
+                circle_bounds(cx, cy, r_beat),
+                Corners::all(px(r_beat)),
+                gpui::transparent_black(),
+                Edges::all(px(1.35)),
+                with_alpha(ripple_col, a_beat),
+                BorderStyle::Solid,
+            ));
+        }
+    }
+
+    // Continuous dual-phase harmonic breathing ripple rings driven by live rms & beat
+    for k in 0..2 {
+        let phase = (t * 0.42 + (k as f32) * 0.50).rem_euclid(1.0);
+        let r_rip = ripple_start + phase * ripple_span;
+        let env = (1.0 - phase) * (1.0 - phase) * (phase * 4.0).clamp(0.0, 1.0);
+        let energy_gate = (rms * 0.65 + beat * 0.55) * live;
+        let a_rip = (env * energy_gate * (0.34 + 0.14 * atm + 0.08 * gt)).clamp(0.0, 0.46);
+        if a_rip > 0.008 {
+            let col_rip = if k == 0 {
+                lerp_hsla(c_low, c_mid, phase)
+            } else {
+                lerp_hsla(c_mid, c_high, phase)
+            };
+            window.paint_quad(quad(
+                circle_bounds(cx, cy, r_rip),
+                Corners::all(px(r_rip)),
+                gpui::transparent_black(),
+                Edges::all(px(1.0)),
+                with_alpha(col_rip, a_rip),
+                BorderStyle::Solid,
+            ));
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 3. Precision Concentric Orbital Rings & Rotating Dieter Rams Compass Ticks
+    // -------------------------------------------------------------------------
+    let ring1_r = (104.0 + sub * 5.0 * live) * scale;
+    let ring2_r = (134.0 + (sub * 8.5 + beat * 3.0) * live) * scale;
+    let orbital_rings: [(f32, f32, f32); 3] = [
+        (ring1_r, 1.15, (0.20 + 0.10 * atm + 0.08 * gt + beat * 0.10 * live).clamp(0.12, 0.48)),
+        (ring2_r, 1.00, (0.13 + 0.06 * atm + 0.06 * gt).clamp(0.08, 0.30)),
+        (ring3_r, 1.00, (0.09 + 0.05 * atm + 0.05 * gt).clamp(0.06, 0.22)),
+    ];
+
+    for (r, stroke_w, alpha) in orbital_rings {
+        window.paint_quad(quad(
+            circle_bounds(cx, cy, r),
+            Corners::all(px(r)),
+            gpui::transparent_black(),
+            Edges::all(px(stroke_w)),
+            with_alpha(chrome_line, alpha),
+            BorderStyle::Solid,
+        ));
+    }
+
+    // Slowly rotating compass vernier ticks (`vinyl_angle_rad * 0.25`)
+    let compass_rot = angle_base * 0.25;
+    let mut minor_ticks = PathBuilder::stroke(px(1.0));
+    let mut major_ticks = PathBuilder::stroke(px(1.45));
+    for i in 0..12 {
+        let theta = compass_rot - std::f32::consts::FRAC_PI_2
+            + (i as f32) * (std::f32::consts::TAU / 12.0);
+        let (sin_t, cos_t) = theta.sin_cos();
+        let is_cardinal = i % 3 == 0;
+        if is_cardinal {
+            let r_a = ring2_r - 4.0 * scale;
+            let r_b = ring3_r + 7.0 * scale;
+            major_ticks.move_to(point(px(cx + cos_t * r_a), px(cy + sin_t * r_a)));
+            major_ticks.line_to(point(px(cx + cos_t * r_b), px(cy + sin_t * r_b)));
+        } else {
+            let r_a = ring3_r - 4.5 * scale;
+            let r_b = ring3_r + 3.5 * scale;
+            minor_ticks.move_to(point(px(cx + cos_t * r_a), px(cy + sin_t * r_a)));
+            minor_ticks.line_to(point(px(cx + cos_t * r_b), px(cy + sin_t * r_b)));
+        }
+    }
+    if let Ok(path) = minor_ticks.build() {
+        window.paint_path(path, with_alpha(chrome_line, (0.18 + 0.08 * atm + 0.08 * gt).clamp(0.12, 0.38)));
+    }
+    if let Ok(path) = major_ticks.build() {
+        window.paint_path(path, with_alpha(chrome_line, (0.34 + 0.14 * atm + 0.10 * gt).clamp(0.22, 0.62)));
+    }
+
+    // Precision Ember index jewel pip at 0-degree north compass pointer
+    let north_theta = compass_rot - std::f32::consts::FRAC_PI_2;
+    let pip_r = ring3_r + 11.0 * scale;
+    let pip_x = cx + north_theta.cos() * pip_r;
+    let pip_y = cy + north_theta.sin() * pip_r;
+    let pip_sz = (2.3 + beat * 0.9 * live) * scale;
+    window.paint_quad(
+        fill(
+            circle_bounds(pip_x, pip_y, pip_sz),
+            with_alpha(ember, (0.76 + beat * 0.24).clamp(0.65, 1.0)),
+        )
+        .corner_radii(Corners::all(px(pip_sz))),
+    );
+
+    // -------------------------------------------------------------------------
+    // 4. 64-Band Bark Radial Harmonic Crown (`r = 98..162px`, Cobalt -> Rose -> Ember)
+    // -------------------------------------------------------------------------
+    let inner_base = (98.0 + sub * 3.8 * live) * scale;
+    let max_reach = 64.0 * scale;
+    let crown_rot = angle_base * 0.08;
+    let needle_w = (2.15 * scale).clamp(1.3, 2.4);
+
+    for i in 0..64 {
+        let prev = clamp01(metrics.bands[(i + 63) % 64]);
+        let cur = clamp01(metrics.bands[i]);
+        let next = clamp01(metrics.bands[(i + 1) % 64]);
+        // Gentle 3-tap acoustic smoothing for sculptural harmonic sweep
+        let smoothed = prev * 0.20 + cur * 0.60 + next * 0.20;
+        let idle_whisper = 0.06 + 0.04 * (t * 1.4 + (i as f32) * 0.35).sin().abs();
+        let energy = if is_playing {
+            (smoothed * 0.92 + rms * 0.08).clamp(0.05, 1.0)
+        } else {
+            idle_whisper
+        };
+
+        let len = (4.5 * scale) + (energy.powf(0.88) * max_reach * (0.90 + beat * 0.16 * live));
+        let r0 = inner_base;
+        let r1 = (r0 + len).min(172.0 * scale);
+
+        let theta = crown_rot - std::f32::consts::FRAC_PI_2
+            + (i as f32) * (std::f32::consts::TAU / 64.0);
+        let (sin_t, cos_t) = theta.sin_cos();
+
+        let p0 = point(px(cx + cos_t * r0), px(cy + sin_t * r0));
+        let p1 = point(px(cx + cos_t * r1), px(cy + sin_t * r1));
+
+        // Harmonious spectral color sweep around the dial: Cobalt -> Rose -> Ember -> Cobalt
+        let frac = (i as f32) / 64.0;
+        let base_hue = pulse_crown_color(frac, c_low, c_mid, c_high);
+        let needle_col = if atm < 0.5 {
+            // Editorial Light: architectural ink at low energy igniting into rich Cobalt/Rose/Ember
+            let ignite = (0.35 + energy * 0.65).clamp(0.0, 1.0);
+            lerp_hsla(lerp_hsla(ink_dark, base_hue, ignite), base_hue, atm * 2.0)
+        } else {
+            // Obsidian / Dark Glass: luminous jewel precision warming slightly toward specular chalk at peaks
+            lerp_hsla(base_hue, white, (energy * 0.22 + gt * 0.12).clamp(0.0, 0.36))
+        };
+        let alpha = (0.34 + energy * 0.62 + beat * 0.08 * live).clamp(0.28, 0.96);
+
+        let mut needle = PathBuilder::stroke(px(needle_w));
+        needle.move_to(p0);
+        needle.line_to(p1);
+        if let Ok(path) = needle.build() {
+            window.paint_path(path, with_alpha(needle_col, alpha));
+        }
+
+        // Crisp rounded optical tip bead on energetic harmonic peaks
+        if energy > 0.24 {
+            let cap_r = needle_w * 0.56;
+            let tip_col = lerp_hsla(needle_col, white, (0.28 + gt * 0.24) * atm);
+            window.paint_quad(
+                fill(circle_bounds(cx + cos_t * r1, cy + sin_t * r1, cap_r), with_alpha(tip_col, alpha))
+                    .corner_radii(Corners::all(px(cap_r))),
+            );
+        }
+    }
+}
+
+/// Seamless periodic 3-stop harmonic color ring: Cobalt (`#0447ff`) -> Rose (`#ff3d8b`) ->
+/// Ember (`#ff4704`) -> Cobalt so there is zero color seam at 12 o'clock on the 64-band crown.
+#[inline]
+pub(crate) fn pulse_crown_color(frac: f32, c_low: Hsla, c_mid: Hsla, c_high: Hsla) -> Hsla {
+    let f = if frac.is_finite() {
+        frac.rem_euclid(1.0)
+    } else {
+        0.0
+    };
+    if f < (1.0 / 3.0) {
+        lerp_hsla(c_low, c_mid, f * 3.0)
+    } else if f < (2.0 / 3.0) {
+        lerp_hsla(c_mid, c_high, (f - 1.0 / 3.0) * 3.0)
+    } else {
+        lerp_hsla(c_high, c_low, (f - 2.0 / 3.0) * 3.0)
+    }
+}
+
+/// Sanitize a normalized scalar into `0.0..=1.0`, mapping non-finite values to `0.0`.
+#[inline]
+pub(crate) fn clamp01(v: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// Convert linear/sRGB `[r, g, b]` aura tint (`0.0..=1.0`) to `Hsla`, falling back gracefully
+/// to Zeflux Violet Spark `#0447ff` if the input is near-black or non-finite.
+#[inline]
+pub(crate) fn aura_rgb_to_hsla(rgb: [f32; 3]) -> Hsla {
+    let r = clamp01(rgb[0]);
+    let g = clamp01(rgb[1]);
+    let b = clamp01(rgb[2]);
+    let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    if luma < 0.04 {
+        rgb_hsla(0x0447ff)
+    } else {
+        Rgba { r, g, b, a: 1.0 }.into()
+    }
+}
+
+#[inline]
+fn circle_bounds(cx: f32, cy: f32, radius: f32) -> Bounds<Pixels> {
+    Bounds::new(
+        point(px(cx - radius), px(cy - radius)),
+        size(px(radius * 2.0), px(radius * 2.0)),
+    )
+}
+
+#[inline]
+fn rgb_hsla(hex: u32) -> Hsla {
+    gpui::rgb(hex).into()
+}
+
+#[inline]
+fn with_alpha(color: Hsla, alpha: f32) -> Hsla {
+    let mut c = color;
+    c.a = alpha.clamp(0.0, 1.0);
+    c
+}
+
+#[inline]
+fn lerp_hsla(a: Hsla, b: Hsla, t: f32) -> Hsla {
+    let t = t.clamp(0.0, 1.0);
+    let ra = Rgba::from(a);
+    let rb = Rgba::from(b);
+    Rgba {
+        r: ra.r + (rb.r - ra.r) * t,
+        g: ra.g + (rb.g - ra.g) * t,
+        b: ra.b + (rb.b - ra.b) * t,
+        a: ra.a + (rb.a - ra.a) * t,
+    }
+    .into()
+}
+
+/// Helper for building a GPUI `Point<Pixels>` from raw coordinates.
+#[allow(dead_code)]
+#[inline]
+fn px_point(x: f32, y: f32) -> Point<Pixels> {
+    point(px(x), px(y))
+}

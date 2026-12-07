@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none" color="#000000" role="img" aria-label="Zeflux geometric mark">
+  <defs>
+    <linearGradient id="zeflux-beam-grad" x1="56" y1="8" x2="8" y2="56" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0447ff"/>
+      <stop offset="50%" stop-color="#ff3d8b"/>
+      <stop offset="100%" stop-color="#ff4704"/>
+    </linearGradient>
+  </defs>
+  <!-- Upper acoustic-optical aperture prism (64x64 modular Euclidean grid) -->
+  <path d="M8 8H50L20 38H8L26 20H8V8Z" fill="currentColor"/>
+  <!-- Lower acoustic-optical aperture prism (exact 180deg rotational symmetry) -->
+  <path d="M56 56H14L44 26H56L38 44H56V56Z" fill="currentColor"/>
+  <!-- Central 45deg chromatic Fresnel refraction beam (3:6:3 aperture ratio) -->
+  <path d="M53 8H56V11L11 56H8V53L53 8Z" fill="url(#zeflux-beam-grad)"/>
+</svg>

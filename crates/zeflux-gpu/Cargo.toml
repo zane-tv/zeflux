@@ -1,0 +1,17 @@
+[package]
+name = "zeflux-gpu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+zeflux-core.workspace = true
+gpui.workspace = true
+wgpu.workspace = true
+image.workspace = true
+bytemuck.workspace = true
+pollster.workspace = true
+smallvec.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+parking_lot.workspace = true

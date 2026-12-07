@@ -1,0 +1,139 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none" role="img" aria-label="Zeflux macOS App Icon (Editorial Ceramic Light)">
+  <defs>
+    <!-- Authentic Apple macOS continuous superellipse squircle (412x412 centered in 512x512) -->
+    <clipPath id="zf-light-squircle-clip">
+      <path d="M160 50H352C426 50 462 86 462 160V352C462 426 426 462 352 462H160C86 462 50 426 50 352V160C50 86 86 50 160 50Z"/>
+    </clipPath>
+
+    <!-- Recessed ceramic optical dish clip -->
+    <clipPath id="zf-light-chamber-clip">
+      <circle cx="256" cy="256" r="166"/>
+    </clipPath>
+
+    <!-- Warm Bauhaus Eggshell Ceramic body gradient -->
+    <linearGradient id="zf-light-chassis" x1="256" y1="50" x2="256" y2="462" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="48%" stop-color="#fdfcfc"/>
+      <stop offset="100%" stop-color="#ede9e3"/>
+    </linearGradient>
+
+    <!-- Subtle recessed matte porcelain optical dish -->
+    <linearGradient id="zf-light-well" x1="256" y1="90" x2="256" y2="422" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ebe7e1"/>
+      <stop offset="38%" stop-color="#f6f4f1"/>
+      <stop offset="100%" stop-color="#ffffff"/>
+    </linearGradient>
+
+    <!-- Delicate glass-ink Fresnel chromatic caustics diffusing onto warm porcelain -->
+    <radialGradient id="zf-light-orb-violet" cx="69%" cy="29%" r="55%">
+      <stop offset="0%" stop-color="#0447ff" stop-opacity="0.40"/>
+      <stop offset="46%" stop-color="#0447ff" stop-opacity="0.15"/>
+      <stop offset="100%" stop-color="#0447ff" stop-opacity="0"/>
+    </radialGradient>
+
+    <radialGradient id="zf-light-orb-ember" cx="29%" cy="73%" r="55%">
+      <stop offset="0%" stop-color="#ff4704" stop-opacity="0.40"/>
+      <stop offset="46%" stop-color="#ff4704" stop-opacity="0.15"/>
+      <stop offset="100%" stop-color="#ff4704" stop-opacity="0"/>
+    </radialGradient>
+
+    <radialGradient id="zf-light-orb-rose" cx="50%" cy="50%" r="44%">
+      <stop offset="0%" stop-color="#ff3d8b" stop-opacity="0.28"/>
+      <stop offset="56%" stop-color="#ff3d8b" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#ff3d8b" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Matte Obsidian Ink blade material (subtle architectural lighting) -->
+    <linearGradient id="zf-light-blade" x1="8" y1="8" x2="56" y2="56" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#22201d"/>
+      <stop offset="42%" stop-color="#0b0a09"/>
+      <stop offset="100%" stop-color="#000000"/>
+    </linearGradient>
+
+    <!-- Razor chromatic refraction beam -->
+    <linearGradient id="zf-light-beam" x1="56" y1="8" x2="8" y2="56" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0447ff"/>
+      <stop offset="50%" stop-color="#ff3d8b"/>
+      <stop offset="100%" stop-color="#ff4704"/>
+    </linearGradient>
+
+    <!-- Concave dish bevel rim -->
+    <linearGradient id="zf-light-bezel" x1="256" y1="90" x2="256" y2="422" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#cfc9c0" stop-opacity="0.72"/>
+      <stop offset="50%" stop-color="#e5e1db" stop-opacity="0.35"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0.95"/>
+    </linearGradient>
+
+    <!-- Crisp porcelain outer edge & top specular lip -->
+    <linearGradient id="zf-light-rim" x1="256" y1="50" x2="256" y2="462" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="1"/>
+      <stop offset="45%" stop-color="#ffffff" stop-opacity="0.45"/>
+      <stop offset="100%" stop-color="#d4cfc7" stop-opacity="0.85"/>
+    </linearGradient>
+
+    <!-- Calibrated light-surface macOS Dock shadow -->
+    <filter id="zf-light-dock-shadow" x="0" y="0" width="512" height="512" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+      <feDropShadow dx="0" dy="14" stdDeviation="16" flood-color="#181410" flood-opacity="0.24"/>
+      <feDropShadow dx="0" dy="3" stdDeviation="4" flood-color="#181410" flood-opacity="0.14"/>
+    </filter>
+
+    <!-- Soft studio elevation shadow under Obsidian Ink blades -->
+    <filter id="zf-light-blade-shadow" x="80" y="80" width="352" height="368" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+      <feDropShadow dx="0" dy="9" stdDeviation="10" flood-color="#1c1814" flood-opacity="0.22"/>
+      <feDropShadow dx="0" dy="2" stdDeviation="2.5" flood-color="#0b0a09" flood-opacity="0.16"/>
+    </filter>
+
+    <!-- Delicate chromatic caustic under-glow -->
+    <filter id="zf-light-beam-glow" x="96" y="96" width="320" height="320" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+      <feGaussianBlur stdDeviation="8"/>
+    </filter>
+  </defs>
+
+  <!-- Main sculpted ceramic squircle shell -->
+  <g filter="url(#zf-light-dock-shadow)">
+    <path d="M160 50H352C426 50 462 86 462 160V352C462 426 426 462 352 462H160C86 462 50 426 50 352V160C50 86 86 50 160 50Z" fill="url(#zf-light-chassis)"/>
+  </g>
+
+  <g clip-path="url(#zf-light-squircle-clip)">
+    <!-- Recessed matte ceramic optical dish -->
+    <circle cx="256" cy="256" r="166" fill="url(#zf-light-well)"/>
+
+    <!-- Translucent chromatic Fresnel refraction resting inside the ceramic dish -->
+    <g clip-path="url(#zf-light-chamber-clip)">
+      <circle cx="256" cy="256" r="166" fill="url(#zf-light-orb-violet)"/>
+      <circle cx="256" cy="256" r="166" fill="url(#zf-light-orb-ember)"/>
+      <circle cx="256" cy="256" r="142" fill="url(#zf-light-orb-rose)"/>
+      <!-- Fine hairline acoustic calibration circles -->
+      <circle cx="256" cy="256" r="126" stroke="#000000" stroke-opacity="0.055" stroke-width="1"/>
+      <circle cx="256" cy="256" r="88" stroke="#000000" stroke-opacity="0.04" stroke-width="0.75"/>
+    </g>
+
+    <!-- Concave dish rim catchlight -->
+    <circle cx="256" cy="256" r="166" stroke="url(#zf-light-bezel)" stroke-width="1.5"/>
+
+    <!-- Soft optical refraction halo beneath the diagonal beam -->
+    <g filter="url(#zf-light-beam-glow)" opacity="0.45">
+      <g transform="translate(108.8, 108.8) scale(4.6)">
+        <path d="M53 8H56V11L11 56H8V53L53 8Z" fill="url(#zf-light-beam)"/>
+      </g>
+    </g>
+
+    <!-- Suspended Architectural Obsidian Ink Zeflux Blades -->
+    <g filter="url(#zf-light-blade-shadow)">
+      <g transform="translate(108.8, 108.8) scale(4.6)">
+        <path d="M8 8H50L20 38H8L26 20H8V8Z" fill="url(#zf-light-blade)"/>
+        <path d="M56 56H14L44 26H56L38 44H56V56Z" fill="url(#zf-light-blade)"/>
+      </g>
+    </g>
+
+    <!-- Crisp Chromatic Fresnel Refraction Beam -->
+    <g transform="translate(108.8, 108.8) scale(4.6)">
+      <path d="M53 8H56V11L11 56H8V53L53 8Z" fill="url(#zf-light-beam)"/>
+      <path d="M54.3 8.8L55.2 9.7L9.7 55.2L8.8 54.3L54.3 8.8Z" fill="#ffffff" fill-opacity="0.32"/>
+    </g>
+
+    <!-- Inner porcelain specular lip + subtle warm stone outer hairline -->
+    <path d="M160 51.25H352C425.2 51.25 460.75 86.8 460.75 160V352C460.75 425.2 425.2 460.75 352 460.75H160C86.8 460.75 51.25 425.2 51.25 352V160C51.25 86.8 86.8 51.25 160 51.25Z" stroke="url(#zf-light-rim)" stroke-width="2"/>
+    <path d="M160 50.5H352C425.7 50.5 461.5 86.3 461.5 160V352C461.5 425.7 425.7 461.5 352 461.5H160C86.3 461.5 50.5 425.7 50.5 352V160C50.5 86.3 86.3 50.5 160 50.5Z" stroke="#d5d0c8" stroke-opacity="0.72" stroke-width="1"/>
+  </g>
+</svg>

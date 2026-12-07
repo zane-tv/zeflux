@@ -1,0 +1,1359 @@
+use crate::i18n::format_bytes;
+use crate::state::{SettingsTab, ZefluxAppShell};
+use crate::tooltip::zeflux_tooltip;
+use crate::text::clean_clamp;
+use gpui::{
+    canvas, div, img, point, prelude::*, px, quad, rgba, size, BorderStyle, Bounds, BoxShadow,
+    Context, Corners, Edges, FontWeight, MouseButton, ObjectFit, SharedString,
+};
+use zeflux_core::{
+    AppLanguage, Atmosphere, DownloadKind, EcoRenderPolicy, SponsorCategory, VideoQuality,
+    VisualizerMode, ZefluxPalette,
+};
+use zeflux_gpu::paint_glass_panel_rim;
+
+/// Render the centered ~760×560px Floating Settings Modal (`⌘,`) with left category rail
+/// and 5 scrollable preference panes. Zero corner bleed, zero design-spec jargon.
+pub fn render_settings_modal(
+    shell: &ZefluxAppShell,
+    palette: &ZefluxPalette,
+    cx: &mut Context<ZefluxAppShell>,
+) -> impl IntoElement {
+    let s = shell.strings();
+    let anim = shell.modal_spring.value.clamp(0.0, 1.0);
+    let active_tab = shell.settings_tab;
+    let tab_spring = shell.settings_tab_spring.value.clamp(0.0, 4.0);
+    let glass_t = shell.glass_t;
+    let lighting_aura = shell.active_lighting_aura_rgb();
+    let beat_pulse = shell.metrics.beat_pulse;
+    let thumb_fill = palette.cta_fill;
+
+    div()
+        .id("settings-modal-backdrop")
+        .absolute()
+        .inset_0()
+        .occlude()
+        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+        .bg(if shell.atmosphere_t > 0.5 {
+            rgba(0x0000008c)
+        } else {
+            rgba(0x0b0a0948)
+        })
+        .opacity(anim)
+        .flex()
+        .items_center()
+        .justify_center()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|shell, _, window, cx| {
+                shell.dismiss_modals(window, cx);
+            }),
+        )
+        .child(
+            div()
+                .id("settings-modal-card")
+                .relative()
+                .w(px(760.0))
+                .h(px(560.0))
+                .max_w(px(780.0))
+                .mt(px(-12.0 * (1.0 - anim)))
+                .rounded(px(22.0))
+                .overflow_hidden()
+                .bg(palette.canvas)
+                .border_1()
+                .border_color(palette.border_strong)
+                .shadow(vec![BoxShadow {
+                    color: rgba(0x00000055).into(),
+                    offset: point(px(0.0), px(22.0)),
+                    blur_radius: px(48.0),
+                    spread_radius: px(0.0),
+                }])
+                .flex()
+                .flex_row()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .when(glass_t > 0.01, |card| {
+                    card.child(
+                        div().absolute().inset_0().child(
+                            canvas(
+                                |_, _, _| {},
+                                move |bounds, _, window, _| {
+                                    paint_glass_panel_rim(
+                                        window,
+                                        bounds,
+                                        px(22.0),
+                                        lighting_aura,
+                                        glass_t,
+                                        beat_pulse,
+                                    );
+                                },
+                            )
+                            .size_full(),
+                        ),
+                    )
+                })
+                // LEFT CATEGORY RAIL (matching left radius 21px -> zero corner bleed)
+                .child(
+                    div()
+                        .w(px(196.0))
+                        .h_full()
+                        .flex_none()
+                        .rounded_l(px(21.0))
+                        .bg(palette.panel)
+                        .border_r_1()
+                        .border_color(palette.border_hairline)
+                        .p(px(14.0))
+                        .flex()
+                        .flex_col()
+                        .justify_between()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(14.0))
+                                .child(
+                                    div()
+                                        .px(px(10.0))
+                                        .pt(px(4.0))
+                                        .text_size(px(18.0))
+                                        .font_weight(FontWeight::LIGHT)
+                                        .text_color(palette.text_primary)
+                                        .child(s.settings_title),
+                                )
+                                .child(
+                                    div()
+                                        .relative()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(4.0))
+                                        // 120Hz Apple ProMotion Liquid Spring Sliding Pill Indicator
+                                        .child(
+                                            div().absolute().inset_0().child(
+                                                canvas(
+                                                    |_, _, _| {},
+                                                    move |bounds, _, window, _| {
+                                                        let y = f32::from(bounds.origin.y)
+                                                            + tab_spring * 40.0;
+                                                        let pill = Bounds::new(
+                                                            point(bounds.origin.x, px(y)),
+                                                            size(bounds.size.width, px(36.0)),
+                                                        );
+                                                        window.paint_quad(quad(
+                                                            pill,
+                                                            Corners::all(px(18.0)),
+                                                            thumb_fill,
+                                                            Edges::all(px(0.0)),
+                                                            thumb_fill,
+                                                            BorderStyle::Solid,
+                                                        ));
+                                                    },
+                                                )
+                                                .size_full(),
+                                            ),
+                                        )
+                                        .children(SettingsTab::ALL.into_iter().map(|tab| {
+                                            let active = tab == active_tab;
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "settings-tab-{tab:?}"
+                                                )))
+                                                .h(px(36.0))
+                                                .px(px(12.0))
+                                                .rounded_full()
+                                                .text_color(if active {
+                                                    palette.cta_text
+                                                } else {
+                                                    palette.text_secondary
+                                                })
+                                                .text_size(px(13.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .flex()
+                                                .items_center()
+                                                .cursor_pointer()
+                                                .hover(|st| {
+                                                    if active {
+                                                        st
+                                                    } else {
+                                                        st.bg(palette.plate)
+                                                    }
+                                                })
+                                                .on_click(cx.listener(move |shell, _, _, cx| {
+                                                    shell.select_settings_tab(tab, cx);
+                                                }))
+                                                .child(tab.label_i18n(&s))
+                                        })),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .px(px(10.0))
+                                .pb(px(2.0))
+                                .text_size(px(11.0))
+                                .text_color(palette.text_tertiary)
+                                .child("Zeflux · ⌘,"),
+                        ),
+                )
+                // RIGHT SCROLLABLE CONTENT PANE
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .rounded_r(px(21.0))
+                        .flex()
+                        .flex_col()
+                        .overflow_hidden()
+                        // Header row with title + close button
+                        .child(
+                            div()
+                                .h(px(54.0))
+                                .px(px(24.0))
+                                .flex_none()
+                                .border_b_1()
+                                .border_color(palette.border_hairline)
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_size(px(16.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(palette.text_primary)
+                                        .child(active_tab.label_i18n(&s)),
+                                )
+                                .child(
+                                    div()
+                                        .id("settings-close-btn")
+                                        .w(px(28.0))
+                                        .h(px(28.0))
+                                        .rounded_full()
+                                        .bg(palette.plate)
+                                        .text_size(px(13.0))
+                                        .text_color(palette.text_secondary)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .hover(|st| st.bg(palette.border_strong))
+                                        .tooltip({
+                                            let pal = *palette;
+                                            move |_, cx| {
+                                                zeflux_tooltip(s.tt_close, Some("Esc"), pal, cx)
+                                            }
+                                        })
+                                        .on_click(cx.listener(|shell, _, window, cx| {
+                                            shell.dismiss_modals(window, cx);
+                                        }))
+                                        .child("×"),
+                                ),
+                        )
+                        // Scrollable settings body
+                        .child(
+                            div()
+                                .id("settings-pane-scroll")
+                                .flex_1()
+                                .min_h_0()
+                                .overflow_y_scroll()
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .p(px(24.0))
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(18.0))
+                                        .child(match active_tab {
+                                            SettingsTab::Appearance => {
+                                                render_appearance_pane(shell, palette, cx)
+                                                    .into_any_element()
+                                            }
+                                            SettingsTab::Playback => {
+                                                render_playback_pane(shell, palette, cx)
+                                                    .into_any_element()
+                                            }
+                                            SettingsTab::Downloads => {
+                                                render_downloads_pane(shell, palette, cx)
+                                                    .into_any_element()
+                                            }
+                                            SettingsTab::Accounts => {
+                                                render_accounts_pane(shell, palette, cx)
+                                                    .into_any_element()
+                                            }
+                                            SettingsTab::Shortcuts => {
+                                                render_shortcuts_pane(shell, palette, cx)
+                                                    .into_any_element()
+                                            }
+                                        }),
+                                ),
+                        ),
+                ),
+        )
+}
+
+fn render_appearance_pane(
+    shell: &ZefluxAppShell,
+    palette: &ZefluxPalette,
+    cx: &mut Context<ZefluxAppShell>,
+) -> impl IntoElement {
+    let s = shell.strings();
+    let is_light = shell.preferred_atmosphere == Atmosphere::EditorialLight;
+    let is_cinema = shell.preferred_atmosphere == Atmosphere::ObsidianCinema;
+    let is_glass = shell.preferred_atmosphere == Atmosphere::DarkGlass;
+    let marquee_speeds: [f32; 4] = [24.0, 36.0, 52.0, 68.0];
+    let eco_opts: [(EcoRenderPolicy, &str); 3] = [
+        (EcoRenderPolicy::Full120Fps, "120Hz"),
+        (EcoRenderPolicy::Balanced60Fps, "60Hz"),
+        (EcoRenderPolicy::Eco30Fps, "30Hz Eco"),
+    ];
+
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(14.0))
+        // Tri-Atmosphere (Editorial Light · Obsidian Cinema · Dark Glass)
+        .child(setting_row(
+            s.atmosphere,
+            None,
+            palette,
+            div()
+                .flex()
+                .flex_row()
+                .gap(px(6.0))
+                .child(pill_choice(
+                    "set-atmo-light",
+                    s.editorial,
+                    is_light,
+                    palette,
+                    cx.listener(|shell, _, _, cx| {
+                        shell.set_user_atmosphere(Atmosphere::EditorialLight, cx);
+                    }),
+                ))
+                .child(pill_choice(
+                    "set-atmo-dark",
+                    s.cinema,
+                    is_cinema,
+                    palette,
+                    cx.listener(|shell, _, _, cx| {
+                        shell.set_user_atmosphere(Atmosphere::ObsidianCinema, cx);
+                    }),
+                ))
+                .child(pill_choice(
+                    "set-atmo-glass",
+                    s.dark_glass,
+                    is_glass,
+                    palette,
+                    cx.listener(|shell, _, _, cx| {
+                        shell.set_user_atmosphere(Atmosphere::DarkGlass, cx);
+                    }),
+                )),
+        ))
+        // 4-Layer Cinematic Lighting (active in Dark Glass)
+        .child(setting_row(
+            s.cinematic_lighting,
+            Some(s.cinematic_lighting_hint),
+            palette,
+            toggle_pill(
+                "set-cinematic-lighting",
+                shell.settings.cinematic_lighting,
+                palette,
+                cx.listener(|shell, _, _, cx| {
+                    shell.settings.cinematic_lighting = !shell.settings.cinematic_lighting;
+                    shell.save_app_settings(cx);
+                }),
+            ),
+        ))
+        // Auto-Cinema on Video
+        .child(setting_row(
+            s.auto_cinema,
+            Some(s.auto_cinema_hint),
+            palette,
+            toggle_pill(
+                "set-auto-cinema",
+                shell.settings.auto_cinema_on_video,
+                palette,
+                cx.listener(|shell, _, _, cx| {
+                    shell.settings.auto_cinema_on_video = !shell.settings.auto_cinema_on_video;
+                    shell.save_app_settings(cx);
+                }),
+            ),
+        ))
+        // Editorial Pause-Glide Marquee toggle
+        .child(setting_row(
+            s.marquee_titles,
+            Some(s.marquee_titles_hint),
+            palette,
+            toggle_pill(
+                "set-marquee-toggle",
+                shell.settings.marquee_enabled,
+                palette,
+                cx.listener(|shell, _, _, cx| {
+                    shell.settings.marquee_enabled = !shell.settings.marquee_enabled;
+                    shell.save_app_settings(cx);
+                }),
+            ),
+        ))
+        // Marquee glide speed
+        .when(shell.settings.marquee_enabled, |col| {
+            col.child(setting_row(
+                s.marquee_speed,
+                None,
+                palette,
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap(px(6.0))
+                    .children(marquee_speeds.into_iter().map(|spd| {
+                        let active = (shell.settings.marquee_speed_px_sec - spd).abs() < 4.0;
+                        pill_choice(
+                            SharedString::from(format!("set-mq-spd-{}", spd as u32)),
+                            format!("{} px/s", spd as u32),
+                            active,
+                            palette,
+                            cx.listener(move |shell, _, _, cx| {
+                                shell.settings.marquee_speed_px_sec = spd;
+                                shell.save_app_settings(cx);
+                            }),
+                        )
+                    })),
+            ))
+        })
+        // Eco / Frame Rate policy
+        .child(setting_row(
+            s.render_rate,
+            None,
+            palette,
+            div()
+                .flex()
+                .flex_row()
+                .gap(px(6.0))
+                .children(eco_opts.into_iter().map(|(policy, lbl)| {
+                    pill_choice(
+                        SharedString::from(format!("set-eco-{lbl}")),
+                        lbl,
+                        shell.eco_policy == policy,
+                        palette,
+                        cx.listener(move |shell, _, _, cx| {
+                            shell.eco_policy = policy;
+                            shell.save_preferences();
+                            cx.notify();
+                        }),
+                    )
+                })),
+        ))
+        // Default Visualizer
+        .child(setting_row(
+            s.default_visualizer,
+            None,
+            palette,
+            div()
+                .flex()
+                .flex_row()
+                .gap(px(6.0))
+                .children(VisualizerMode::ALL.into_iter().map(|mode| {
+                    pill_choice(
+                        SharedString::from(format!("set-viz-{}", mode.label())),
+                        mode.label(),
+                        shell.visualizer_mode == mode,
+                        palette,
+                        cx.listener(move |shell, _, _, cx| {
+                            shell.set_visualizer_mode(mode, cx);
+                        }),
+                    )
+                })),
+        ))
+}
+
+fn render_playback_pane(
+    shell: &ZefluxAppShell,
+    palette: &ZefluxPalette,
+    cx: &mut Context<ZefluxAppShell>,
+) -> impl IntoElement {
+    let s = shell.strings();
+    let sb_cats: [SponsorCategory; 6] = [
+        SponsorCategory::Sponsor,
+        SponsorCategory::Intro,
+        SponsorCategory::Outro,
+        SponsorCategory::SelfPromo,
+        SponsorCategory::Interaction,
+        SponsorCategory::MusicOfftopic,
+    ];
+    let grace_opts: [u32; 3] = [0, 5, 15];
+    let xfade_opts: [f32; 4] = [0.0, 2.0, 4.0, 8.0];
+    let dsp = &shell.snapshot.dsp;
+
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(14.0))
+        // Video Quality
+        .child(setting_row(
+            s.video_quality,
+            None,
+            palette,
+            div()
+                .flex()
+                .flex_row()
+                .gap(px(6.0))
+                .children(VideoQuality::ALL.into_iter().map(|q| {
+                    pill_choice(
+                        SharedString::from(format!("set-vq-{q:?}")),
+                        q.label(),
+                        shell.settings.preferred_video_quality == q,
+                        palette,
+                        cx.listener(move |shell, _, _, cx| {
+                            shell.set_video_quality(q, cx);
+                        }),
+                    )
+                })),
+        ))
+        // SponsorBlock master + category chips
+        .child(
+            div()
+                .w_full()
+                .p(px(14.0))
+                .rounded(px(16.0))
+                .bg(palette.panel)
+                .border_1()
+                .border_color(palette.border_hairline)
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(palette.text_primary)
+                                .child(s.sponsorblock_categories),
+                        )
+                        .child(toggle_pill(
+                            "set-sb-master",
+                            shell.sponsorblock_enabled,
+                            palette,
+                            cx.listener(|shell, _, _, cx| {
+                                shell.sponsorblock_enabled = !shell.sponsorblock_enabled;
+                                shell.save_preferences();
+                                cx.notify();
+                            }),
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .gap(px(6.0))
+                        .children(sb_cats.into_iter().map(|cat| {
+                            let active = shell.settings.sponsorblock_categories.contains(&cat);
+                            pill_choice(
+                                SharedString::from(format!("set-sb-cat-{cat:?}")),
+                                cat.label(),
+                                active,
+                                palette,
+                                cx.listener(move |shell, _, _, cx| {
+                                    shell.toggle_sponsorblock_category(cat, cx);
+                                }),
+                            )
+                        })),
+                ),
+        )
+        // Video -> Audio Morph Grace
+        .child(setting_row(
+            s.audio_morph_grace,
+            None,
+            palette,
+            div()
+                .flex()
+                .flex_row()
+                .gap(px(6.0))
+                .children(grace_opts.into_iter().map(|sec| {
+                    let lbl = if sec == 0 {
+                        s.instant.to_string()
+                    } else {
+                        format!("{sec}s")
+                    };
+                    pill_choice(
+                        SharedString::from(format!("set-grace-{sec}")),
+                        lbl,
+                        shell.settings.video_morph_grace_sec == sec,
+                        palette,
+                        cx.listener(move |shell, _, _, cx| {
+                            shell.settings.video_morph_grace_sec = sec;
+                            shell.save_app_settings(cx);
+                        }),
+                    )
+                })),
+        ))
+        // Crossfade
+        .child(setting_row(
+            s.crossfade,
+            None,
+            palette,
+            div()
+                .flex()
+                .flex_row()
+                .gap(px(6.0))
+                .children(xfade_opts.into_iter().map(|sec| {
+                    let lbl = if sec <= 0.1 {
+                        "Off".to_string()
+                    } else {
+                        format!("{:.0}s", sec)
+                    };
+                    pill_choice(
+                        SharedString::from(format!("set-xfade-{}", sec as u32)),
+                        lbl,
+                        (dsp.crossfade_sec - sec).abs() < 0.5,
+                        palette,
+                        cx.listener(move |shell, _, _, cx| {
+                            let mut next = shell.snapshot.dsp.clone();
+                            next.crossfade_sec = sec;
+                            shell.apply_dsp(next, cx);
+                        }),
+                    )
+                })),
+        ))
+        // LUFS Normalization
+        .child(setting_row(
+            s.loudness_norm,
+            None,
+            palette,
+            toggle_pill(
+                "set-lufs-toggle",
+                dsp.lufs_normalize,
+                palette,
+                cx.listener(|shell, _, _, cx| {
+                    let mut next = shell.snapshot.dsp.clone();
+                    next.lufs_normalize = !next.lufs_normalize;
+                    shell.apply_dsp(next, cx);
+                }),
+            ),
+        ))
+}
+
+fn render_downloads_pane(
+    shell: &ZefluxAppShell,
+    palette: &ZefluxPalette,
+    cx: &mut Context<ZefluxAppShell>,
+) -> impl IntoElement {
+    let s = shell.strings();
+    let audio_dir = shell
+        .settings
+        .effective_download_dir(DownloadKind::AudioM4a)
+        .to_string_lossy()
+        .to_string();
+    let video_dir = shell
+        .settings
+        .effective_download_dir(DownloadKind::Video1080p)
+        .to_string_lossy()
+        .to_string();
+    let conc = shell.settings.clamped_max_concurrent_downloads();
+
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(14.0))
+        // Audio folder
+        .child(folder_picker_row(
+            "set-dl-audio-dir",
+            s.audio_folder,
+            audio_dir,
+            s.choose,
+            s.reset,
+            shell.settings.audio_download_dir.is_some(),
+            palette,
+            cx.listener(|shell, _, _, cx| shell.pick_download_folder(true, cx)),
+            cx.listener(|shell, _, _, cx| {
+                shell.settings.audio_download_dir = None;
+                shell.save_app_settings(cx);
+            }),
+        ))
+        // Video folder
+        .child(folder_picker_row(
+            "set-dl-video-dir",
+            s.video_folder,
+            video_dir,
+            s.choose,
+            s.reset,
+            shell.settings.video_download_dir.is_some(),
+            palette,
+            cx.listener(|shell, _, _, cx| shell.pick_download_folder(false, cx)),
+            cx.listener(|shell, _, _, cx| {
+                shell.settings.video_download_dir = None;
+                shell.save_app_settings(cx);
+            }),
+        ))
+        // Default Download Format
+        .child(
+            div()
+                .w_full()
+                .p(px(14.0))
+                .rounded(px(16.0))
+                .bg(palette.panel)
+                .border_1()
+                .border_color(palette.border_hairline)
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette.text_primary)
+                        .child(s.default_format),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .gap(px(6.0))
+                        .children(DownloadKind::ALL.into_iter().map(|kind| {
+                            pill_choice(
+                                SharedString::from(format!("set-dl-fmt-{kind:?}")),
+                                kind.label(),
+                                shell.settings.default_download_kind == kind,
+                                palette,
+                                cx.listener(move |shell, _, _, cx| {
+                                    shell.settings.default_download_kind = kind;
+                                    shell.save_app_settings(cx);
+                                }),
+                            )
+                        })),
+                ),
+        )
+        // Concurrency 1..=4
+        .child(setting_row(
+            s.max_concurrency,
+            None,
+            palette,
+            div()
+                .flex()
+                .flex_row()
+                .gap(px(6.0))
+                .children((1u8..=4u8).map(|n| {
+                    pill_choice(
+                        SharedString::from(format!("set-dl-conc-{n}")),
+                        n.to_string(),
+                        conc == n,
+                        palette,
+                        cx.listener(move |shell, _, _, cx| {
+                            shell.settings.max_concurrent_downloads = n;
+                            shell.save_app_settings(cx);
+                        }),
+                    )
+                })),
+        ))
+        // Local DB Size & Clear Cache
+        .child(setting_row(
+            s.storage_cache,
+            Some(&format_bytes(shell.db_size_bytes)),
+            palette,
+            div()
+                .id("set-clear-cache-btn")
+                .h(px(30.0))
+                .px(px(14.0))
+                .rounded_full()
+                .border_1()
+                .border_color(palette.border_strong)
+                .text_size(px(12.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(palette.text_primary)
+                .flex()
+                .items_center()
+                .cursor_pointer()
+                .hover(|st| st.bg(palette.plate))
+                .on_click(cx.listener(|shell, _, _, cx| shell.clear_local_cache(cx)))
+                .child(s.clear_cache),
+        ))
+}
+
+fn render_accounts_pane(
+    shell: &ZefluxAppShell,
+    palette: &ZefluxPalette,
+    cx: &mut Context<ZefluxAppShell>,
+) -> impl IntoElement {
+    let s = shell.strings();
+
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(14.0))
+        // Accounts List Card
+        .child(
+            div()
+                .w_full()
+                .p(px(14.0))
+                .rounded(px(16.0))
+                .bg(palette.panel)
+                .border_1()
+                .border_color(palette.border_hairline)
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(palette.text_primary)
+                                .child(s.accounts),
+                        )
+                        .child(
+                            div()
+                                .id("set-add-account-btn")
+                                .h(px(28.0))
+                                .px(px(12.0))
+                                .rounded_full()
+                                .bg(palette.cta_fill)
+                                .text_color(palette.cta_text)
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .flex()
+                                .items_center()
+                                .cursor_pointer()
+                                .on_click(cx.listener(|shell, _, _, cx| {
+                                    shell.open_sign_in_modal(cx);
+                                }))
+                                .child(format!("+ {}", s.add_account)),
+                        ),
+                )
+                .when(shell.accounts.is_empty(), |col| {
+                    col.child(
+                        div()
+                            .py(px(6.0))
+                            .text_size(px(12.0))
+                            .text_color(palette.text_muted)
+                            .child(s.local_only),
+                    )
+                })
+                .children(shell.accounts.iter().cloned().map(|acct| {
+                    let is_active = shell
+                        .active_account
+                        .as_ref()
+                        .is_some_and(|a| a.id == acct.id);
+                    let avatar_img = shell.thumbnail_avatar(acct.avatar_url.as_deref());
+                    let initial = acct
+                        .display_name
+                        .chars()
+                        .next()
+                        .unwrap_or('Z')
+                        .to_uppercase()
+                        .to_string();
+                    let switch_id = acct.id.clone();
+                    let out_id = acct.id.clone();
+                    let sub_line = acct
+                        .handle
+                        .clone()
+                        .or(acct.email.clone())
+                        .unwrap_or_else(|| acct.auth_method.label().to_string());
+
+                    div()
+                        .w_full()
+                        .px(px(10.0))
+                        .py(px(8.0))
+                        .rounded(px(12.0))
+                        .bg(palette.canvas)
+                        .border_1()
+                        .border_color(if is_active {
+                            palette.border_strong
+                        } else {
+                            palette.border_hairline
+                        })
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(10.0))
+                                .child(
+                                    div()
+                                        .w(px(32.0))
+                                        .h(px(32.0))
+                                        .flex_none()
+                                        .rounded_full()
+                                        .overflow_hidden()
+                                        .bg(palette.plate)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(if let Some(image) = avatar_img {
+                                            img(image)
+                                                .size_full()
+                                                .rounded_full()
+                                                .object_fit(ObjectFit::Cover)
+                                                .into_any_element()
+                                        } else {
+                                            div()
+                                                .text_size(px(12.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(palette.text_primary)
+                                                .child(initial)
+                                                .into_any_element()
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(1.0))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(13.0))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(palette.text_primary)
+                                                        .child(clean_clamp(&acct.display_name, 26)),
+                                                )
+                                                .when(acct.is_premium, |r| {
+                                                    r.child(
+                                                        div()
+                                                            .px(px(6.0))
+                                                            .py(px(1.0))
+                                                            .rounded_full()
+                                                            .bg(palette.plate)
+                                                            .text_size(px(9.5))
+                                                            .text_color(palette.text_secondary)
+                                                            .child(s.premium),
+                                                    )
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .text_color(palette.text_muted)
+                                                .child(clean_clamp(&sub_line, 34)),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .flex()
+                                .flex_row()
+                                .gap(px(6.0))
+                                .when(!is_active, |r| {
+                                    r.child(
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "set-acct-sw-{}",
+                                                acct.id
+                                            )))
+                                            .h(px(26.0))
+                                            .px(px(10.0))
+                                            .rounded_full()
+                                            .bg(palette.cta_fill)
+                                            .text_color(palette.cta_text)
+                                            .text_size(px(11.0))
+                                            .flex()
+                                            .items_center()
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |shell, _, _, cx| {
+                                                shell.switch_account(&switch_id, cx);
+                                            }))
+                                            .child(s.switch_account),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("set-acct-out-{}", acct.id)))
+                                        .h(px(26.0))
+                                        .px(px(10.0))
+                                        .rounded_full()
+                                        .border_1()
+                                        .border_color(palette.border_hairline)
+                                        .text_size(px(11.0))
+                                        .text_color(palette.text_muted)
+                                        .flex()
+                                        .items_center()
+                                        .cursor_pointer()
+                                        .hover(|st| st.bg(palette.plate))
+                                        .on_click(cx.listener(move |shell, _, _, cx| {
+                                            shell.sign_out_account(&out_id, cx);
+                                        }))
+                                        .child(s.sign_out),
+                                ),
+                        )
+                })),
+        )
+        // Incognito Mode
+        .child(setting_row(
+            s.incognito_mode,
+            Some(s.incognito_hint),
+            palette,
+            toggle_pill(
+                "set-incognito-toggle",
+                shell.incognito_mode,
+                palette,
+                cx.listener(|shell, _, _, cx| shell.toggle_incognito(cx)),
+            ),
+        ))
+        // Two-way Watch Progress Sync
+        .child(setting_row(
+            s.sync_history,
+            None,
+            palette,
+            toggle_pill(
+                "set-sync-hist",
+                shell.settings.two_way_sync_history,
+                palette,
+                cx.listener(|shell, _, _, cx| {
+                    shell.settings.two_way_sync_history = !shell.settings.two_way_sync_history;
+                    shell.save_app_settings(cx);
+                }),
+            ),
+        ))
+        // Two-way Likes & Subscriptions Sync
+        .child(setting_row(
+            s.sync_likes,
+            None,
+            palette,
+            toggle_pill(
+                "set-sync-likes",
+                shell.settings.two_way_sync_likes,
+                palette,
+                cx.listener(|shell, _, _, cx| {
+                    shell.settings.two_way_sync_likes = !shell.settings.two_way_sync_likes;
+                    shell.save_app_settings(cx);
+                }),
+            ),
+        ))
+        // Filter Shorts from Subscription Inbox
+        .child(setting_row(
+            s.filter_shorts,
+            None,
+            palette,
+            toggle_pill(
+                "set-filter-shorts",
+                shell.settings.filter_shorts,
+                palette,
+                cx.listener(|shell, _, _, cx| {
+                    shell.settings.filter_shorts = !shell.settings.filter_shorts;
+                    shell.save_app_settings(cx);
+                    shell.refresh_subscription_inbox(cx);
+                }),
+            ),
+        ))
+}
+
+fn render_shortcuts_pane(
+    shell: &ZefluxAppShell,
+    palette: &ZefluxPalette,
+    cx: &mut Context<ZefluxAppShell>,
+) -> impl IntoElement {
+    let s = shell.strings();
+    let shortcuts: [(&str, &str); 13] = [
+        ("⌘K / /", "Search & Command Palette"),
+        ("⌘,", "Settings"),
+        ("Space", "Play / Pause"),
+        ("M", "Morph Video ↔ Audio"),
+        ("V", "Cycle Visualizer"),
+        ("L", "Cycle Atmosphere (Light / Cinema / Glass)"),
+        ("I", "Toggle Inspector"),
+        ("P", "Toggle Floating PiP"),
+        ("F", "Fullscreen"),
+        ("← / →", "Seek ±10s"),
+        ("↑ / ↓", "Volume"),
+        ("⌘\\", "Toggle Sidebar"),
+        ("Z", "Undo SponsorBlock Skip"),
+    ];
+
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(14.0))
+        // Live EN / VI Language Switch
+        .child(setting_row(
+            s.language,
+            None,
+            palette,
+            div()
+                .flex()
+                .flex_row()
+                .gap(px(6.0))
+                .children(AppLanguage::ALL.into_iter().map(|lang| {
+                    pill_choice(
+                        SharedString::from(format!("set-lang-{}", lang.code())),
+                        lang.label(),
+                        shell.settings.language == lang,
+                        palette,
+                        cx.listener(move |shell, _, _, cx| {
+                            shell.set_language(lang, cx);
+                        }),
+                    )
+                })),
+        ))
+        // Keyboard Shortcuts Table
+        .child(
+            div()
+                .w_full()
+                .p(px(14.0))
+                .rounded(px(16.0))
+                .bg(palette.panel)
+                .border_1()
+                .border_color(palette.border_hairline)
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette.text_primary)
+                        .child(s.keyboard_shortcuts),
+                )
+                .children(shortcuts.into_iter().map(|(key, desc)| {
+                    div()
+                        .h(px(30.0))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .text_color(palette.text_secondary)
+                                .child(desc),
+                        )
+                        .child(
+                            div()
+                                .px(px(8.0))
+                                .py(px(2.0))
+                                .rounded(px(6.0))
+                                .bg(palette.canvas)
+                                .border_1()
+                                .border_color(palette.border_hairline)
+                                .text_size(px(11.0))
+                                .text_color(palette.text_primary)
+                                .child(key),
+                        )
+                })),
+        )
+}
+
+fn setting_row(
+    title: &str,
+    hint: Option<&str>,
+    palette: &ZefluxPalette,
+    control: impl IntoElement,
+) -> impl IntoElement {
+    div()
+        .w_full()
+        .p(px(14.0))
+        .rounded(px(16.0))
+        .bg(palette.panel)
+        .border_1()
+        .border_color(palette.border_hairline)
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(14.0))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette.text_primary)
+                        .child(title.to_string()),
+                )
+                .when_some(hint, |col, h| {
+                    col.child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(palette.text_muted)
+                            .child(h.to_string()),
+                    )
+                }),
+        )
+        .child(div().flex_none().child(control))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn folder_picker_row(
+    id: &'static str,
+    title: &str,
+    path_str: String,
+    choose_lbl: &str,
+    reset_lbl: &str,
+    is_custom: bool,
+    palette: &ZefluxPalette,
+    on_pick: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+    on_reset: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    div()
+        .w_full()
+        .p(px(14.0))
+        .rounded(px(16.0))
+        .bg(palette.panel)
+        .border_1()
+        .border_color(palette.border_hairline)
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(12.0))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette.text_primary)
+                        .child(title.to_string()),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(palette.text_muted)
+                        .child(clean_clamp(&path_str, 46)),
+                ),
+        )
+        .child(
+            div()
+                .flex_none()
+                .flex()
+                .flex_row()
+                .gap(px(6.0))
+                .when(is_custom, |row| {
+                    row.child(
+                        div()
+                            .id(SharedString::from(format!("{id}-reset")))
+                            .h(px(28.0))
+                            .px(px(10.0))
+                            .rounded_full()
+                            .border_1()
+                            .border_color(palette.border_hairline)
+                            .text_size(px(11.5))
+                            .text_color(palette.text_muted)
+                            .flex()
+                            .items_center()
+                            .cursor_pointer()
+                            .hover(|st| st.bg(palette.plate))
+                            .on_click(on_reset)
+                            .child(reset_lbl.to_string()),
+                    )
+                })
+                .child(
+                    div()
+                        .id(SharedString::from(id))
+                        .h(px(28.0))
+                        .px(px(12.0))
+                        .rounded_full()
+                        .border_1()
+                        .border_color(palette.border_strong)
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette.text_primary)
+                        .flex()
+                        .items_center()
+                        .cursor_pointer()
+                        .hover(|st| st.bg(palette.plate))
+                        .on_click(on_pick)
+                        .child(choose_lbl.to_string()),
+                ),
+        )
+}
+
+fn pill_choice(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    active: bool,
+    palette: &ZefluxPalette,
+    on_click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id.into())
+        .h(px(28.0))
+        .px(px(11.0))
+        .rounded_full()
+        .border_1()
+        .border_color(if active {
+            palette.cta_fill
+        } else {
+            palette.border_hairline
+        })
+        .bg(if active {
+            palette.cta_fill
+        } else {
+            palette.canvas
+        })
+        .text_color(if active {
+            palette.cta_text
+        } else {
+            palette.text_secondary
+        })
+        .text_size(px(11.5))
+        .font_weight(FontWeight::MEDIUM)
+        .flex()
+        .items_center()
+        .cursor_pointer()
+        .hover(|st| if active { st } else { st.bg(palette.plate) })
+        .on_click(on_click)
+        .child(label.into())
+}
+
+fn toggle_pill(
+    id: &'static str,
+    on: bool,
+    palette: &ZefluxPalette,
+    on_click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .h(px(26.0))
+        .px(px(12.0))
+        .rounded_full()
+        .bg(if on { palette.cta_fill } else { palette.plate })
+        .text_color(if on {
+            palette.cta_text
+        } else {
+            palette.text_muted
+        })
+        .text_size(px(11.5))
+        .font_weight(FontWeight::MEDIUM)
+        .flex()
+        .items_center()
+        .cursor_pointer()
+        .on_click(on_click)
+        .child(if on { "On" } else { "Off" })
+}

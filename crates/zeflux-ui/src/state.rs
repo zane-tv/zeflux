@@ -1,0 +1,5505 @@
+use crate::i18n::{strings, UiStrings};
+use crate::image_cache::{
+    ThumbnailCache, CARD_THUMB_MAX_H, CARD_THUMB_MAX_W, HERO_THUMB_MAX_H, HERO_THUMB_MAX_W,
+};
+use crate::macos_window;
+use crate::motion::{ease_out_cubic, SpringRgb, SpringValue, SPRING_INERTIA, SPRING_LIQUID};
+use crate::pip::PipWindow;
+use gpui::{
+    AppContext, Bounds, ClipboardItem, Context, EntityInputHandler, FocusHandle, KeyDownEvent,
+    Pixels, Point, RenderImage, ScrollHandle, UTF16Selection, Window, WindowBounds, WindowHandle,
+    WindowKind, WindowOptions, point, px, size,
+};
+use parking_lot::RwLock;
+use std::collections::HashSet;
+use std::ops::Range;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::runtime::Runtime;
+use zeflux_core::{
+    AccountProfile, AmbientSettings, AppLanguage, AppSettings, Atmosphere, AudioMetrics,
+    BrowserKind, ChannelSubscription, Chapter, CustomEqPreset, DownloadKind, DownloadRecord,
+    DspSettings, EcoRenderPolicy, EqPreset, HistoryEntry, KeychainStore, LyricLine, MediaItem,
+    PlaybackMode, Playlist, SponsorCategory, SponsorSegment, UserPreferences, VideoQuality,
+    VisualizerMode, ZefluxPalette, ZefluxStore, cubic_bezier_optics, resolve_palette,
+    OPTICS_ATMOSPHERE_MS, SPRING_MORPH, SPRING_SNAPPY,
+};
+use zeflux_gpu::{
+    replace_render_image_slot, scene_seed_from_id, LazyShaderEngine, ShaderRenderRequest,
+    SPARK_EMBER_RGB, SPARK_ROSE_RGB, SPARK_VIOLET_RGB,
+};
+use zeflux_media::{MediaEngine, PlaybackState, PlayerSnapshot};
+use zeflux_yt::{
+    parse_youtube_url, reveal_in_finder, AuthManager, DeviceCodePollStatus, DeviceCodeSession,
+    DownloadManager, InboxItem, OAuthClientConfig, RemotePlaylist, ZefluxYt,
+};
+
+/// Active top-level navigation route in the desktop shell.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum ActiveRoute {
+    #[default]
+    Watch,
+    Listen,
+    Stage,
+    Library,
+    Channel(ChannelSubscription),
+}
+
+impl ActiveRoute {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Watch => "Watch",
+            Self::Listen => "Listen",
+            Self::Stage => "Stage",
+            Self::Library => "Library",
+            Self::Channel(_) => "Channel",
+        }
+    }
+}
+
+/// Active tab inside the Library view.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LibraryTab {
+    #[default]
+    History,
+    Downloads,
+    Playlists,
+    Subscriptions,
+    WatchLater,
+    LikedMusic,
+    Local,
+}
+
+impl LibraryTab {
+    pub const ALL: [Self; 7] = [
+        Self::History,
+        Self::Downloads,
+        Self::Playlists,
+        Self::Subscriptions,
+        Self::WatchLater,
+        Self::LikedMusic,
+        Self::Local,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::History => "History",
+            Self::Downloads => "Downloads",
+            Self::Playlists => "Playlists",
+            Self::Subscriptions => "Subscriptions",
+            Self::WatchLater => "Watch Later",
+            Self::LikedMusic => "Liked Music",
+            Self::Local => "Local",
+        }
+    }
+
+    pub fn label_i18n(self, s: &UiStrings) -> &'static str {
+        match self {
+            Self::History => s.history,
+            Self::Downloads => s.downloads,
+            Self::Playlists => s.playlists,
+            Self::Subscriptions => s.subscriptions,
+            Self::WatchLater => s.watch_later,
+            Self::LikedMusic => s.liked_music,
+            Self::Local => s.local,
+        }
+    }
+}
+
+/// Active tab inside the Floating Settings Modal (`⌘,`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SettingsTab {
+    #[default]
+    Appearance,
+    Playback,
+    Downloads,
+    Accounts,
+    Shortcuts,
+}
+
+impl SettingsTab {
+    pub const ALL: [Self; 5] = [
+        Self::Appearance,
+        Self::Playback,
+        Self::Downloads,
+        Self::Accounts,
+        Self::Shortcuts,
+    ];
+
+    pub fn label_i18n(self, s: &UiStrings) -> &'static str {
+        match self {
+            Self::Appearance => s.tab_appearance,
+            Self::Playback => s.tab_playback,
+            Self::Downloads => s.tab_downloads,
+            Self::Accounts => s.tab_accounts,
+            Self::Shortcuts => s.tab_shortcuts,
+        }
+    }
+}
+
+/// Active tab inside the toggleable 340px Right Inspector.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum InspectorTab {
+    #[default]
+    Queue,
+    Lyrics,
+    Chapters,
+    Eq,
+    Ambient,
+}
+
+impl InspectorTab {
+    pub const ALL: [Self; 5] = [
+        Self::Queue,
+        Self::Lyrics,
+        Self::Chapters,
+        Self::Eq,
+        Self::Ambient,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Queue => "Queue",
+            Self::Lyrics => "Lyrics",
+            Self::Chapters => "Chapters",
+            Self::Eq => "EQ",
+            Self::Ambient => "Ambient",
+        }
+    }
+}
+
+/// Asynchronous feed state for real YouTube / YouTube Music discovery views.
+#[derive(Clone, Debug)]
+pub enum FeedState {
+    Loading,
+    Loaded(Vec<MediaItem>),
+    Error(String),
+}
+
+/// Where a right-click Context Menu was triggered (determines contextual cleanup actions).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ContextMenuOrigin {
+    General,
+    Queue(usize),
+    History,
+    Inbox,
+    Playlist(String),
+    Capsule,
+}
+
+/// Active hover submenu inside the custom GPUI Glass Context Menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContextMenuSubmenu {
+    Download,
+    AddToPlaylist,
+}
+
+/// Active upward glass popover open on the Cinema Video Hover HUD (#176).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VideoHudMenu {
+    Speed,
+    Quality,
+}
+
+/// Brief center optical feedback ripple triggered by direct video clicks or transport hotkeys (#176).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VideoHudRippleKind {
+    Play,
+    Pause,
+    SeekBack10,
+    SeekForward10,
+    Fullscreen,
+}
+
+/// Ephemeral state for the floating right-click GPUI Glass Context Menu.
+#[derive(Clone, Debug)]
+pub struct ContextMenuState {
+    pub item: MediaItem,
+    pub position: Point<Pixels>,
+    pub origin: ContextMenuOrigin,
+    pub resume_sec: Option<f64>,
+    pub submenu: Option<ContextMenuSubmenu>,
+    pub selected: usize,
+    pub opened_at: Instant,
+}
+
+/// Brief toast notification after SponsorBlock automatically skips a segment.
+#[derive(Clone, Debug)]
+pub struct SponsorToast {
+    pub label: String,
+    pub skipped_from_sec: f64,
+    pub skipped_duration_sec: f64,
+    pub created_at: Instant,
+}
+
+/// Lightweight cross-window bridge shared between Main Window and Floating PiP Window.
+#[derive(Clone, Debug, Default)]
+pub struct SharedPlaybackState {
+    pub current_item: Option<MediaItem>,
+    pub atmosphere_t: f32,
+    pub playback_mode: PlaybackMode,
+    pub visualizer_mode: VisualizerMode,
+    pub marquee_enabled: bool,
+    pub marquee_speed_px_sec: f32,
+    pub chapters: Vec<Chapter>,
+    pub sponsors: Vec<SponsorSegment>,
+    pub peaks: Vec<f32>,
+    pub request_focus_stage: bool,
+    pub request_prev: bool,
+    pub request_next: bool,
+    pub request_morph: bool,
+    pub request_close_pip: bool,
+}
+
+/// Shared application services passed into the UI shell and PiP windows.
+pub struct ZefluxServices {
+    pub runtime: Arc<Runtime>,
+    pub store: Arc<ZefluxStore>,
+    pub auth: AuthManager,
+    pub yt: ZefluxYt,
+    pub media: Arc<MediaEngine>,
+    pub downloads: Arc<DownloadManager>,
+    pub shader_engine: Arc<LazyShaderEngine>,
+    pub thumbnails: Arc<ThumbnailCache>,
+    pub shared_bridge: Arc<RwLock<SharedPlaybackState>>,
+    pub app_start: Instant,
+}
+
+impl ZefluxServices {
+    pub fn new(runtime: Arc<Runtime>, store: Arc<ZefluxStore>, app_start: Instant) -> Arc<Self> {
+        let auth = AuthManager::new(Arc::clone(&store), KeychainStore::new());
+        let yt = ZefluxYt::with_auth(auth.clone());
+        let media = MediaEngine::new();
+        let downloads = Arc::new(DownloadManager::with_runtime(
+            Arc::clone(&store),
+            runtime.handle().clone(),
+        ));
+        // Zero-VRAM startup: Metal wgpu shader engine initializes strictly on first Audio Studio render!
+        let shader_engine = Arc::new(LazyShaderEngine::new());
+        let thumbnails = ThumbnailCache::with_runtime(runtime.handle().clone());
+        Arc::new(Self {
+            runtime,
+            store,
+            auth,
+            yt,
+            media,
+            downloads,
+            shader_engine,
+            thumbnails,
+            shared_bridge: Arc::new(RwLock::new(SharedPlaybackState::default())),
+            app_start,
+        })
+    }
+}
+
+/// Root GPUI view entity for the Zeflux desktop application.
+pub struct ZefluxAppShell {
+    pub services: Arc<ZefluxServices>,
+    pub focus_handle: FocusHandle,
+    pub search_focus: FocusHandle,
+    pub inline_input_focus: FocusHandle,
+    pub input_marked_range: Option<Range<usize>>,
+    pub input_select_all: bool,
+
+    // Navigation
+    pub route: ActiveRoute,
+    pub history_back: Vec<ActiveRoute>,
+    pub history_forward: Vec<ActiveRoute>,
+    pub library_tab: LibraryTab,
+    pub watch_filter: usize,
+    pub watch_hero_index: usize,
+    pub rail_collapsed: bool,
+
+    // Predictable Tri-Atmosphere ownership (`EditorialLight` / `ObsidianCinema` / `DarkGlass`)
+    pub preferred_atmosphere: Atmosphere,
+    pub stage_cinema_auto: bool,
+    pub atmosphere_t: f32,
+    pub atmosphere_target_t: f32,
+    pub atmosphere_anim_from: f32,
+    pub glass_t: f32,
+    pub glass_target_t: f32,
+    pub glass_anim_from: f32,
+    pub atmosphere_anim_start: Option<Instant>,
+    pub pointer_pos: Option<Point<Pixels>>,
+
+    // Precision 120Hz Apple ProMotion Liquid Spring + Film Optics animation state (#158)
+    pub rail_width_spring: SpringValue,
+    pub inspector_width_spring: SpringValue,
+    pub cmd_palette_spring: SpringValue,
+    pub modal_spring: SpringValue,
+    pub atmo_pill_spring: SpringValue,
+    pub stage_mode_spring: SpringValue,
+    pub stage_viz_spring: SpringValue,
+    pub inspector_tab_spring: SpringValue,
+    pub settings_tab_spring: SpringValue,
+    pub hero_aura_spring: SpringRgb,
+    pub hero_prev_backdrop: Option<Arc<RenderImage>>,
+    pub hero_transition_start: Option<Instant>,
+    pub hero_transition_dir: f32,
+    pub hero_dot_springs: [SpringValue; 5],
+    pub stage_morph_spring: SpringValue,
+    pub prev_shader_frame_slot: Option<Arc<RenderImage>>,
+    pub viz_fade_start: Option<Instant>,
+    pub pending_drop_images: Vec<Arc<RenderImage>>,
+    pub eq_display_gains: [SpringValue; 10],
+    pub preamp_display_spring: SpringValue,
+    pub play_press_spring: SpringValue,
+    pub route_enter_start: Option<Instant>,
+    pub aura_rgb_smooth: [f32; 3],
+    pub last_tick_at: Instant,
+
+    // Real live feeds from `zeflux-yt` + Infinite Scroll continuation tokens
+    pub watch_feed: FeedState,
+    pub watch_continuation: Option<String>,
+    pub watch_loading_more: bool,
+    pub listen_feed: FeedState,
+    pub listen_continuation: Option<String>,
+    pub listen_loading_more: bool,
+    pub inbox_continuation: Option<String>,
+    pub inbox_loading_more: bool,
+    pub cmd_continuation: Option<String>,
+    pub cmd_loading_more: bool,
+    pub channel_feed: FeedState,
+    pub channel_continuation: Option<String>,
+    pub channel_loading_more: bool,
+    pub channel_fetch_seq: u64,
+    pub rail_subs_expanded: bool,
+
+    // Local SQLite data (`zeflux-core::store`)
+    pub subscriptions: Vec<ChannelSubscription>,
+    pub playlists: Vec<Playlist>,
+    pub selected_playlist_id: Option<String>,
+    pub selected_playlist_items: Vec<MediaItem>,
+    pub history: Vec<HistoryEntry>,
+    pub custom_eq_presets: Vec<CustomEqPreset>,
+    pub downloads: Vec<DownloadRecord>,
+    pub local_items: Vec<MediaItem>,
+
+    // Active playback & zero-stale switching state
+    pub play_generation: u64,
+    pub current_item: Option<MediaItem>,
+    pub queue: Vec<MediaItem>,
+    pub queue_index: Option<usize>,
+    pub playback_mode: PlaybackMode,
+    pub visualizer_mode: VisualizerMode,
+    pub eco_policy: EcoRenderPolicy,
+    pub snapshot: PlayerSnapshot,
+    pub metrics: AudioMetrics,
+    pub cached_peaks: Vec<f32>,
+    pub lyrics: Vec<LyricLine>,
+    pub lyrics_offset_sec: f64,
+    pub lyrics_scroll_spring: SpringValue,
+    pub last_auto_scrolled_lyric: Option<usize>,
+    pub sponsors: Vec<SponsorSegment>,
+    pub sponsorblock_enabled: bool,
+    pub skipped_sponsor_uuids: HashSet<String>,
+    pub sponsor_toast: Option<SponsorToast>,
+    pub is_resolving_stream: bool,
+    pub playback_error: Option<String>,
+    pub playing_offline_file: bool,
+    pub status_notice: Option<(String, Instant)>,
+
+    // Zero-leak GPUI RenderImage slots
+    pub video_frame_slot: Option<Arc<RenderImage>>,
+    pub video_frame_gen: u64,
+    pub clear_video_slot_pending: bool,
+    pub shader_frame_slot: Option<Arc<RenderImage>>,
+    pub last_shader_render: Instant,
+    pub shader_start: Instant,
+    pub paused_since: Option<Instant>,
+    pub last_history_persist: Instant,
+    pub saved_peaks_for_id: Option<String>,
+
+    // Inspector (340px, 5 tabs)
+    pub inspector_open: bool,
+    pub inspector_tab: InspectorTab,
+    pub active_eq_band: Option<usize>,
+    pub eq_dragging: bool,
+    pub eq_preset_input_open: bool,
+    pub eq_preset_name_input: String,
+    pub new_playlist_input_open: bool,
+    pub new_playlist_name_input: String,
+
+    // Modals, Popovers & Interactions
+    pub command_palette_open: bool,
+    pub cmd_query: String,
+    pub cmd_selected: usize,
+    pub cmd_search_results: Vec<MediaItem>,
+    pub cmd_searching: bool,
+    pub cmd_music_only: bool,
+    pub cmd_search_seq: u64,
+    pub about_open: bool,
+    pub download_menu_item: Option<MediaItem>,
+    pub playlist_picker_item: Option<MediaItem>,
+    pub context_menu: Option<ContextMenuState>,
+
+    // Chrome hover, Split Dual-Island Playbar physics & scrubber state
+    pub window_controls_hovered: bool,
+    pub appbar_hovered: bool,
+    pub capsule_hovered: bool,
+    pub volume_hovered: bool,
+    pub volume_dragging: bool,
+    pub vinyl_angle_rad: f32,
+    pub vinyl_angular_vel: SpringValue,
+    pub last_pointer_activity: Instant,
+    pub cinema_hud_spring: SpringValue,
+    pub scrubber_hover_progress: Option<f32>,
+    pub scrubber_dragging: bool,
+    // Apple TV+ / IINA On-Video Hover Glass HUD Controls (#176)
+    pub video_hud_opacity: SpringValue,
+    pub video_hud_hovered: bool,
+    pub video_hud_menu: Option<VideoHudMenu>,
+    pub video_hud_ripple: Option<(VideoHudRippleKind, Instant)>,
+    pub video_captions_enabled: bool,
+    pub video_fill_mode: bool,
+    pub loop_current_track: bool,
+    pub video_quality_override: Option<VideoQuality>,
+    pub playback_speed: f32,
+    pub last_video_click: Option<(Instant, bool)>,
+    pub pip_window: Option<WindowHandle<PipWindow>>,
+    pub watch_scroll: ScrollHandle,
+    pub listen_scroll: ScrollHandle,
+    pub cmd_scroll: ScrollHandle,
+    pub inspector_scroll: ScrollHandle,
+    pub channel_scroll: ScrollHandle,
+
+    // Wave 2: AppSettings, Floating Settings Modal, Multi-Account Auth, Smart Inbox, Sync & Marquee
+    pub settings: AppSettings,
+    pub settings_open: bool,
+    pub settings_tab: SettingsTab,
+    pub accounts: Vec<AccountProfile>,
+    pub active_account: Option<AccountProfile>,
+    pub incognito_mode: bool,
+    pub account_popover_open: bool,
+    pub sign_in_modal_open: bool,
+    pub sign_in_busy: bool,
+    pub sign_in_error: Option<String>,
+    pub device_code_session: Option<DeviceCodeSession>,
+    pub device_code_status: Option<String>,
+    pub inbox_items: Vec<InboxItem>,
+    pub inbox_loading: bool,
+    pub watch_later_items: Vec<MediaItem>,
+    pub liked_music_items: Vec<MediaItem>,
+    pub remote_playlists: Vec<RemotePlaylist>,
+    pub liked_video_ids: HashSet<String>,
+    pub stage_title_hovered: bool,
+    pub capsule_title_hovered: bool,
+    pub track_marquee_epoch: Instant,
+    pub db_size_bytes: u64,
+    pub last_remote_progress_report: Instant,
+
+    // Startup benchmark & 0-FPS idle power gating
+    pub first_frame_logged: bool,
+    pub pre_mute_volume: f32,
+    pub window_is_active: bool,
+    pub tick_running: bool,
+}
+
+impl ZefluxAppShell {
+    pub fn new(services: Arc<ZefluxServices>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        macos_window::configure_frameless_macos_window(window);
+
+        let prefs = services.store.load_preferences().unwrap_or_default();
+        let settings = services.store.load_app_settings().unwrap_or_default();
+        services.auth.set_incognito(settings.incognito_mode);
+        let accounts = services.auth.list_accounts().unwrap_or_default();
+        let active_account = services.auth.active_account();
+        let incognito_mode = services.auth.is_incognito();
+        let db_size_bytes = services.store.db_size_bytes();
+        services.media.set_volume(prefs.volume);
+        services.media.set_dsp(prefs.dsp.clone());
+        services.media.set_ambient(prefs.ambient);
+
+        let subscriptions = services.store.list_subscriptions().unwrap_or_default();
+        let playlists = services.store.list_playlists().unwrap_or_default();
+        let selected_playlist_id = playlists.first().map(|p| p.id.clone());
+        let selected_playlist_items = selected_playlist_id
+            .as_deref()
+            .and_then(|id| services.store.list_playlist_items(id).ok())
+            .unwrap_or_default();
+        let history = services.store.list_history(50).unwrap_or_default();
+        let custom_eq_presets = services.store.list_custom_eq_presets().unwrap_or_default();
+        let downloads = services.downloads.list_jobs();
+
+        let snapshot = services.media.snapshot();
+        let metrics = services.media.latest_metrics();
+        let focus_handle = cx.focus_handle();
+        let search_focus = cx.focus_handle();
+        let inline_input_focus = cx.focus_handle();
+        focus_handle.focus(window);
+
+        let initial_t = prefs.atmosphere.target_t();
+        let initial_glass_t = prefs.atmosphere.glass_t();
+        let initial_atmo_slot = Self::atmosphere_slot(prefs.atmosphere);
+        let initial_viz_slot = Self::viz_slot(prefs.visualizer_mode);
+        let initial_rail_w = if prefs.rail_collapsed { 64.0 } else { 224.0 };
+        let initial_eq_gains = std::array::from_fn(|i| {
+            SpringValue::new(prefs.dsp.gains_db[i], SPRING_LIQUID)
+        });
+        let initial_preamp = SpringValue::new(prefs.dsp.preamp_db, SPRING_LIQUID);
+        let initial_hero_dots = std::array::from_fn(|i| {
+            SpringValue::new(if i == 0 { 18.0 } else { 5.0 }, SPRING_LIQUID)
+        });
+        let now = Instant::now();
+
+        let mut shell = Self {
+            services,
+            focus_handle,
+            search_focus,
+            inline_input_focus,
+            input_marked_range: None,
+            input_select_all: false,
+            route: ActiveRoute::Watch,
+            history_back: Vec::new(),
+            history_forward: Vec::new(),
+            library_tab: LibraryTab::History,
+            watch_filter: 0,
+            watch_hero_index: 0,
+            rail_collapsed: prefs.rail_collapsed,
+            preferred_atmosphere: prefs.atmosphere,
+            stage_cinema_auto: false,
+            atmosphere_t: initial_t,
+            atmosphere_target_t: initial_t,
+            atmosphere_anim_from: initial_t,
+            glass_t: initial_glass_t,
+            glass_target_t: initial_glass_t,
+            glass_anim_from: initial_glass_t,
+            atmosphere_anim_start: None,
+            pointer_pos: None,
+            rail_width_spring: SpringValue::new(initial_rail_w, SPRING_MORPH),
+            inspector_width_spring: SpringValue::new(0.0, SPRING_MORPH),
+            cmd_palette_spring: SpringValue::new(0.0, SPRING_SNAPPY),
+            modal_spring: SpringValue::new(0.0, SPRING_SNAPPY),
+            atmo_pill_spring: SpringValue::new(initial_atmo_slot, SPRING_LIQUID),
+            stage_mode_spring: SpringValue::new(0.0, SPRING_LIQUID),
+            stage_viz_spring: SpringValue::new(initial_viz_slot, SPRING_LIQUID),
+            inspector_tab_spring: SpringValue::new(0.0, SPRING_LIQUID),
+            settings_tab_spring: SpringValue::new(0.0, SPRING_LIQUID),
+            hero_aura_spring: SpringRgb::new([0.20, 0.24, 0.38], SPRING_INERTIA),
+            hero_prev_backdrop: None,
+            hero_transition_start: None,
+            hero_transition_dir: 1.0,
+            hero_dot_springs: initial_hero_dots,
+            stage_morph_spring: SpringValue::new(1.0, SPRING_LIQUID),
+            prev_shader_frame_slot: None,
+            viz_fade_start: None,
+            pending_drop_images: Vec::new(),
+            eq_display_gains: initial_eq_gains,
+            preamp_display_spring: initial_preamp,
+            play_press_spring: SpringValue::new(1.0, SPRING_SNAPPY),
+            route_enter_start: Some(now),
+            aura_rgb_smooth: [0.16, 0.14, 0.22],
+            last_tick_at: now,
+            watch_feed: FeedState::Loading,
+            watch_continuation: None,
+            watch_loading_more: false,
+            listen_feed: FeedState::Loading,
+            listen_continuation: None,
+            listen_loading_more: false,
+            inbox_continuation: None,
+            inbox_loading_more: false,
+            cmd_continuation: None,
+            cmd_loading_more: false,
+            channel_feed: FeedState::Loading,
+            channel_continuation: None,
+            channel_loading_more: false,
+            channel_fetch_seq: 0,
+            rail_subs_expanded: false,
+            subscriptions,
+            playlists,
+            selected_playlist_id,
+            selected_playlist_items,
+            history,
+            custom_eq_presets,
+            downloads,
+            local_items: Vec::new(),
+            play_generation: 0,
+            current_item: None,
+            queue: Vec::new(),
+            queue_index: None,
+            playback_mode: PlaybackMode::CinemaVideo,
+            visualizer_mode: prefs.visualizer_mode,
+            eco_policy: prefs.eco_policy,
+            snapshot,
+            metrics,
+            cached_peaks: Vec::new(),
+            lyrics: Vec::new(),
+            lyrics_offset_sec: 0.0,
+            lyrics_scroll_spring: SpringValue::new(0.0, SPRING_MORPH),
+            last_auto_scrolled_lyric: None,
+            sponsors: Vec::new(),
+            sponsorblock_enabled: prefs.sponsorblock_enabled,
+            skipped_sponsor_uuids: HashSet::new(),
+            sponsor_toast: None,
+            is_resolving_stream: false,
+            playback_error: None,
+            playing_offline_file: false,
+            status_notice: None,
+            video_frame_slot: None,
+            video_frame_gen: 0,
+            clear_video_slot_pending: false,
+            shader_frame_slot: None,
+            last_shader_render: now,
+            shader_start: now,
+            paused_since: Some(now),
+            last_history_persist: now,
+            saved_peaks_for_id: None,
+            inspector_open: false,
+            inspector_tab: InspectorTab::Queue,
+            active_eq_band: None,
+            eq_dragging: false,
+            eq_preset_input_open: false,
+            eq_preset_name_input: String::new(),
+            new_playlist_input_open: false,
+            new_playlist_name_input: String::new(),
+            command_palette_open: false,
+            cmd_query: String::new(),
+            cmd_selected: 0,
+            cmd_search_results: Vec::new(),
+            cmd_searching: false,
+            cmd_music_only: false,
+            cmd_search_seq: 0,
+            about_open: false,
+            download_menu_item: None,
+            playlist_picker_item: None,
+            context_menu: None,
+            window_controls_hovered: false,
+            appbar_hovered: false,
+            capsule_hovered: false,
+            volume_hovered: false,
+            volume_dragging: false,
+            vinyl_angle_rad: 0.0,
+            vinyl_angular_vel: SpringValue::new(0.0, SPRING_INERTIA),
+            last_pointer_activity: now,
+            cinema_hud_spring: SpringValue::new(1.0, SPRING_LIQUID),
+            scrubber_hover_progress: None,
+            scrubber_dragging: false,
+            video_hud_opacity: SpringValue::new(0.0, SPRING_LIQUID),
+            video_hud_hovered: false,
+            video_hud_menu: None,
+            video_hud_ripple: None,
+            video_captions_enabled: false,
+            video_fill_mode: false,
+            loop_current_track: false,
+            video_quality_override: None,
+            playback_speed: 1.0,
+            last_video_click: None,
+            pip_window: None,
+            watch_scroll: ScrollHandle::new(),
+            listen_scroll: ScrollHandle::new(),
+            cmd_scroll: ScrollHandle::new(),
+            inspector_scroll: ScrollHandle::new(),
+            channel_scroll: ScrollHandle::new(),
+            settings,
+            settings_open: false,
+            settings_tab: SettingsTab::Appearance,
+            accounts,
+            active_account,
+            incognito_mode,
+            account_popover_open: false,
+            sign_in_modal_open: false,
+            sign_in_busy: false,
+            sign_in_error: None,
+            device_code_session: None,
+            device_code_status: None,
+            inbox_items: Vec::new(),
+            inbox_loading: false,
+            watch_later_items: Vec::new(),
+            liked_music_items: Vec::new(),
+            remote_playlists: Vec::new(),
+            liked_video_ids: HashSet::new(),
+            stage_title_hovered: false,
+            capsule_title_hovered: false,
+            track_marquee_epoch: now,
+            db_size_bytes,
+            last_remote_progress_report: now,
+            first_frame_logged: false,
+            pre_mute_volume: prefs.volume.max(0.5),
+            window_is_active: true,
+            tick_running: false,
+        };
+
+        // Zero-CPU event-driven listener: instantly repaints GPUI (<16ms) whenever ANY background
+        // thumbnail or channel avatar finishes decoding — zero clicks required, 0 FPS when idle (#159).
+        {
+            let thumbs = Arc::clone(&shell.services.thumbnails);
+            cx.spawn(async move |this, cx| {
+                let mut seen = thumbs.ready_epoch();
+                loop {
+                    thumbs.wait_for_ready(&mut seen).await;
+                    if this.update(cx, |_, cx| cx.notify()).is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+
+        // Sort subscriptions activity-first (unread + recently watched + guide order) & warm avatars
+        shell.sort_subscriptions_by_activity();
+        shell.prefetch_subscription_avatars(cx);
+        // Pin & prefetch thumbnails for SQLite Continue Watching / History cards + active avatar
+        shell.prefetch_pinned_thumbnails(cx);
+
+        // Kick off live YouTube Watch + YouTube Music Listen fetches asynchronously
+        shell.refresh_watch_feed(cx);
+        shell.refresh_listen_feed(cx);
+        if shell.active_account.is_some() && !shell.incognito_mode {
+            // Fast standalone subscription sync so real circular channel avatars load immediately
+            // (and backfill any legacy SQLite subscription rows missing `avatar_url`).
+            shell.refresh_account_subscriptions(cx);
+            shell.refresh_subscription_inbox(cx);
+            shell.refresh_account_library(cx);
+        }
+        shell.ensure_tick_loop(cx);
+        shell
+    }
+
+    pub fn atmosphere_slot(a: Atmosphere) -> f32 {
+        match a {
+            Atmosphere::EditorialLight => 0.0,
+            Atmosphere::ObsidianCinema => 1.0,
+            Atmosphere::DarkGlass => 2.0,
+        }
+    }
+
+    pub fn viz_slot(mode: VisualizerMode) -> f32 {
+        match mode {
+            VisualizerMode::Orb => 0.0,
+            VisualizerMode::Silk => 1.0,
+            VisualizerMode::Aurora => 2.0,
+            VisualizerMode::Pulse => 3.0,
+            VisualizerMode::Lyrics => 4.0,
+        }
+    }
+
+    pub fn inspector_tab_slot(tab: InspectorTab) -> f32 {
+        match tab {
+            InspectorTab::Queue => 0.0,
+            InspectorTab::Lyrics => 1.0,
+            InspectorTab::Chapters => 2.0,
+            InspectorTab::Eq => 3.0,
+            InspectorTab::Ambient => 4.0,
+        }
+    }
+
+    pub fn settings_tab_slot(tab: SettingsTab) -> f32 {
+        match tab {
+            SettingsTab::Appearance => 0.0,
+            SettingsTab::Playback => 1.0,
+            SettingsTab::Downloads => 2.0,
+            SettingsTab::Accounts => 3.0,
+            SettingsTab::Shortcuts => 4.0,
+        }
+    }
+
+    pub fn select_inspector_tab(&mut self, tab: InspectorTab, cx: &mut Context<Self>) {
+        self.inspector_tab = tab;
+        self.inspector_tab_spring
+            .set_target(Self::inspector_tab_slot(tab));
+        self.ensure_tick_loop(cx);
+        cx.notify();
+    }
+
+    pub fn select_settings_tab(&mut self, tab: SettingsTab, cx: &mut Context<Self>) {
+        self.settings_tab = tab;
+        self.settings_tab_spring
+            .set_target(Self::settings_tab_slot(tab));
+        if tab == SettingsTab::Downloads {
+            self.db_size_bytes = self.services.store.db_size_bytes();
+        }
+        self.ensure_tick_loop(cx);
+        cx.notify();
+    }
+
+    /// Select a featured Watch Cinema Hero pick with smooth 320ms optical crossfade,
+    /// directional parallax settle, spring-animated dot widths, and smooth RGB aura morph (#158).
+    pub fn select_watch_hero(
+        &mut self,
+        next_idx: usize,
+        dir: f32,
+        prev_backdrop: Option<Arc<RenderImage>>,
+        cx: &mut Context<Self>,
+    ) {
+        // `prev_backdrop` is borrowed from `ThumbnailCache`, which owns its GPU atlas lifecycle
+        // and evicts it via `drain_evicted()`. Simply swap the Arc without dropping from atlas!
+        self.hero_prev_backdrop = prev_backdrop;
+        self.watch_hero_index = next_idx;
+        self.hero_transition_start = Some(Instant::now());
+        self.hero_transition_dir = dir;
+        for (i, dot) in self.hero_dot_springs.iter_mut().enumerate() {
+            dot.set_target(if i == (next_idx % 5) { 18.0 } else { 5.0 });
+        }
+        if let Some(rgb) = self.current_watch_hero_dominant_rgb() {
+            self.hero_aura_spring.set_target(rgb);
+        }
+        self.ensure_tick_loop(cx);
+        cx.notify();
+    }
+
+    /// Trigger spring-damped micro-press depression on the centerpiece Play/Pause button (`0.93 -> 1.0`).
+    pub fn press_play_button(&mut self, pressed: bool, cx: &mut Context<Self>) {
+        self.play_press_spring
+            .set_target(if pressed { 0.93 } else { 1.0 });
+        self.ensure_tick_loop(cx);
+        cx.notify();
+    }
+
+    /// Normalize protocol-relative (`//yt3.ggpht.com/...`) or `http://` URLs to `https://`.
+    pub fn normalize_https_url(url: Option<&str>) -> Option<String> {
+        let trimmed = url?.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if trimmed.starts_with("//") {
+            Some(format!("https:{trimmed}"))
+        } else if let Some(rest) = trimmed.strip_prefix("http://") {
+            Some(format!("https://{rest}"))
+        } else {
+            Some(trimmed.to_string())
+        }
+    }
+
+    /// Sort subscriptions activity-first:
+    /// 1) `unread == true` (new uploads / live from YouTube `/guide`),
+    /// 2) channels recently watched in local History (by most recent `played_at`),
+    /// 3) YouTube activity order (`subscribed_at` descending),
+    /// 4) alphabetical tiebreaker.
+    pub fn sort_subscriptions_by_activity(&mut self) {
+        let mut recent_by_id: std::collections::HashMap<String, i64> =
+            std::collections::HashMap::new();
+        let mut recent_by_name: std::collections::HashMap<String, i64> =
+            std::collections::HashMap::new();
+        for h in &self.history {
+            if let Some(ref cid) = h.item.channel_id {
+                if !cid.is_empty() {
+                    recent_by_id
+                        .entry(cid.clone())
+                        .and_modify(|t| *t = (*t).max(h.played_at))
+                        .or_insert(h.played_at);
+                }
+            }
+            let cname = h.item.channel.trim().to_lowercase();
+            if !cname.is_empty() {
+                recent_by_name
+                    .entry(cname)
+                    .and_modify(|t| *t = (*t).max(h.played_at))
+                    .or_insert(h.played_at);
+            }
+        }
+        for sub in &mut self.subscriptions {
+            sub.avatar_url = Self::normalize_https_url(sub.avatar_url.as_deref());
+        }
+        self.subscriptions.sort_by(|a, b| {
+            let a_recent = recent_by_id
+                .get(&a.channel_id)
+                .copied()
+                .or_else(|| recent_by_name.get(&a.name.trim().to_lowercase()).copied())
+                .unwrap_or(0);
+            let b_recent = recent_by_id
+                .get(&b.channel_id)
+                .copied()
+                .or_else(|| recent_by_name.get(&b.name.trim().to_lowercase()).copied())
+                .unwrap_or(0);
+            b.unread
+                .cmp(&a.unread)
+                .then_with(|| (b_recent > 0).cmp(&(a_recent > 0)))
+                .then_with(|| b_recent.cmp(&a_recent))
+                .then_with(|| b.subscribed_at.cmp(&a.subscribed_at))
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
+    }
+
+    /// Prefetch circular avatars into the isolated `256`-entry tiny-avatar LRU (`~1.9 MB` RAM)
+    /// so Rail & Library subscription rows appear immediately without clicking or thrashing (#159, #182).
+    pub fn prefetch_subscription_avatars(&mut self, _cx: &mut Context<Self>) {
+        let limit = if self.rail_subs_expanded { 128 } else { 16 };
+        let urls: Vec<String> = self
+            .subscriptions
+            .iter()
+            .take(limit)
+            .filter_map(|s| Self::normalize_https_url(s.avatar_url.as_deref()))
+            .collect();
+        for url in urls {
+            self.services.thumbnails.request_avatar_load(&url);
+        }
+    }
+
+    /// Resolve the best available circular channel avatar URL for any `MediaItem` (`#165`):
+    /// uses `item.channel_avatar_url` first, falling back to a matching local subscription's avatar.
+    pub fn channel_avatar_for_item(&self, item: &MediaItem) -> Option<String> {
+        if let Some(url) = Self::normalize_https_url(item.channel_avatar_url.as_deref()) {
+            return Some(url);
+        }
+        self.subscriptions
+            .iter()
+            .find(|s| {
+                item.channel_id
+                    .as_deref()
+                    .is_some_and(|cid| !cid.is_empty() && s.channel_id == cid)
+                    || (!item.channel.is_empty() && s.name.eq_ignore_ascii_case(&item.channel))
+            })
+            .and_then(|s| Self::normalize_https_url(s.avatar_url.as_deref()))
+    }
+
+    /// Standalone fast YouTube subscription sync so Rail circular avatars arrive immediately
+    /// on startup (and backfill any legacy SQLite rows whose `avatar_url` was `None`) (#159).
+    pub fn refresh_account_subscriptions(&mut self, cx: &mut Context<Self>) {
+        if self.active_account.is_none() || self.incognito_mode {
+            return;
+        }
+        let yt = self.services.yt.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.services.runtime.spawn(async move {
+            let subs = yt.fetch_account_subscriptions().await.unwrap_or_default();
+            let _ = tx.send(subs);
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(subs) = rx.await {
+                if subs.is_empty() {
+                    return;
+                }
+                let _ = this.update(cx, |shell, cx| {
+                    for s in subs {
+                        let _ = shell.services.store.upsert_subscription(&s);
+                    }
+                    shell.subscriptions =
+                        shell.services.store.list_subscriptions().unwrap_or_default();
+                    shell.sort_subscriptions_by_activity();
+                    shell.prefetch_subscription_avatars(cx);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn toggle_rail_subs_expanded(&mut self, cx: &mut Context<Self>) {
+        self.rail_subs_expanded = !self.rail_subs_expanded;
+        self.prefetch_subscription_avatars(cx);
+        cx.notify();
+    }
+
+    /// Open a dedicated Editorial Channel Page (`ActiveRoute::Channel`) and fetch its live videos.
+    pub fn open_channel(&mut self, mut channel: ChannelSubscription, cx: &mut Context<Self>) {
+        channel.avatar_url = Self::normalize_https_url(channel.avatar_url.as_deref());
+        if let Some(ref av) = channel.avatar_url {
+            self.services.thumbnails.request_avatar_load(av);
+        }
+        // Clear unread badge on visit
+        if let Some(existing) = self
+            .subscriptions
+            .iter_mut()
+            .find(|s| !channel.channel_id.is_empty() && s.channel_id == channel.channel_id)
+        {
+            existing.unread = false;
+        }
+        self.channel_scroll.set_offset(point(px(0.0), px(0.0)));
+        self.navigate(ActiveRoute::Channel(channel.clone()), cx);
+        self.refresh_channel_feed(channel, cx);
+    }
+
+    /// Open the Editorial Channel Page for any `MediaItem` (matching subscribed metadata if known).
+    pub fn open_channel_for_item(&mut self, item: &MediaItem, cx: &mut Context<Self>) {
+        let item_avatar = Self::normalize_https_url(item.channel_avatar_url.as_deref());
+        let matched = self.subscriptions.iter().find(|s| {
+            item.channel_id
+                .as_deref()
+                .is_some_and(|cid| !cid.is_empty() && s.channel_id == cid)
+                || s.name.eq_ignore_ascii_case(&item.channel)
+        });
+        let sub = if let Some(existing) = matched {
+            let mut s = existing.clone();
+            if s.avatar_url.is_none() {
+                s.avatar_url = item_avatar;
+            }
+            s
+        } else {
+            ChannelSubscription {
+                channel_id: item.channel_id.clone().unwrap_or_default(),
+                name: item.channel.clone(),
+                handle: None,
+                avatar_url: item_avatar,
+                subscribed_at: 0,
+                unread: false,
+            }
+        };
+        self.open_channel(sub, cx);
+    }
+
+    /// Fetch the first page of videos for `channel` via `yt.fetch_channel_videos_paged(...)`.
+    pub fn refresh_channel_feed(&mut self, channel: ChannelSubscription, cx: &mut Context<Self>) {
+        self.channel_fetch_seq = self.channel_fetch_seq.wrapping_add(1);
+        let seq = self.channel_fetch_seq;
+        self.channel_feed = FeedState::Loading;
+        self.channel_continuation = None;
+        self.channel_loading_more = false;
+        cx.notify();
+
+        let yt = self.services.yt.clone();
+        let cid = channel.channel_id.clone();
+        let cname = channel.name.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.services.runtime.spawn(async move {
+            let res = yt.fetch_channel_videos_paged(&cid, &cname, None).await;
+            let _ = tx.send(res);
+        });
+
+        cx.spawn(async move |this, cx| {
+            if let Ok(result) = rx.await {
+                let _ = this.update(cx, |shell, cx| {
+                    if shell.channel_fetch_seq != seq {
+                        return;
+                    }
+                    match result {
+                        Ok(page) => {
+                            let items = page.items;
+                            let urls: Vec<String> = items
+                                .iter()
+                                .filter_map(Self::effective_thumbnail_url)
+                                .take(16)
+                                .collect();
+                            shell.channel_feed = FeedState::Loaded(items);
+                            shell.channel_continuation = page.continuation;
+                            for url in urls {
+                                shell.ensure_thumbnail(&url, cx);
+                            }
+                        }
+                        Err(err) => {
+                            shell.channel_feed = FeedState::Error(err.to_string());
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Infinite Scroll continuation for the active Editorial Channel Page.
+    pub fn load_more_channel_feed(&mut self, cx: &mut Context<Self>) {
+        if self.channel_loading_more {
+            return;
+        }
+        let ActiveRoute::Channel(ref ch) = self.route else {
+            return;
+        };
+        let Some(token) = self.channel_continuation.clone() else {
+            return;
+        };
+        let seq = self.channel_fetch_seq;
+        let cid = ch.channel_id.clone();
+        let cname = ch.name.clone();
+        self.channel_loading_more = true;
+        cx.notify();
+
+        let yt = self.services.yt.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.services.runtime.spawn(async move {
+            let res = yt.fetch_channel_videos_paged(&cid, &cname, Some(&token)).await;
+            let _ = tx.send(res);
+        });
+
+        cx.spawn(async move |this, cx| {
+            if let Ok(result) = rx.await {
+                let _ = this.update(cx, |shell, cx| {
+                    if shell.channel_fetch_seq != seq {
+                        return;
+                    }
+                    shell.channel_loading_more = false;
+                    if let Ok(page) = result {
+                        let mut new_urls = Vec::new();
+                        if let FeedState::Loaded(ref mut existing) = shell.channel_feed {
+                            let mut seen: HashSet<String> =
+                                existing.iter().map(|i| i.id.clone()).collect();
+                            for item in page.items {
+                                if seen.insert(item.id.clone()) {
+                                    if let Some(u) = Self::effective_thumbnail_url(&item) {
+                                        if new_urls.len() < 12 {
+                                            new_urls.push(u);
+                                        }
+                                    }
+                                    existing.push(item);
+                                }
+                            }
+                        }
+                        shell.channel_continuation = page.continuation;
+                        for u in new_urls {
+                            shell.ensure_thumbnail(&u, cx);
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Resolve a reliable thumbnail URL for any `MediaItem`, falling back cleanly to YouTube's
+    /// guaranteed `mqdefault.jpg` (`320×180` exact 16:9) if an older SQLite row had a blank URL.
+    pub fn effective_thumbnail_url(item: &MediaItem) -> Option<String> {
+        if let Some(ref url) = item.thumbnail_url {
+            let trimmed = url.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+        item.source
+            .youtube_id()
+            .map(|vid| format!("https://i.ytimg.com/vi/{vid}/mqdefault.jpg"))
+    }
+
+    /// Pin and warm thumbnails for visible Continue Watching cards, current playing track, and
+    /// active account avatar so LRU feed/scroll churn can never leave them blank (#126).
+    pub fn prefetch_pinned_thumbnails(&mut self, cx: &mut Context<Self>) {
+        let mut pinned: Vec<String> = Vec::new();
+        for h in self
+            .history
+            .iter()
+            .filter(|h| !h.item.is_music && h.position_sec > 2.0)
+            .take(4)
+        {
+            if let Some(url) = Self::effective_thumbnail_url(&h.item) {
+                pinned.push(url);
+            }
+        }
+        if let Some(cur_url) = self
+            .current_item
+            .as_ref()
+            .and_then(Self::effective_thumbnail_url)
+        {
+            pinned.push(cur_url);
+        }
+        if let Some(avatar) = self
+            .active_account
+            .as_ref()
+            .and_then(|a| a.avatar_url.clone())
+            .filter(|u| !u.trim().is_empty())
+        {
+            pinned.push(avatar);
+        }
+        self.services.thumbnails.set_pinned(pinned.clone());
+        for url in pinned {
+            self.ensure_thumbnail(&url, cx);
+        }
+        // Also warm additional recent history thumbnails without pinning them
+        let extra: Vec<String> = self
+            .history
+            .iter()
+            .take(8)
+            .filter_map(|h| Self::effective_thumbnail_url(&h.item))
+            .collect();
+        for url in extra {
+            self.ensure_thumbnail(&url, cx);
+        }
+    }
+
+    /// Active localized UI strings table (`English` or `Tiếng Việt`).
+    pub fn strings(&self) -> UiStrings {
+        strings(self.settings.language)
+    }
+
+    /// Whether the Editorial Pause-Glide Marquee should animate right now.
+    pub fn should_animate_marquee(&self, hovered: bool) -> bool {
+        self.settings.marquee_enabled
+            && !hovered
+            && self.window_is_active
+            && self.eco_policy != EcoRenderPolicy::Suspended0Fps
+            && self.current_item.is_some()
+    }
+
+    /// Elapsed seconds on the active track's marquee timeline.
+    pub fn marquee_elapsed_sec(&self) -> f32 {
+        self.track_marquee_epoch.elapsed().as_secs_f32()
+    }
+
+    /// Continuous Tri-Atmosphere interpolated palette (`EditorialLight` / `ObsidianCinema` / `DarkGlass`).
+    pub fn palette(&self) -> ZefluxPalette {
+        resolve_palette(self.atmosphere_t, self.glass_t)
+    }
+
+    /// Sample the decoded dominant ambient RGB of the active Watch Cinema Hero film (if cached).
+    pub fn current_watch_hero_dominant_rgb(&self) -> Option<[f32; 3]> {
+        if let FeedState::Loaded(ref items) = self.watch_feed {
+            let filtered: Vec<&MediaItem> = items
+                .iter()
+                .filter(|item| match self.watch_filter {
+                    1 => item.is_music,
+                    2 => item.is_live,
+                    3 => item.duration_sec >= 600.0,
+                    _ => true,
+                })
+                .collect();
+            if !filtered.is_empty() {
+                let featured_count = filtered.len().min(5);
+                let idx = self.watch_hero_index % featured_count;
+                if let Some(url) = Self::effective_thumbnail_url(filtered[idx]) {
+                    return self.services.thumbnails.get_dominant_rgb(&url);
+                }
+            }
+        }
+        None
+    }
+
+    /// Dominant ambient RGB driving the 4-layer Cinematic Lighting & Glass Specular rims:
+    /// dynamically tracks the spring-smoothed Watch Cinema Hero film on Watch Home (gliding
+    /// smoothly across the 5-Pick Switcher!), and tracks the active playing video/track aura elsewhere.
+    pub fn active_lighting_aura_rgb(&self) -> [f32; 3] {
+        if self.route == ActiveRoute::Watch && self.watch_filter != 4 {
+            return self.hero_aura_spring.value();
+        }
+        self.aura_rgb_smooth
+    }
+
+    /// The authoritative target atmosphere taking user preference & transient Cinema Stage into account.
+    ///
+    /// - If user explicitly chose `ObsidianCinema` or `DarkGlass`: EVERY route honors that atmosphere!
+    /// - If user chose `EditorialLight`: browsing routes (`Watch`/`Listen`/`Library`/`Channel`) stay in
+    ///   `EditorialLight`, while Cinema Video Stage temporarily morphs into `ObsidianCinema`
+    ///   (when `auto_cinema_on_video` is on).
+    pub fn effective_atmosphere(&self) -> Atmosphere {
+        match self.preferred_atmosphere {
+            Atmosphere::ObsidianCinema => Atmosphere::ObsidianCinema,
+            Atmosphere::DarkGlass => Atmosphere::DarkGlass,
+            Atmosphere::EditorialLight => {
+                if self.settings.auto_cinema_on_video
+                    && self.route == ActiveRoute::Stage
+                    && self.playback_mode == PlaybackMode::CinemaVideo
+                    && self.stage_cinema_auto
+                {
+                    Atmosphere::ObsidianCinema
+                } else {
+                    Atmosphere::EditorialLight
+                }
+            }
+        }
+    }
+
+    pub fn is_text_input_active(&self) -> bool {
+        self.command_palette_open || self.eq_preset_input_open || self.new_playlist_input_open
+    }
+
+    pub fn is_any_text_focused(&self, window: &Window) -> bool {
+        self.is_text_input_active()
+            || self.search_focus.is_focused(window)
+            || self.inline_input_focus.is_focused(window)
+    }
+
+    pub fn active_downloads_count(&self) -> usize {
+        self.downloads.iter().filter(|d| d.status.is_active()).count()
+    }
+
+    /// Smooth `220ms` optical entrance progress (`0.0 -> 1.0`) for view transitions.
+    pub fn route_enter_progress(&self) -> f32 {
+        let Some(start) = self.route_enter_start else {
+            return 1.0;
+        };
+        let raw = (start.elapsed().as_secs_f32() / 0.22).clamp(0.0, 1.0);
+        ease_out_cubic(raw)
+    }
+
+    /// Elapsed milliseconds since route entrance (for crisp `< 360ms` staggered card reveals).
+    pub fn route_enter_elapsed_ms(&self) -> f32 {
+        self.route_enter_start
+            .map(|s| s.elapsed().as_secs_f32() * 1000.0)
+            .unwrap_or(1000.0)
+    }
+
+    /// Smooth blinking caret opacity (`0.0..=1.0`) for focused text inputs.
+    pub fn caret_opacity(&self) -> f32 {
+        let phase = self.shader_start.elapsed().as_secs_f32() * std::f32::consts::TAU * 1.1;
+        if phase.cos() >= -0.15 {
+            1.0
+        } else {
+            0.12
+        }
+    }
+
+    pub fn set_notice(&mut self, msg: impl Into<String>, cx: &mut Context<Self>) {
+        self.status_notice = Some((msg.into(), Instant::now()));
+        cx.notify();
+    }
+
+    pub fn save_preferences(&self) {
+        let prefs = UserPreferences {
+            atmosphere: self.preferred_atmosphere,
+            visualizer_mode: self.visualizer_mode,
+            eco_policy: self.eco_policy,
+            volume: self.snapshot.volume,
+            sponsorblock_enabled: self.sponsorblock_enabled,
+            rail_collapsed: self.rail_collapsed,
+            dsp: self.snapshot.dsp.clone(),
+            ambient: self.snapshot.ambient,
+        };
+        let _ = self.services.store.save_preferences(&prefs);
+    }
+
+    // -------------------------------------------------------------------------
+    // Navigation, Dual-Atmosphere Optics & Spring Transitions
+    // -------------------------------------------------------------------------
+
+    fn sync_atmosphere_target(&mut self, cx: &mut Context<Self>) {
+        let eff = self.effective_atmosphere();
+        let target_t = eff.target_t();
+        let target_glass = eff.glass_t();
+        self.atmo_pill_spring.set_target(Self::atmosphere_slot(eff));
+        if (self.atmosphere_target_t - target_t).abs() > 0.001
+            || (self.glass_target_t - target_glass).abs() > 0.001
+        {
+            self.atmosphere_target_t = target_t;
+            self.atmosphere_anim_from = self.atmosphere_t;
+            self.glass_target_t = target_glass;
+            self.glass_anim_from = self.glass_t;
+            self.atmosphere_anim_start = Some(Instant::now());
+            if target_glass <= 0.01 {
+                self.pointer_pos = None;
+            }
+            self.ensure_tick_loop(cx);
+            cx.notify();
+        }
+    }
+
+    pub fn navigate(&mut self, target: ActiveRoute, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        self.account_popover_open = false;
+        self.video_hud_menu = None;
+        if self.route != target {
+            self.history_back.push(self.route.clone());
+            if self.history_back.len() > 32 {
+                self.history_back.remove(0);
+            }
+            self.history_forward.clear();
+            self.route = target.clone();
+            self.route_enter_start = Some(Instant::now());
+        }
+        if target == ActiveRoute::Watch {
+            self.prefetch_pinned_thumbnails(cx);
+        }
+        if target == ActiveRoute::Library {
+            self.reload_library_data();
+            self.prefetch_subscription_avatars(cx);
+        }
+        if target == ActiveRoute::Listen {
+            if let FeedState::Loaded(ref items) = self.listen_feed {
+                let urls: Vec<String> = items
+                    .iter()
+                    .filter_map(Self::effective_thumbnail_url)
+                    .take(16)
+                    .collect();
+                for url in urls {
+                    self.ensure_thumbnail(&url, cx);
+                }
+            }
+        }
+        if target != ActiveRoute::Stage {
+            self.stage_cinema_auto = false;
+        }
+        self.sync_atmosphere_target(cx);
+        cx.notify();
+    }
+
+    pub fn navigate_back(&mut self, cx: &mut Context<Self>) {
+        if let Some(prev) = self.history_back.pop() {
+            self.history_forward.push(self.route.clone());
+            let reload_ch = match &prev {
+                ActiveRoute::Channel(ch) => Some(ch.clone()),
+                _ => None,
+            };
+            self.route = prev.clone();
+            self.route_enter_start = Some(Instant::now());
+            if prev != ActiveRoute::Stage {
+                self.stage_cinema_auto = false;
+            }
+            if let Some(ch) = reload_ch {
+                self.refresh_channel_feed(ch, cx);
+            }
+            self.sync_atmosphere_target(cx);
+            cx.notify();
+        }
+    }
+
+    pub fn navigate_forward(&mut self, cx: &mut Context<Self>) {
+        if let Some(next) = self.history_forward.pop() {
+            self.history_back.push(self.route.clone());
+            let reload_ch = match &next {
+                ActiveRoute::Channel(ch) => Some(ch.clone()),
+                _ => None,
+            };
+            self.route = next.clone();
+            self.route_enter_start = Some(Instant::now());
+            if next != ActiveRoute::Stage {
+                self.stage_cinema_auto = false;
+            }
+            if let Some(ch) = reload_ch {
+                self.refresh_channel_feed(ch, cx);
+            }
+            self.sync_atmosphere_target(cx);
+            cx.notify();
+        }
+    }
+
+    /// Explicit user atmosphere selection (App Bar switch or `L` hotkey).
+    /// Persists immediately and applies cleanly across all routes.
+    pub fn set_user_atmosphere(&mut self, target: Atmosphere, cx: &mut Context<Self>) {
+        self.preferred_atmosphere = target;
+        self.stage_cinema_auto = false;
+        self.save_preferences();
+        self.sync_atmosphere_target(cx);
+        cx.notify();
+    }
+
+    pub fn toggle_atmosphere(&mut self, cx: &mut Context<Self>) {
+        let next = self.effective_atmosphere().toggle();
+        self.set_user_atmosphere(next, cx);
+    }
+
+    pub fn toggle_rail(&mut self, cx: &mut Context<Self>) {
+        self.rail_collapsed = !self.rail_collapsed;
+        self.rail_width_spring
+            .set_target(if self.rail_collapsed { 64.0 } else { 224.0 });
+        self.save_preferences();
+        cx.notify();
+    }
+
+    pub fn toggle_inspector(&mut self, cx: &mut Context<Self>) {
+        self.inspector_open = !self.inspector_open;
+        self.inspector_width_spring
+            .set_target(if self.inspector_open { 340.0 } else { 0.0 });
+        cx.notify();
+    }
+
+    pub fn cycle_eco_policy(&mut self, cx: &mut Context<Self>) {
+        self.eco_policy = self.eco_policy.cycle_active();
+        self.save_preferences();
+        cx.notify();
+    }
+
+    pub fn open_download_picker(&mut self, item: MediaItem, cx: &mut Context<Self>) {
+        self.download_menu_item = Some(item);
+        self.modal_spring.snap(0.0);
+        self.modal_spring.set_target(1.0);
+        cx.notify();
+    }
+
+    pub fn open_playlist_picker(&mut self, item: MediaItem, cx: &mut Context<Self>) {
+        self.playlist_picker_item = Some(item);
+        self.modal_spring.snap(0.0);
+        self.modal_spring.set_target(1.0);
+        cx.notify();
+    }
+
+    pub fn open_about_modal(&mut self, cx: &mut Context<Self>) {
+        self.about_open = true;
+        self.settings_open = false;
+        self.sign_in_modal_open = false;
+        self.account_popover_open = false;
+        self.command_palette_open = false;
+        self.modal_spring.snap(0.0);
+        self.modal_spring.set_target(1.0);
+        cx.notify();
+    }
+
+    pub fn open_settings_modal(&mut self, tab: Option<SettingsTab>, cx: &mut Context<Self>) {
+        if let Some(t) = tab {
+            self.settings_tab = t;
+            self.settings_tab_spring.snap(Self::settings_tab_slot(t));
+        } else {
+            self.settings_tab_spring
+                .snap(Self::settings_tab_slot(self.settings_tab));
+        }
+        self.db_size_bytes = self.services.store.db_size_bytes();
+        self.accounts = self.services.auth.list_accounts().unwrap_or_default();
+        self.active_account = self.services.auth.active_account();
+        self.settings_open = true;
+        self.about_open = false;
+        self.sign_in_modal_open = false;
+        self.account_popover_open = false;
+        self.command_palette_open = false;
+        self.modal_spring.snap(0.0);
+        self.modal_spring.set_target(1.0);
+        cx.notify();
+    }
+
+    pub fn open_sign_in_modal(&mut self, cx: &mut Context<Self>) {
+        self.sign_in_modal_open = true;
+        self.sign_in_error = None;
+        self.account_popover_open = false;
+        self.settings_open = false;
+        self.about_open = false;
+        self.command_palette_open = false;
+        self.modal_spring.snap(0.0);
+        self.modal_spring.set_target(1.0);
+        cx.notify();
+    }
+
+    pub fn toggle_account_popover(&mut self, cx: &mut Context<Self>) {
+        self.account_popover_open = !self.account_popover_open;
+        if self.account_popover_open {
+            self.accounts = self.services.auth.list_accounts().unwrap_or_default();
+            self.active_account = self.services.auth.active_account();
+        }
+        cx.notify();
+    }
+
+    pub fn save_app_settings(&mut self, cx: &mut Context<Self>) {
+        let _ = self.services.store.save_app_settings(&self.settings);
+        self.services.auth.set_incognito(self.settings.incognito_mode);
+        self.incognito_mode = self.settings.incognito_mode;
+        self.sync_atmosphere_target(cx);
+        self.sync_shared_bridge();
+        cx.notify();
+    }
+
+    pub fn set_language(&mut self, lang: AppLanguage, cx: &mut Context<Self>) {
+        self.settings.language = lang;
+        self.save_app_settings(cx);
+    }
+
+    pub fn set_video_quality(&mut self, q: VideoQuality, cx: &mut Context<Self>) {
+        self.settings.preferred_video_quality = q;
+        self.save_app_settings(cx);
+    }
+
+    pub fn toggle_sponsorblock_category(&mut self, cat: SponsorCategory, cx: &mut Context<Self>) {
+        if let Some(pos) = self
+            .settings
+            .sponsorblock_categories
+            .iter()
+            .position(|c| *c == cat)
+        {
+            self.settings.sponsorblock_categories.remove(pos);
+        } else {
+            self.settings.sponsorblock_categories.push(cat);
+        }
+        self.save_app_settings(cx);
+    }
+
+    pub fn pick_download_folder(&mut self, audio: bool, cx: &mut Context<Self>) {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            let folder = rfd::FileDialog::new().pick_folder();
+            let _ = tx.send(folder);
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Some(path)) = rx.await {
+                let _ = this.update(cx, |shell, cx| {
+                    if audio {
+                        shell.settings.audio_download_dir = Some(path);
+                    } else {
+                        shell.settings.video_download_dir = Some(path);
+                    }
+                    shell.save_app_settings(cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn clear_local_cache(&mut self, cx: &mut Context<Self>) {
+        self.services.thumbnails.clear();
+        self.db_size_bytes = self.services.store.db_size_bytes();
+        self.set_notice("Cache cleared", cx);
+    }
+
+    // -------------------------------------------------------------------------
+    // Wave 2: Multi-Account Sign-In, Incognito, Smart Inbox, Auto-Radio & Sync
+    // -------------------------------------------------------------------------
+
+    pub fn sign_in_from_browser(&mut self, browser: BrowserKind, cx: &mut Context<Self>) {
+        if self.sign_in_busy {
+            return;
+        }
+        self.sign_in_busy = true;
+        self.sign_in_error = None;
+        cx.notify();
+
+        let auth = self.services.auth.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.services.runtime.spawn(async move {
+            let res = auth.sign_in_from_browser(browser).await;
+            let _ = tx.send(res);
+        });
+
+        cx.spawn(async move |this, cx| {
+            if let Ok(result) = rx.await {
+                let _ = this.update(cx, |shell, cx| {
+                    shell.sign_in_busy = false;
+                    match result {
+                        Ok(profile) => {
+                            shell.on_account_authenticated(profile, cx);
+                        }
+                        Err(err) => {
+                            shell.sign_in_error = Some(err.to_string());
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn sign_in_from_cookies_dialog(&mut self, cx: &mut Context<Self>) {
+        if self.sign_in_busy {
+            return;
+        }
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            let file = rfd::FileDialog::new()
+                .add_filter("Cookies", &["txt"])
+                .pick_file();
+            let _ = tx.send(file);
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Some(path)) = rx.await {
+                let _ = this.update(cx, |shell, cx| {
+                    shell.sign_in_busy = true;
+                    shell.sign_in_error = None;
+                    let auth = shell.services.auth.clone();
+                    let (tx2, rx2) = tokio::sync::oneshot::channel();
+                    shell.services.runtime.spawn(async move {
+                        let res = auth.sign_in_from_cookies_file(&path).await;
+                        let _ = tx2.send(res);
+                    });
+                    cx.spawn(async move |this2, cx2| {
+                        if let Ok(result) = rx2.await {
+                            let _ = this2.update(cx2, |shell, cx| {
+                                shell.sign_in_busy = false;
+                                match result {
+                                    Ok(profile) => shell.on_account_authenticated(profile, cx),
+                                    Err(err) => shell.sign_in_error = Some(err.to_string()),
+                                }
+                                cx.notify();
+                            });
+                        }
+                    })
+                    .detach();
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn start_device_code_sign_in(&mut self, cx: &mut Context<Self>) {
+        let Some(cfg) = OAuthClientConfig::from_env() else {
+            self.sign_in_error = Some(
+                "Set ZEFLUX_GOOGLE_CLIENT_ID to use Device Code sign-in, or use 1-Click Browser Session above."
+                    .to_string(),
+            );
+            cx.notify();
+            return;
+        };
+        if self.sign_in_busy {
+            return;
+        }
+        self.sign_in_busy = true;
+        self.sign_in_error = None;
+        self.device_code_status = Some("Requesting code…".to_string());
+        cx.notify();
+
+        let auth = self.services.auth.clone();
+        let cfg_clone = cfg.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.services.runtime.spawn(async move {
+            let res = auth.start_device_code_flow(&cfg_clone).await;
+            let _ = tx.send(res);
+        });
+
+        cx.spawn(async move |this, cx| {
+            if let Ok(result) = rx.await {
+                let _ = this.update(cx, |shell, cx| {
+                    shell.sign_in_busy = false;
+                    match result {
+                        Ok(session) => {
+                            let poll_session = session.clone();
+                            shell.device_code_session = Some(session);
+                            shell.device_code_status = Some("Waiting for approval…".to_string());
+                            shell.poll_device_code_loop(cfg, poll_session, cx);
+                        }
+                        Err(err) => {
+                            shell.sign_in_error = Some(err.to_string());
+                            shell.device_code_status = None;
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn poll_device_code_loop(
+        &self,
+        cfg: OAuthClientConfig,
+        session: DeviceCodeSession,
+        cx: &mut Context<Self>,
+    ) {
+        let auth = self.services.auth.clone();
+        let rt = Arc::clone(&self.services.runtime);
+        let interval = session.interval_sec.max(5);
+
+        cx.spawn(async move |this, cx| {
+            for _ in 0..36 {
+                cx.background_executor()
+                    .timer(Duration::from_secs(interval))
+                    .await;
+                let still_open = this
+                    .update(cx, |shell, _| {
+                        shell.sign_in_modal_open && shell.device_code_session.is_some()
+                    })
+                    .unwrap_or(false);
+                if !still_open {
+                    break;
+                }
+                let auth_c = auth.clone();
+                let cfg_c = cfg.clone();
+                let sess_c = session.clone();
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                rt.spawn(async move {
+                    let res = auth_c.poll_device_code(&cfg_c, &sess_c).await;
+                    let _ = tx.send(res);
+                });
+                if let Ok(Ok(status)) = rx.await {
+                    match status {
+                        DeviceCodePollStatus::Authorized(profile) => {
+                            let _ = this.update(cx, |shell, cx| {
+                                shell.device_code_session = None;
+                                shell.device_code_status = None;
+                                shell.on_account_authenticated(profile, cx);
+                                cx.notify();
+                            });
+                            break;
+                        }
+                        DeviceCodePollStatus::Expired | DeviceCodePollStatus::AccessDenied => {
+                            let _ = this.update(cx, |shell, cx| {
+                                shell.device_code_session = None;
+                                shell.device_code_status = None;
+                                shell.sign_in_error = Some("Authorization expired or denied.".into());
+                                cx.notify();
+                            });
+                            break;
+                        }
+                        DeviceCodePollStatus::Pending | DeviceCodePollStatus::SlowDown => {}
+                    }
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn on_account_authenticated(&mut self, profile: AccountProfile, cx: &mut Context<Self>) {
+        let name = profile.display_name.clone();
+        self.accounts = self.services.auth.list_accounts().unwrap_or_default();
+        self.active_account = Some(profile);
+        self.sign_in_modal_open = false;
+        self.sign_in_error = None;
+        self.device_code_session = None;
+        self.device_code_status = None;
+        self.prefetch_pinned_thumbnails(cx);
+        self.set_notice(format!("Signed in as {name}"), cx);
+        // Clear any stale anonymous feeds immediately before refreshing authenticated feeds (#126)
+        self.watch_feed = FeedState::Loading;
+        self.watch_continuation = None;
+        self.listen_feed = FeedState::Loading;
+        self.listen_continuation = None;
+        self.inbox_items.clear();
+        self.inbox_continuation = None;
+        self.watch_later_items.clear();
+        self.liked_music_items.clear();
+        if !self.incognito_mode {
+            self.refresh_watch_feed(cx);
+            self.refresh_listen_feed(cx);
+            self.refresh_account_subscriptions(cx);
+            self.refresh_subscription_inbox(cx);
+            self.refresh_account_library(cx);
+        }
+    }
+
+    pub fn switch_account(&mut self, account_id: &str, cx: &mut Context<Self>) {
+        if let Ok(Some(profile)) = self.services.auth.switch_account(account_id) {
+            let name = profile.display_name.clone();
+            self.accounts = self.services.auth.list_accounts().unwrap_or_default();
+            self.active_account = Some(profile);
+            self.account_popover_open = false;
+            self.prefetch_pinned_thumbnails(cx);
+            self.set_notice(format!("Switched to {name}"), cx);
+            self.watch_feed = FeedState::Loading;
+            self.watch_continuation = None;
+            self.listen_feed = FeedState::Loading;
+            self.listen_continuation = None;
+            self.inbox_items.clear();
+            self.inbox_continuation = None;
+            self.watch_later_items.clear();
+            self.liked_music_items.clear();
+            if !self.incognito_mode {
+                self.refresh_watch_feed(cx);
+                self.refresh_listen_feed(cx);
+                self.refresh_account_subscriptions(cx);
+                self.refresh_subscription_inbox(cx);
+                self.refresh_account_library(cx);
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn sign_out_account(&mut self, account_id: &str, cx: &mut Context<Self>) {
+        let _ = self.services.auth.sign_out(account_id);
+        self.accounts = self.services.auth.list_accounts().unwrap_or_default();
+        self.active_account = self.services.auth.active_account();
+        self.account_popover_open = false;
+        self.inbox_items.clear();
+        self.inbox_continuation = None;
+        self.watch_later_items.clear();
+        self.liked_music_items.clear();
+        self.remote_playlists.clear();
+        self.prefetch_pinned_thumbnails(cx);
+        self.set_notice("Signed out", cx);
+        self.refresh_watch_feed(cx);
+        self.refresh_listen_feed(cx);
+        cx.notify();
+    }
+
+    pub fn toggle_incognito(&mut self, cx: &mut Context<Self>) {
+        let next = !self.incognito_mode;
+        self.settings.incognito_mode = next;
+        self.save_app_settings(cx);
+        self.watch_feed = FeedState::Loading;
+        self.watch_continuation = None;
+        self.listen_feed = FeedState::Loading;
+        self.listen_continuation = None;
+        self.inbox_items.clear();
+        self.inbox_continuation = None;
+        self.set_notice(
+            if next {
+                "Incognito enabled"
+            } else {
+                "Incognito disabled"
+            },
+            cx,
+        );
+        self.refresh_watch_feed(cx);
+        self.refresh_listen_feed(cx);
+        if !next && self.active_account.is_some() {
+            self.refresh_account_subscriptions(cx);
+            self.refresh_subscription_inbox(cx);
+            self.refresh_account_library(cx);
+        }
+    }
+
+    pub fn refresh_subscription_inbox(&mut self, cx: &mut Context<Self>) {
+        if self.active_account.is_none() || self.incognito_mode {
+            self.inbox_items.clear();
+            self.inbox_continuation = None;
+            self.inbox_loading = false;
+            self.inbox_loading_more = false;
+            cx.notify();
+            return;
+        }
+        self.inbox_loading = true;
+        self.inbox_loading_more = false;
+        self.inbox_continuation = None;
+        cx.notify();
+        let yt = self.services.yt.clone();
+        let filter_shorts = self.settings.filter_shorts;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.services.runtime.spawn(async move {
+            let res = yt.fetch_subscription_inbox_paged(filter_shorts, None).await;
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(result) = rx.await {
+                let _ = this.update(cx, |shell, cx| {
+                    shell.inbox_loading = false;
+                    if let Ok((items, cont)) = result {
+                        let urls: Vec<String> = items
+                            .iter()
+                            .filter_map(|i| i.item.thumbnail_url.clone())
+                            .take(14)
+                            .collect();
+                        let ch_avatars: Vec<String> = items
+                            .iter()
+                            .filter_map(|i| {
+                                Self::normalize_https_url(i.item.channel_avatar_url.as_deref())
+                            })
+                            .take(14)
+                            .collect();
+                        shell.inbox_items = items;
+                        shell.inbox_continuation = cont;
+                        for u in urls {
+                            shell.ensure_thumbnail(&u, cx);
+                        }
+                        for av in ch_avatars {
+                            shell.services.thumbnails.request_avatar_load(&av);
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn load_more_inbox(&mut self, cx: &mut Context<Self>) {
+        if self.inbox_loading || self.inbox_loading_more || self.active_account.is_none() || self.incognito_mode {
+            return;
+        }
+        let Some(token) = self.inbox_continuation.clone() else {
+            return;
+        };
+        self.inbox_loading_more = true;
+        cx.notify();
+        let yt = self.services.yt.clone();
+        let filter_shorts = self.settings.filter_shorts;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.services.runtime.spawn(async move {
+            let res = yt
+                .fetch_subscription_inbox_paged(filter_shorts, Some(&token))
+                .await;
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(result) = rx.await {
+                let _ = this.update(cx, |shell, cx| {
+                    shell.inbox_loading_more = false;
+                    if let Ok((more, next_cont)) = result {
+                        let mut existing: HashSet<String> = shell
+                            .inbox_items
+                            .iter()
+                            .map(|e| e.item.id.clone())
+                            .collect();
+                        let mut new_urls = Vec::new();
+                        let mut new_avatars = Vec::new();
+                        for entry in more {
+                            if existing.insert(entry.item.id.clone()) {
+                                if let Some(ref u) = entry.item.thumbnail_url {
+                                    if new_urls.len() < 10 {
+                                        new_urls.push(u.clone());
+                                    }
+                                }
+                                if let Some(av) =
+                                    Self::normalize_https_url(entry.item.channel_avatar_url.as_deref())
+                                {
+                                    if new_avatars.len() < 10 {
+                                        new_avatars.push(av);
+                                    }
+                                }
+                                shell.inbox_items.push(entry);
+                            }
+                        }
+                        shell.inbox_continuation = next_cont;
+                        for u in new_urls {
+                            shell.ensure_thumbnail(&u, cx);
+                        }
+                        for av in new_avatars {
+                            shell.services.thumbnails.request_avatar_load(&av);
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn mark_inbox_item_seen(&mut self, video_id: &str, cx: &mut Context<Self>) {
+        let _ = self.services.yt.mark_inbox_seen(video_id);
+        for item in &mut self.inbox_items {
+            if item.item.id == video_id {
+                item.is_seen = true;
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn refresh_account_library(&mut self, cx: &mut Context<Self>) {
+        if self.active_account.is_none() || self.incognito_mode {
+            return;
+        }
+        let yt = self.services.yt.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.services.runtime.spawn(async move {
+            let (wl, lm, pls) = tokio::join!(
+                yt.fetch_watch_later(),
+                yt.fetch_liked_music(),
+                yt.fetch_user_playlists()
+            );
+            let _ = tx.send((
+                wl.unwrap_or_default(),
+                lm.unwrap_or_default(),
+                pls.unwrap_or_default(),
+            ));
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok((wl, lm, pls)) = rx.await {
+                let _ = this.update(cx, |shell, cx| {
+                    let thumb_urls: Vec<String> = wl
+                        .iter()
+                        .chain(lm.iter())
+                        .take(12)
+                        .filter_map(|i| i.thumbnail_url.clone())
+                        .collect();
+                    shell.watch_later_items = wl;
+                    shell.liked_music_items = lm;
+                    shell.remote_playlists = pls;
+                    for u in thumb_urls {
+                        shell.ensure_thumbnail(&u, cx);
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn start_radio_for_item(&mut self, item: &MediaItem, cx: &mut Context<Self>) {
+        let Some(vid) = item.source.youtube_id().map(ToString::to_string) else {
+            return;
+        };
+        let needs_play = self.current_item.as_ref().map(|c| c.id.as_str()) != Some(item.id.as_str());
+        if needs_play {
+            self.play_item(item.clone(), PlaybackMode::AudioStudio, true, cx);
+        }
+        self.set_notice("Starting Radio mix…", cx);
+        let yt = self.services.yt.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.services.runtime.spawn(async move {
+            let res = yt.fetch_radio_queue(&vid, 15).await;
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(tracks)) = rx.await {
+                let _ = this.update(cx, |shell, cx| {
+                    let mut added = 0usize;
+                    let mut thumbs = Vec::new();
+                    for track in tracks {
+                        if !shell.queue.iter().any(|q| q.id == track.id) {
+                            if let Some(ref u) = track.thumbnail_url {
+                                if thumbs.len() < 10 {
+                                    thumbs.push(u.clone());
+                                }
+                            }
+                            shell.queue.push(track);
+                            added += 1;
+                        }
+                    }
+                    for u in thumbs {
+                        shell.ensure_thumbnail(&u, cx);
+                    }
+                    if added > 0 {
+                        shell.set_notice(format!("Radio queued {added} tracks"), cx);
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn toggle_like_item(&mut self, item: &MediaItem, cx: &mut Context<Self>) {
+        let Some(vid) = item.source.youtube_id().map(ToString::to_string) else {
+            return;
+        };
+        let now_liked = if self.liked_video_ids.contains(&vid) {
+            self.liked_video_ids.remove(&vid);
+            false
+        } else {
+            self.liked_video_ids.insert(vid.clone());
+            true
+        };
+        self.set_notice(if now_liked { "Liked" } else { "Removed like" }, cx);
+        if self.active_account.is_some()
+            && !self.incognito_mode
+            && self.settings.two_way_sync_likes
+        {
+            let yt = self.services.yt.clone();
+            self.services.runtime.spawn(async move {
+                let _ = yt.set_like_status(&vid, now_liked).await;
+            });
+        }
+        cx.notify();
+    }
+
+    // -------------------------------------------------------------------------
+    // Real Live YouTube & YouTube Music Feeds + Async Thumbnail Fetching
+    // -------------------------------------------------------------------------
+
+    pub fn refresh_watch_feed(&mut self, cx: &mut Context<Self>) {
+        self.watch_feed = FeedState::Loading;
+        self.watch_continuation = None;
+        self.watch_loading_more = false;
+        cx.notify();
+
+        let yt = self.services.yt.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.services.runtime.spawn(async move {
+            let res = yt.fetch_watch_feed_paged(None).await;
+            let _ = tx.send(res);
+        });
+
+        cx.spawn(async move |this, cx| {
+            if let Ok(result) = rx.await {
+                let _ = this.update(cx, |shell, cx| {
+                    match result {
+                        Ok(page) => {
+                            let items = page.items;
+                            let hero_urls: Vec<String> = items
+                                .iter()
+                                .take(5)
+                                .filter_map(Self::effective_thumbnail_url)
+                                .collect();
+                            let urls: Vec<String> = items
+                                .iter()
+                                .skip(5)
+                                .filter_map(Self::effective_thumbnail_url)
+                                .take(14)
+                                .collect();
+                            let ch_avatars: Vec<String> = items
+                                .iter()
+                                .take(20)
+                                .filter_map(|i| {
+                                    Self::normalize_https_url(i.channel_avatar_url.as_deref())
+                                })
+                                .collect();
+                            shell.watch_feed = FeedState::Loaded(items);
+                            shell.watch_hero_index = 0;
+                            for (i, dot) in shell.hero_dot_springs.iter_mut().enumerate() {
+                                dot.snap(if i == 0 { 18.0 } else { 5.0 });
+                            }
+                            shell.watch_continuation = page.continuation;
+                            for hu in hero_urls {
+                                shell.ensure_hero_thumbnail(&hu, cx);
+                            }
+                            for url in urls {
+                                shell.ensure_thumbnail(&url, cx);
+                            }
+                            for av in ch_avatars {
+                                shell.services.thumbnails.request_avatar_load(&av);
+                            }
+                            shell.prefetch_pinned_thumbnails(cx);
+                        }
+                        Err(err) => {
+                            shell.watch_feed = FeedState::Error(err.to_string());
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn load_more_watch_feed(&mut self, cx: &mut Context<Self>) {
+        if self.watch_loading_more {
+            return;
+        }
+        let Some(token) = self.watch_continuation.clone() else {
+            return;
+        };
+        self.watch_loading_more = true;
+        cx.notify();
+
+        let yt = self.services.yt.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.services.runtime.spawn(async move {
+            let res = yt.fetch_watch_feed_paged(Some(&token)).await;
+            let _ = tx.send(res);
+        });
+
+        cx.spawn(async move |this, cx| {
+            if let Ok(result) = rx.await {
+                let _ = this.update(cx, |shell, cx| {
+                    shell.watch_loading_more = false;
+                    if let Ok(page) = result {
+                        let mut new_urls = Vec::new();
+                        let mut new_avatars = Vec::new();
+                        if let FeedState::Loaded(ref mut items) = shell.watch_feed {
+                            let mut seen: HashSet<String> =
+                                items.iter().map(|i| i.id.clone()).collect();
+                            for item in page.items {
+                                if seen.insert(item.id.clone()) {
+                                    if let Some(ref u) = item.thumbnail_url {
+                                        if new_urls.len() < 10 {
+                                            new_urls.push(u.clone());
+                                        }
+                                    }
+                                    if let Some(av) =
+                                        Self::normalize_https_url(item.channel_avatar_url.as_deref())
+                                    {
+                                        if new_avatars.len() < 10 {
+                                            new_avatars.push(av);
+                                        }
+                                    }
+                                    items.push(item);
+                                }
+                            }
+                        }
+                        shell.watch_continuation = page.continuation;
+                        for u in new_urls {
+                            shell.ensure_thumbnail(&u, cx);
+                        }
+                        for av in new_avatars {
+                            shell.services.thumbnails.request_avatar_load(&av);
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn refresh_listen_feed(&mut self, cx: &mut Context<Self>) {
+        self.listen_feed = FeedState::Loading;
+        self.listen_continuation = None;
+        self.listen_loading_more = false;
+        cx.notify();
+
+        let yt = self.services.yt.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.services.runtime.spawn(async move {
+            let res = yt.fetch_listen_feed_paged(None).await;
+            let _ = tx.send(res);
+        });
+
+        cx.spawn(async move |this, cx| {
+            if let Ok(result) = rx.await {
+                let _ = this.update(cx, |shell, cx| {
+                    match result {
+                        Ok(page) => {
+                            let items = page.items;
+                            let on_listen = shell.route == ActiveRoute::Listen;
+                            let urls: Vec<String> = if on_listen {
+                                items
+                                    .iter()
+                                    .filter_map(|i| i.thumbnail_url.clone())
+                                    .take(16)
+                                    .collect()
+                            } else {
+                                Vec::new()
+                            };
+                            shell.listen_feed = FeedState::Loaded(items);
+                            shell.listen_continuation = page.continuation;
+                            for url in urls {
+                                shell.ensure_thumbnail(&url, cx);
+                            }
+                            shell.prefetch_pinned_thumbnails(cx);
+                        }
+                        Err(err) => {
+                            shell.listen_feed = FeedState::Error(err.to_string());
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn load_more_listen_feed(&mut self, cx: &mut Context<Self>) {
+        if self.listen_loading_more {
+            return;
+        }
+        let Some(token) = self.listen_continuation.clone() else {
+            return;
+        };
+        self.listen_loading_more = true;
+        cx.notify();
+
+        let yt = self.services.yt.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.services.runtime.spawn(async move {
+            let res = yt.fetch_listen_feed_paged(Some(&token)).await;
+            let _ = tx.send(res);
+        });
+
+        cx.spawn(async move |this, cx| {
+            if let Ok(result) = rx.await {
+                let _ = this.update(cx, |shell, cx| {
+                    shell.listen_loading_more = false;
+                    if let Ok(page) = result {
+                        let mut new_urls = Vec::new();
+                        if let FeedState::Loaded(ref mut items) = shell.listen_feed {
+                            let mut seen: HashSet<String> =
+                                items.iter().map(|i| i.id.clone()).collect();
+                            for item in page.items {
+                                if seen.insert(item.id.clone()) {
+                                    if let Some(ref u) = item.thumbnail_url {
+                                        if new_urls.len() < 10 {
+                                            new_urls.push(u.clone());
+                                        }
+                                    }
+                                    items.push(item);
+                                }
+                            }
+                        }
+                        shell.listen_continuation = page.continuation;
+                        for u in new_urls {
+                            shell.ensure_thumbnail(&u, cx);
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Check scroll proximity on Watch, Listen, Smart Inbox & Search to trigger automatic
+    /// Infinite Scroll AND ensure visible thumbnails stay warm inside the 32-entry LRU.
+    pub fn check_infinite_scroll(&mut self, cx: &mut Context<Self>) {
+        fn near_bottom(handle: &ScrollHandle) -> bool {
+            let max_y = f32::from(handle.max_offset().height);
+            if max_y <= 20.0 {
+                return false;
+            }
+            let scrolled = -f32::from(handle.offset().y);
+            scrolled >= max_y - 280.0
+        }
+
+        if self.command_palette_open {
+            if near_bottom(&self.cmd_scroll) {
+                self.load_more_command_search(cx);
+            }
+            return;
+        }
+
+        match self.route {
+            ActiveRoute::Watch => {
+                if self.watch_filter == 4 {
+                    if near_bottom(&self.watch_scroll) {
+                        self.load_more_inbox(cx);
+                    }
+                } else {
+                    if near_bottom(&self.watch_scroll) {
+                        self.load_more_watch_feed(cx);
+                    }
+                    // Keep visible scrolled Watch cards & channel avatars warm in epoch-protected LRU
+                    let scrolled = (-f32::from(self.watch_scroll.offset().y)).max(0.0);
+                    if let FeedState::Loaded(ref items) = self.watch_feed {
+                        let start_idx = ((scrolled / 280.0) as usize * 2).min(items.len());
+                        let urls: Vec<String> = items
+                            .iter()
+                            .skip(start_idx)
+                            .take(10)
+                            .filter_map(Self::effective_thumbnail_url)
+                            .collect();
+                        for u in urls {
+                            self.ensure_thumbnail(&u, cx);
+                        }
+                    }
+                }
+            }
+            ActiveRoute::Listen => {
+                if near_bottom(&self.listen_scroll) {
+                    self.load_more_listen_feed(cx);
+                }
+                let scrolled = (-f32::from(self.listen_scroll.offset().y)).max(0.0);
+                if let FeedState::Loaded(ref items) = self.listen_feed {
+                    let start_idx = ((scrolled / 60.0) as usize).min(items.len());
+                    let urls: Vec<String> = items
+                        .iter()
+                        .skip(start_idx)
+                        .take(12)
+                        .filter_map(Self::effective_thumbnail_url)
+                        .collect();
+                    for u in urls {
+                        self.ensure_thumbnail(&u, cx);
+                    }
+                }
+            }
+            ActiveRoute::Channel(_) => {
+                if near_bottom(&self.channel_scroll) {
+                    self.load_more_channel_feed(cx);
+                }
+                let scrolled = (-f32::from(self.channel_scroll.offset().y)).max(0.0);
+                if let FeedState::Loaded(ref items) = self.channel_feed {
+                    let start_idx = ((scrolled / 280.0) as usize * 3).min(items.len());
+                    let urls: Vec<String> = items
+                        .iter()
+                        .skip(start_idx)
+                        .take(12)
+                        .filter_map(Self::effective_thumbnail_url)
+                        .collect();
+                    for u in urls {
+                        self.ensure_thumbnail(&u, cx);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn ensure_thumbnail(&self, url: &str, cx: &mut Context<Self>) {
+        self.ensure_thumbnail_sized(url, CARD_THUMB_MAX_W, CARD_THUMB_MAX_H, cx);
+    }
+
+    pub fn ensure_hero_thumbnail(&self, url: &str, cx: &mut Context<Self>) {
+        self.ensure_thumbnail_sized(url, HERO_THUMB_MAX_W, HERO_THUMB_MAX_H, cx);
+    }
+
+    fn ensure_thumbnail_sized(&self, url: &str, max_w: u32, max_h: u32, _cx: &mut Context<Self>) {
+        self.services.thumbnails.request_load(url, max_w, max_h);
+    }
+
+    pub fn thumbnail_image(&self, url: Option<&str>) -> Option<Arc<RenderImage>> {
+        let u = url?;
+        self.services.thumbnails.get(u)
+    }
+
+    pub fn thumbnail_square(&self, url: Option<&str>) -> Option<Arc<RenderImage>> {
+        let u = url?;
+        self.services.thumbnails.get_square(u)
+    }
+
+    pub fn thumbnail_circle(&self, url: Option<&str>) -> Option<Arc<RenderImage>> {
+        let u = url?;
+        self.services.thumbnails.get_circle(u)
+    }
+
+    pub fn thumbnail_large_circle(&self, url: Option<&str>) -> Option<Arc<RenderImage>> {
+        let u = url?;
+        self.services.thumbnails.get_large_circle(u)
+    }
+
+    pub fn thumbnail_avatar(&self, url: Option<&str>) -> Option<Arc<RenderImage>> {
+        let u = url?;
+        self.services.thumbnails.get_avatar_circle(u)
+    }
+
+    pub fn thumbnail_hero_backdrop(
+        &self,
+        url: Option<&str>,
+        target_aspect: f32,
+    ) -> Option<(Arc<RenderImage>, [f32; 3])> {
+        let u = url?;
+        self.services.thumbnails.get_hero_backdrop(u, target_aspect)
+    }
+
+    // -------------------------------------------------------------------------
+    // Zero-Stale Playback, Local-First Resolution, SponsorBlock & LRCLIB
+    // -------------------------------------------------------------------------
+
+    pub fn play_item(
+        &mut self,
+        item: MediaItem,
+        preferred_mode: PlaybackMode,
+        open_stage: bool,
+        cx: &mut Context<Self>,
+    ) {
+        // 1. Immediate zero-stale switch: bump monotonic generation & flush previous audio/video
+        self.play_generation = self.play_generation.wrapping_add(1);
+        let my_gen = self.play_generation;
+
+        self.services.media.prepare_switch();
+        self.clear_video_slot_pending = true;
+        self.video_frame_gen = 0;
+
+        if let Some(ref thumb) = item.thumbnail_url {
+            self.ensure_thumbnail(thumb, cx);
+        }
+
+        // Maintain queue cleanly
+        if let Some(pos) = self.queue.iter().position(|q| q.id == item.id) {
+            self.queue_index = Some(pos);
+        } else {
+            self.queue.push(item.clone());
+            self.queue_index = Some(self.queue.len() - 1);
+        }
+
+        self.current_item = Some(item.clone());
+        self.playback_mode = preferred_mode;
+        self.video_hud_menu = None;
+        self.video_quality_override = None;
+        self.last_pointer_activity = Instant::now();
+        self.video_hud_opacity.set_target(1.0);
+        self.stage_mode_spring.set_target(match preferred_mode {
+            PlaybackMode::CinemaVideo => 0.0,
+            PlaybackMode::AudioStudio => 1.0,
+        });
+        self.playback_error = None;
+        self.playing_offline_file = false;
+        self.lyrics.clear();
+        self.lyrics_offset_sec = 0.0;
+        self.lyrics_scroll_spring.snap(0.0);
+        self.last_auto_scrolled_lyric = None;
+        self.sponsors.clear();
+        self.skipped_sponsor_uuids.clear();
+        self.sponsor_toast = None;
+        self.saved_peaks_for_id = None;
+        self.paused_since = None;
+        self.track_marquee_epoch = Instant::now();
+        self.snapshot = self.services.media.snapshot();
+        self.snapshot.position_sec = 0.0;
+
+        // Load cached waveform peaks immediately if present in SQLite
+        if let Ok(Some(peaks)) = self.services.store.load_waveform_peaks(&item.id) {
+            self.cached_peaks = peaks.clone();
+            self.services.media.set_waveform_peaks(peaks);
+        } else {
+            self.cached_peaks.clear();
+        }
+
+        // Record history in SQLite
+        let _ = self.services.store.record_history(&item, 0.0);
+        self.history = self.services.store.list_history(50).unwrap_or_default();
+
+        if open_stage {
+            if self.route != ActiveRoute::Stage {
+                self.history_back.push(self.route.clone());
+                self.history_forward.clear();
+                self.route = ActiveRoute::Stage;
+                self.route_enter_start = Some(Instant::now());
+            }
+            if preferred_mode == PlaybackMode::CinemaVideo
+                && self.preferred_atmosphere == Atmosphere::EditorialLight
+            {
+                self.stage_cinema_auto = true;
+            }
+            self.sync_atmosphere_target(cx);
+        }
+
+        // 2. Automatic Local-First Playback: check local file or completed download on disk first
+        if let Some(local_path) = item.source.local_path() {
+            self.is_resolving_stream = false;
+            self.playing_offline_file = true;
+            self.services
+                .media
+                .play_local_file_with_mode(local_path, preferred_mode);
+            self.fetch_lyrics_async(item, my_gen, cx);
+            self.sync_shared_bridge();
+            cx.notify();
+            return;
+        }
+
+        if let Ok(Some(completed)) = self.services.store.find_completed_download(&item.id) {
+            if let Some(path) = completed.output_path {
+                let effective_mode = if completed.kind.is_audio_only() {
+                    PlaybackMode::AudioStudio
+                } else {
+                    preferred_mode
+                };
+                self.playback_mode = effective_mode;
+                self.is_resolving_stream = false;
+                self.playing_offline_file = true;
+                self.services
+                    .media
+                    .play_local_file_with_mode(&path, effective_mode);
+                self.set_notice("Playing offline copy", cx);
+                self.fetch_lyrics_async(item.clone(), my_gen, cx);
+                if let Some(vid) = item.source.youtube_id() {
+                    self.fetch_sponsorblock_async(vid.to_string(), my_gen, cx);
+                }
+                self.sync_shared_bridge();
+                cx.notify();
+                return;
+            }
+        }
+
+        // 3. Remote YouTube stream resolution via `zeflux-yt` guarded by `my_gen`
+        let Some(video_id) = item.source.youtube_id().map(ToString::to_string) else {
+            return;
+        };
+
+        self.is_resolving_stream = true;
+        self.sync_shared_bridge();
+        cx.notify();
+
+        let yt = self.services.yt.clone();
+        let item_for_lyrics = item.clone();
+        let vid_for_sb = video_id.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.services.runtime.spawn(async move {
+            let res = yt.resolve_stream(&video_id).await;
+            let _ = tx.send(res);
+        });
+
+        self.fetch_sponsorblock_async(vid_for_sb, my_gen, cx);
+        self.fetch_lyrics_async(item_for_lyrics, my_gen, cx);
+
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.await {
+                let _ = this.update(cx, |shell, cx| {
+                    // Discard stale resolution if user already clicked another track
+                    if shell.play_generation != my_gen {
+                        return;
+                    }
+                    shell.is_resolving_stream = false;
+                    match res {
+                        Ok(resolved) => {
+                            let mut updated = resolved.item.clone();
+                            if updated.thumbnail_url.is_none() {
+                                updated.thumbnail_url = shell
+                                    .current_item
+                                    .as_ref()
+                                    .and_then(|i| i.thumbnail_url.clone());
+                            }
+                            if updated.channel_avatar_url.is_none() {
+                                updated.channel_avatar_url = shell
+                                    .current_item
+                                    .as_ref()
+                                    .and_then(|i| i.channel_avatar_url.clone());
+                            }
+                            let audio_url = resolved
+                                .audio_stream
+                                .as_ref()
+                                .map(|s| s.url.clone())
+                                .or_else(|| resolved.video_stream.as_ref().map(|s| s.url.clone()));
+                            let video_url = resolved.video_stream.as_ref().map(|s| s.url.clone());
+                            let dur = (updated.duration_sec > 0.0).then_some(updated.duration_sec);
+
+                            let effective_mode = if video_url.is_some() {
+                                shell.playback_mode
+                            } else {
+                                PlaybackMode::AudioStudio
+                            };
+                            shell.playback_mode = effective_mode;
+                            shell.current_item = Some(updated.clone());
+                            if let Some(ref thumb) = updated.thumbnail_url {
+                                shell.ensure_thumbnail(thumb, cx);
+                            }
+                            let _ = shell.services.store.record_history(&updated, 0.0);
+
+                            if let Some(a_url) = audio_url {
+                                shell.services.media.play_media_with_duration(
+                                    a_url,
+                                    video_url,
+                                    dur,
+                                    effective_mode,
+                                );
+                            } else {
+                                shell.playback_error =
+                                    Some("No playable stream available".to_string());
+                            }
+                            // Re-query synced lyrics with exact resolved duration + cached YouTube timed captions (#103)
+                            if shell.lyrics.is_empty() {
+                                shell.fetch_lyrics_async(updated, my_gen, cx);
+                            }
+                        }
+                        Err(err) => {
+                            shell.playback_error = Some(err.to_string());
+                        }
+                    }
+                    shell.sync_shared_bridge();
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn fetch_sponsorblock_async(
+        &self,
+        video_id: String,
+        my_gen: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let yt = self.services.yt.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.services.runtime.spawn(async move {
+            let segs = yt.fetch_sponsor_segments(&video_id).await;
+            let _ = tx.send(segs);
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(segs) = rx.await {
+                let _ = this.update(cx, |shell, cx| {
+                    if shell.play_generation == my_gen {
+                        shell.sponsors = segs;
+                        shell.sync_shared_bridge();
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn fetch_lyrics_async(&self, item: MediaItem, my_gen: u64, cx: &mut Context<Self>) {
+        let yt = self.services.yt.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.services.runtime.spawn(async move {
+            let lines = yt.fetch_lyrics_for_item(&item).await;
+            let _ = tx.send(lines);
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(lines) = rx.await {
+                let _ = this.update(cx, |shell, cx| {
+                    if shell.play_generation == my_gen {
+                        shell.lyrics = lines;
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn play_youtube_url(
+        &mut self,
+        raw_url: &str,
+        preferred_mode: PlaybackMode,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(parsed) = parse_youtube_url(raw_url) else {
+            return false;
+        };
+        if let Some(vid) = parsed.video_id {
+            let mut item = MediaItem::from_youtube(vid, "Loading…", "YouTube");
+            item.is_music = parsed.is_music || preferred_mode == PlaybackMode::AudioStudio;
+            let mode = if parsed.is_music {
+                PlaybackMode::AudioStudio
+            } else {
+                preferred_mode
+            };
+            self.play_item(item, mode, true, cx);
+            return true;
+        }
+        if let Some(pl_id) = parsed.playlist_id {
+            let pl_url = format!("https://www.youtube.com/playlist?list={pl_id}");
+            let yt = self.services.yt.clone();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            self.services.runtime.spawn(async move {
+                let res = yt.resolve_playlist(&pl_url, 25, parsed.is_music).await;
+                let _ = tx.send(res);
+            });
+            cx.spawn(async move |this, cx| {
+                if let Ok(Ok(items)) = rx.await {
+                    let _ = this.update(cx, |shell, cx| {
+                        if let Some(first) = items.first().cloned() {
+                            shell.queue = items;
+                            shell.queue_index = Some(0);
+                            shell.play_item(first, preferred_mode, true, cx);
+                        }
+                    });
+                }
+            })
+            .detach();
+            return true;
+        }
+        false
+    }
+
+    pub fn open_local_file_dialog(&mut self, cx: &mut Context<Self>) {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            let files = rfd::FileDialog::new()
+                .add_filter(
+                    "Media",
+                    &["mp3", "flac", "wav", "m4a", "ogg", "aac", "mp4", "mkv", "mov"],
+                )
+                .pick_files();
+            let _ = tx.send(files);
+        });
+
+        let yt = self.services.yt.clone();
+        let rt = Arc::clone(&self.services.runtime);
+        cx.spawn(async move |this, cx| {
+            let Ok(Some(paths)) = rx.await else {
+                return;
+            };
+            if paths.is_empty() {
+                return;
+            }
+            let (tx2, rx2) = tokio::sync::oneshot::channel();
+            rt.spawn(async move {
+                let mut probed = Vec::with_capacity(paths.len());
+                for p in paths {
+                    if let Ok(item) = yt.scan_local_file(&p).await {
+                        probed.push(item);
+                    }
+                }
+                let _ = tx2.send(probed);
+            });
+            if let Ok(items) = rx2.await {
+                let _ = this.update(cx, |shell, cx| {
+                    for item in &items {
+                        if !shell.local_items.iter().any(|l| l.id == item.id) {
+                            shell.local_items.push(item.clone());
+                        }
+                    }
+                    if let Some(first) = items.first().cloned() {
+                        let mode = if first.video_stream.is_some() {
+                            PlaybackMode::CinemaVideo
+                        } else {
+                            PlaybackMode::AudioStudio
+                        };
+                        for extra in items.into_iter().skip(1) {
+                            shell.enqueue_item(extra, cx);
+                        }
+                        shell.play_item(first, mode, true, cx);
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn scan_local_folder_dialog(&mut self, cx: &mut Context<Self>) {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            let folder = rfd::FileDialog::new().pick_folder();
+            let _ = tx.send(folder);
+        });
+
+        let yt = self.services.yt.clone();
+        let rt = Arc::clone(&self.services.runtime);
+        cx.spawn(async move |this, cx| {
+            let Ok(Some(dir)) = rx.await else {
+                return;
+            };
+            let (tx2, rx2) = tokio::sync::oneshot::channel();
+            rt.spawn(async move {
+                let res = yt.scan_local_directory(&dir, true).await;
+                let _ = tx2.send(res);
+            });
+            if let Ok(Ok(items)) = rx2.await {
+                let _ = this.update(cx, |shell, cx| {
+                    let count = items.len();
+                    for item in items {
+                        if !shell.local_items.iter().any(|l| l.id == item.id) {
+                            shell.local_items.push(item);
+                        }
+                    }
+                    shell.set_notice(format!("Added {count} local items"), cx);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn enqueue_item(&mut self, item: MediaItem, cx: &mut Context<Self>) {
+        if let Some(ref u) = item.thumbnail_url {
+            self.ensure_thumbnail(u, cx);
+        }
+        if !self.queue.iter().any(|q| q.id == item.id) {
+            self.queue.push(item);
+            self.set_notice("Added to queue", cx);
+        }
+        cx.notify();
+    }
+
+    /// Insert `item` immediately after the currently playing track (or at index 0 when idle).
+    pub fn play_next_item(&mut self, item: MediaItem, cx: &mut Context<Self>) {
+        if let Some(ref u) = item.thumbnail_url {
+            self.ensure_thumbnail(u, cx);
+        }
+        // Remove existing duplicate first if not currently playing
+        if let Some(existing) = self.queue.iter().position(|q| q.id == item.id) {
+            if self.queue_index != Some(existing) {
+                self.queue.remove(existing);
+                if let Some(cur) = self.queue_index {
+                    if cur > existing {
+                        self.queue_index = Some(cur - 1);
+                    }
+                }
+            } else {
+                return;
+            }
+        }
+        let insert_at = self
+            .queue_index
+            .map(|i| (i + 1).min(self.queue.len()))
+            .unwrap_or(0);
+        self.queue.insert(insert_at, item);
+        self.set_notice("Playing next", cx);
+        cx.notify();
+    }
+
+    /// Reorder a track in `Up Next` via native drag-and-drop without interrupting active playback.
+    pub fn reorder_queue(&mut self, from_idx: usize, mut to_idx: usize, cx: &mut Context<Self>) {
+        if from_idx >= self.queue.len() || to_idx > self.queue.len() || from_idx == to_idx {
+            cx.notify();
+            return;
+        }
+        let item = self.queue.remove(from_idx);
+        if to_idx > from_idx {
+            to_idx = to_idx.saturating_sub(1);
+        }
+        let dest = to_idx.min(self.queue.len());
+        self.queue.insert(dest, item);
+
+        // Keep `queue_index` pointing at the exact same currently playing track!
+        if let Some(cur) = self.queue_index {
+            self.queue_index = Some(if cur == from_idx {
+                dest
+            } else if from_idx < cur && dest >= cur {
+                cur.saturating_sub(1)
+            } else if from_idx > cur && dest <= cur {
+                cur + 1
+            } else {
+                cur
+            });
+        }
+        cx.notify();
+    }
+
+    // -------------------------------------------------------------------------
+    // Right-Click GPUI Glass Context Menu Helpers (#109)
+    // -------------------------------------------------------------------------
+
+    pub fn open_context_menu(
+        &mut self,
+        item: MediaItem,
+        position: Point<Pixels>,
+        origin: ContextMenuOrigin,
+        resume_sec: Option<f64>,
+        cx: &mut Context<Self>,
+    ) {
+        self.account_popover_open = false;
+        self.context_menu = Some(ContextMenuState {
+            item,
+            position,
+            origin,
+            resume_sec,
+            submenu: None,
+            selected: 0,
+            opened_at: Instant::now(),
+        });
+        cx.notify();
+    }
+
+    pub fn close_context_menu(&mut self, cx: &mut Context<Self>) {
+        if self.context_menu.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub fn completed_download_for(&self, item_id: &str) -> Option<DownloadRecord> {
+        self.downloads
+            .iter()
+            .find(|d| {
+                d.media_id == item_id
+                    && d.status == zeflux_core::DownloadStatus::Completed
+                    && d.output_path.as_ref().is_some_and(|p| p.exists())
+            })
+            .cloned()
+    }
+
+    pub fn youtube_watch_url(item: &MediaItem, at_sec: Option<f64>) -> Option<String> {
+        let vid = item.source.youtube_id()?;
+        if let Some(sec) = at_sec.filter(|&s| s >= 1.0) {
+            Some(format!("https://www.youtube.com/watch?v={vid}&t={}s", sec as u64))
+        } else {
+            Some(format!("https://www.youtube.com/watch?v={vid}"))
+        }
+    }
+
+    pub fn copy_youtube_url(
+        &mut self,
+        item: &MediaItem,
+        at_sec: Option<f64>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(url) = Self::youtube_watch_url(item, at_sec) {
+            cx.write_to_clipboard(ClipboardItem::new_string(url));
+            self.set_notice(
+                if at_sec.is_some() {
+                    "Copied link with timestamp"
+                } else {
+                    "Copied link"
+                },
+                cx,
+            );
+        }
+    }
+
+    pub fn open_in_browser(&self, item: &MediaItem) {
+        if let Some(url) = Self::youtube_watch_url(item, None) {
+            let _ = std::process::Command::new("/usr/bin/open")
+                .arg(url)
+                .spawn();
+        }
+    }
+
+    pub fn save_to_watch_later(&mut self, item: &MediaItem, cx: &mut Context<Self>) {
+        if self.active_account.is_some() && !self.incognito_mode {
+            if let Some(vid) = item.source.youtube_id().map(ToString::to_string) {
+                let yt = self.services.yt.clone();
+                self.services.runtime.spawn(async move {
+                    let _ = yt.add_to_youtube_playlist("WL", &vid).await;
+                });
+                if !self.watch_later_items.iter().any(|w| w.id == item.id) {
+                    self.watch_later_items.insert(0, item.clone());
+                }
+                self.set_notice("Saved to Watch Later", cx);
+                cx.notify();
+                return;
+            }
+        }
+        // Local-first fallback: create or append to local "Watch Later" SQLite playlist
+        let pl_id = self
+            .playlists
+            .iter()
+            .find(|p| p.name.eq_ignore_ascii_case("Watch Later"))
+            .map(|p| p.id.clone())
+            .or_else(|| {
+                self.services
+                    .store
+                    .create_playlist("Watch Later", None)
+                    .ok()
+                    .map(|p| p.id)
+            });
+        if let Some(pid) = pl_id {
+            let _ = self.services.store.add_to_playlist(&pid, item);
+            self.playlists = self.services.store.list_playlists().unwrap_or_default();
+            self.set_notice("Saved to Watch Later", cx);
+        }
+        cx.notify();
+    }
+
+    pub fn delete_history_entry(&mut self, media_id: &str, cx: &mut Context<Self>) {
+        let _ = self.services.store.delete_history_item(media_id);
+        self.history.retain(|h| h.item.id != media_id);
+        self.set_notice("Removed from history", cx);
+        cx.notify();
+    }
+
+    pub fn remove_from_queue(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if idx < self.queue.len() {
+            self.queue.remove(idx);
+            if let Some(cur) = self.queue_index {
+                if cur == idx {
+                    self.queue_index = None;
+                } else if cur > idx {
+                    self.queue_index = Some(cur - 1);
+                }
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn play_next(&mut self, cx: &mut Context<Self>) {
+        if self.queue.is_empty() {
+            return;
+        }
+        let next_idx = match self.queue_index {
+            Some(i) if i + 1 < self.queue.len() => i + 1,
+            _ => 0,
+        };
+        if let Some(item) = self.queue.get(next_idx).cloned() {
+            self.queue_index = Some(next_idx);
+            let mode = self.playback_mode;
+            self.play_item(item, mode, self.route == ActiveRoute::Stage, cx);
+        }
+    }
+
+    pub fn play_prev(&mut self, cx: &mut Context<Self>) {
+        if self.snapshot.position_sec > 3.0 {
+            self.seek_to(0.0, cx);
+            return;
+        }
+        if self.queue.is_empty() {
+            return;
+        }
+        let prev_idx = match self.queue_index {
+            Some(i) if i > 0 => i - 1,
+            _ => self.queue.len() - 1,
+        };
+        if let Some(item) = self.queue.get(prev_idx).cloned() {
+            self.queue_index = Some(prev_idx);
+            let mode = self.playback_mode;
+            self.play_item(item, mode, self.route == ActiveRoute::Stage, cx);
+        }
+    }
+
+    pub fn toggle_play_pause(&mut self, cx: &mut Context<Self>) {
+        if self.current_item.is_none() {
+            if let FeedState::Loaded(ref items) = self.watch_feed {
+                if let Some(first) = items.first().cloned() {
+                    self.play_item(first, PlaybackMode::CinemaVideo, true, cx);
+                    return;
+                }
+            }
+        }
+        let playing = self.services.media.toggle_play();
+        if playing {
+            self.paused_since = None;
+        } else {
+            self.paused_since = Some(Instant::now());
+        }
+        self.snapshot = self.services.media.snapshot();
+        self.last_pointer_activity = Instant::now();
+        self.video_hud_opacity
+            .set_target(self.target_video_hud_opacity());
+        if self.route == ActiveRoute::Stage && self.playback_mode == PlaybackMode::CinemaVideo {
+            self.video_hud_ripple = Some((
+                if playing {
+                    VideoHudRippleKind::Play
+                } else {
+                    VideoHudRippleKind::Pause
+                },
+                Instant::now(),
+            ));
+        }
+        self.ensure_tick_loop(cx);
+        cx.notify();
+    }
+
+    pub fn morph_playback_mode(&mut self, cx: &mut Context<Self>) {
+        let next = self.playback_mode.toggle();
+        self.set_playback_mode(next, cx);
+        macos_window::trigger_haptic_alignment();
+    }
+
+    pub fn set_playback_mode(&mut self, mode: PlaybackMode, cx: &mut Context<Self>) {
+        if mode == self.playback_mode {
+            return;
+        }
+        if mode == PlaybackMode::CinemaVideo && !self.snapshot.has_video {
+            self.set_notice("Audio only track", cx);
+            return;
+        }
+        self.playback_mode = mode;
+        self.stage_mode_spring.set_target(match mode {
+            PlaybackMode::CinemaVideo => 0.0,
+            PlaybackMode::AudioStudio => 1.0,
+        });
+        self.stage_morph_spring.snap(0.97);
+        self.stage_morph_spring.set_target(1.0);
+        self.services.media.set_mode(mode);
+        if mode == PlaybackMode::CinemaVideo
+            && self.route == ActiveRoute::Stage
+            && self.preferred_atmosphere == Atmosphere::EditorialLight
+        {
+            self.stage_cinema_auto = true;
+        }
+        self.sync_atmosphere_target(cx);
+        self.sync_shared_bridge();
+        self.ensure_tick_loop(cx);
+        cx.notify();
+    }
+
+    pub fn cycle_visualizer(&mut self, cx: &mut Context<Self>) {
+        self.set_visualizer_mode(self.visualizer_mode.next(), cx);
+    }
+
+    pub fn set_visualizer_mode(&mut self, mode: VisualizerMode, cx: &mut Context<Self>) {
+        if mode != self.visualizer_mode {
+            if let Some(old_prev) = self.prev_shader_frame_slot.take() {
+                self.pending_drop_images.push(old_prev);
+            }
+            // Move ownership of outgoing shader texture into `prev_shader_frame_slot` so
+            // `update_stage_surfaces` never double-drops it while it is crossfading out (#158, #162).
+            if let Some(cur) = self.shader_frame_slot.take() {
+                self.prev_shader_frame_slot = Some(cur);
+            }
+            self.viz_fade_start = Some(Instant::now());
+        }
+        self.visualizer_mode = mode;
+        self.stage_viz_spring.set_target(Self::viz_slot(mode));
+        self.save_preferences();
+        self.sync_shared_bridge();
+        self.ensure_tick_loop(cx);
+        cx.notify();
+    }
+
+    pub fn seek_to(&mut self, sec: f64, cx: &mut Context<Self>) {
+        let dur = self.effective_duration_sec();
+        let clamped = if dur > 0.0 {
+            sec.clamp(0.0, dur)
+        } else {
+            sec.max(0.0)
+        };
+        // Clear stale video frame immediately so seek never freezes on the old scene
+        if self.playback_mode == PlaybackMode::CinemaVideo {
+            self.clear_video_slot_pending = true;
+            self.video_frame_gen = 0;
+        }
+        self.services.media.seek(clamped);
+        self.snapshot = self.services.media.snapshot();
+        cx.notify();
+    }
+
+    pub fn seek_relative(&mut self, delta_sec: f64, cx: &mut Context<Self>) {
+        let target = (self.snapshot.position_sec + delta_sec).max(0.0);
+        self.seek_to(target, cx);
+        if self.route == ActiveRoute::Stage && self.playback_mode == PlaybackMode::CinemaVideo {
+            let kind = if delta_sec < 0.0 {
+                VideoHudRippleKind::SeekBack10
+            } else {
+                VideoHudRippleKind::SeekForward10
+            };
+            self.trigger_video_ripple(kind, cx);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Apple TV+ / IINA On-Video Hover Glass HUD Controls (#176)
+    // -------------------------------------------------------------------------
+
+    pub fn format_speed_label(speed: f32) -> String {
+        let rounded = (speed * 100.0).round() as i32;
+        match rounded {
+            50 => "0.5×".to_string(),
+            75 => "0.75×".to_string(),
+            100 => "1×".to_string(),
+            125 => "1.25×".to_string(),
+            150 => "1.5×".to_string(),
+            200 => "2×".to_string(),
+            _ => format!("{speed:.2}×"),
+        }
+    }
+
+    pub fn active_quality_badge(&self) -> String {
+        if let Some(q) = self.video_quality_override {
+            return q.label().to_string();
+        }
+        if let Some(h) = self
+            .current_item
+            .as_ref()
+            .and_then(|i| i.video_stream.as_ref())
+            .and_then(|v| v.height)
+        {
+            if h >= 2160 {
+                return "4K".to_string();
+            } else if h >= 1440 {
+                return "1440p".to_string();
+            } else if h >= 1080 {
+                return "1080p".to_string();
+            } else if h >= 720 {
+                return "720p".to_string();
+            } else if h > 0 {
+                return format!("{h}p");
+            }
+        }
+        self.strings().quality_auto.to_string()
+    }
+
+    pub fn trigger_video_ripple(&mut self, kind: VideoHudRippleKind, cx: &mut Context<Self>) {
+        if self.route == ActiveRoute::Stage && self.playback_mode == PlaybackMode::CinemaVideo {
+            self.video_hud_ripple = Some((kind, Instant::now()));
+            self.ensure_tick_loop(cx);
+            cx.notify();
+        }
+    }
+
+    /// Direct video canvas interaction:
+    /// - Single click: dismiss open HUD menu if any, otherwise toggle Play/Pause + center ripple.
+    /// - Double click: restore prior playback state if click-1 flipped it, then toggle Fullscreen + ripple!
+    pub fn handle_video_surface_click(
+        &mut self,
+        click_count: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.note_pointer_activity(cx);
+        if self.video_hud_menu.is_some() {
+            self.video_hud_menu = None;
+            cx.notify();
+            return;
+        }
+        if click_count >= 2 {
+            // Undo the click-1 play/pause flip so double-clicking to Fullscreen keeps film state intact
+            if let Some((ts, was_playing)) = self.last_video_click.take() {
+                if ts.elapsed() < Duration::from_millis(420) && self.snapshot.is_playing != was_playing
+                {
+                    if was_playing {
+                        self.services.media.play();
+                        self.paused_since = None;
+                    } else {
+                        self.services.media.pause();
+                        self.paused_since = Some(Instant::now());
+                    }
+                    self.snapshot = self.services.media.snapshot();
+                }
+            }
+            window.toggle_fullscreen();
+            self.trigger_video_ripple(VideoHudRippleKind::Fullscreen, cx);
+        } else {
+            let was_playing = self.snapshot.is_playing;
+            self.last_video_click = Some((Instant::now(), was_playing));
+            self.toggle_play_pause(cx);
+        }
+    }
+
+    pub fn toggle_video_hud_menu(&mut self, menu: VideoHudMenu, cx: &mut Context<Self>) {
+        self.video_hud_menu = if self.video_hud_menu == Some(menu) {
+            None
+        } else {
+            Some(menu)
+        };
+        self.note_pointer_activity(cx);
+        cx.notify();
+    }
+
+    pub fn set_playback_speed(&mut self, speed: f32, cx: &mut Context<Self>) {
+        let clamped = speed.clamp(0.5, 2.0);
+        self.playback_speed = clamped;
+        self.services.media.set_playback_speed(clamped);
+        self.snapshot = self.services.media.snapshot();
+        self.video_hud_menu = None;
+        self.set_notice(
+            format!(
+                "{} {}",
+                self.strings().speed_label,
+                Self::format_speed_label(clamped)
+            ),
+            cx,
+        );
+        self.note_pointer_activity(cx);
+        cx.notify();
+    }
+
+    /// Re-resolve the active YouTube stream at the chosen `VideoQuality` (or `None` for Auto)
+    /// and seamlessly resume at the exact current `position_sec` (#176).
+    pub fn switch_video_quality(
+        &mut self,
+        quality: Option<VideoQuality>,
+        cx: &mut Context<Self>,
+    ) {
+        self.video_hud_menu = None;
+        self.video_quality_override = quality;
+        if let Some(q) = quality {
+            self.settings.preferred_video_quality = q;
+            self.save_app_settings(cx);
+        }
+        let Some(vid) = self
+            .current_item
+            .as_ref()
+            .and_then(|i| i.source.youtube_id())
+            .map(ToString::to_string)
+        else {
+            cx.notify();
+            return;
+        };
+
+        let my_gen = self.play_generation;
+        let resume_pos = self.snapshot.position_sec;
+        let was_playing = self.snapshot.is_playing;
+        let label = quality
+            .map(|q| q.label().to_string())
+            .unwrap_or_else(|| self.strings().quality_auto.to_string());
+        self.is_resolving_stream = true;
+        self.set_notice(format!("{} · {label}…", self.strings().quality_label), cx);
+
+        let yt = self.services.yt.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.services.runtime.spawn(async move {
+            let res = match quality {
+                Some(q) => yt.resolve_stream_with_quality(&vid, q).await,
+                None => yt.resolve_stream(&vid).await,
+            };
+            let _ = tx.send(res);
+        });
+
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.await {
+                let _ = this.update(cx, |shell, cx| {
+                    if shell.play_generation != my_gen {
+                        return;
+                    }
+                    shell.is_resolving_stream = false;
+                    match res {
+                        Ok(resolved) => {
+                            let mut updated = resolved.item.clone();
+                            if updated.thumbnail_url.is_none() {
+                                updated.thumbnail_url = shell
+                                    .current_item
+                                    .as_ref()
+                                    .and_then(|i| i.thumbnail_url.clone());
+                            }
+                            if updated.channel_avatar_url.is_none() {
+                                updated.channel_avatar_url = shell
+                                    .current_item
+                                    .as_ref()
+                                    .and_then(|i| i.channel_avatar_url.clone());
+                            }
+                            let audio_url = resolved
+                                .audio_stream
+                                .as_ref()
+                                .map(|s| s.url.clone())
+                                .or_else(|| resolved.video_stream.as_ref().map(|s| s.url.clone()));
+                            let video_url = resolved.video_stream.as_ref().map(|s| s.url.clone());
+                            let dur = (updated.duration_sec > 0.0).then_some(updated.duration_sec);
+                            if let Some(a_url) = audio_url {
+                                shell.clear_video_slot_pending = true;
+                                shell.video_frame_gen = 0;
+                                shell.current_item = Some(updated);
+                                shell.services.media.play_media_from(
+                                    a_url,
+                                    video_url,
+                                    dur,
+                                    resume_pos.max(0.0),
+                                    shell.playback_mode,
+                                );
+                                if !was_playing {
+                                    shell.services.media.pause();
+                                    shell.paused_since = Some(Instant::now());
+                                }
+                                shell.snapshot = shell.services.media.snapshot();
+                                shell.playback_speed = shell.snapshot.playback_speed;
+                                shell.set_notice(
+                                    format!("{} · {label}", shell.strings().quality_label),
+                                    cx,
+                                );
+                                shell.sync_shared_bridge();
+                            }
+                        }
+                        Err(err) => {
+                            shell.set_notice(format!("Quality error: {err}"), cx);
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn toggle_video_captions(&mut self, cx: &mut Context<Self>) {
+        self.video_captions_enabled = !self.video_captions_enabled;
+        self.video_hud_menu = None;
+        self.note_pointer_activity(cx);
+        cx.notify();
+    }
+
+    pub fn toggle_video_fill_mode(&mut self, cx: &mut Context<Self>) {
+        self.video_fill_mode = !self.video_fill_mode;
+        self.video_hud_menu = None;
+        self.note_pointer_activity(cx);
+        cx.notify();
+    }
+
+    pub fn toggle_loop_track(&mut self, cx: &mut Context<Self>) {
+        self.loop_current_track = !self.loop_current_track;
+        self.video_hud_menu = None;
+        self.note_pointer_activity(cx);
+        cx.notify();
+    }
+
+    pub fn set_volume(&mut self, vol: f32, cx: &mut Context<Self>) {
+        let clamped = vol.clamp(0.0, 1.0);
+        if clamped > 0.01 {
+            self.pre_mute_volume = clamped;
+        }
+        self.services.media.set_volume(clamped);
+        self.snapshot = self.services.media.snapshot();
+        self.save_preferences();
+        cx.notify();
+    }
+
+    pub fn toggle_mute_volume(&mut self, cx: &mut Context<Self>) {
+        if self.snapshot.volume > 0.01 {
+            self.pre_mute_volume = self.snapshot.volume;
+            self.set_volume(0.0, cx);
+        } else {
+            let restore = self.pre_mute_volume.clamp(0.2, 1.0);
+            self.set_volume(restore, cx);
+        }
+    }
+
+    pub fn toggle_mic(&mut self, cx: &mut Context<Self>) {
+        let active = self.services.media.toggle_mic();
+        self.snapshot = self.services.media.snapshot();
+        if active {
+            self.paused_since = None;
+            self.set_notice("Mic input active", cx);
+        }
+        cx.notify();
+    }
+
+    pub fn undo_sponsor_skip(&mut self, cx: &mut Context<Self>) {
+        if let Some(toast) = self.sponsor_toast.take() {
+            self.seek_to(toast.skipped_from_sec, cx);
+        }
+    }
+
+    pub fn effective_duration_sec(&self) -> f64 {
+        if self.snapshot.duration_sec > 0.0 {
+            self.snapshot.duration_sec
+        } else {
+            self.current_item
+                .as_ref()
+                .map(|i| i.duration_sec)
+                .unwrap_or(0.0)
+        }
+    }
+
+    pub fn effective_peaks(&self) -> Vec<f32> {
+        let live = self.services.media.waveform_peaks();
+        if !live.is_empty() {
+            return live;
+        }
+        if !self.cached_peaks.is_empty() {
+            return self.cached_peaks.clone();
+        }
+        if let Some(ref item) = self.current_item {
+            let seed = scene_seed_from_id(&item.id);
+            return (0..96)
+                .map(|i| {
+                    let x = i as f32 / 96.0;
+                    let env = (x * std::f32::consts::PI).sin().powf(0.45);
+                    let w1 = (x * 19.0 + seed * 12.0).sin() * 0.28;
+                    let w2 = (x * 43.0 + seed * 27.0).cos() * 0.18;
+                    let w3 = (x * 89.0 + seed * 7.0).sin() * 0.11;
+                    (0.24 + (0.48 + w1 + w2 + w3) * env).clamp(0.10, 0.96)
+                })
+                .collect();
+        }
+        Vec::new()
+    }
+
+    pub fn active_lyric_index(&self) -> Option<usize> {
+        if self.lyrics.is_empty() {
+            return None;
+        }
+        let pos = (self.snapshot.position_sec + self.lyrics_offset_sec).max(0.0);
+        let mut active = None;
+        for (idx, line) in self.lyrics.iter().enumerate() {
+            if line.time_sec <= pos + 0.12 {
+                active = Some(idx);
+            } else {
+                break;
+            }
+        }
+        active
+    }
+
+    pub fn adjust_lyrics_offset(&mut self, delta_sec: f64, cx: &mut Context<Self>) {
+        self.lyrics_offset_sec = ((self.lyrics_offset_sec + delta_sec) * 10.0).round() / 10.0;
+        self.lyrics_offset_sec = self.lyrics_offset_sec.clamp(-15.0, 15.0);
+        cx.notify();
+    }
+
+    pub fn reset_lyrics_offset(&mut self, cx: &mut Context<Self>) {
+        self.lyrics_offset_sec = 0.0;
+        cx.notify();
+    }
+
+    // -------------------------------------------------------------------------
+    // Pro 10-Band EQ, DSP & Procedural Ambient Controls
+    // -------------------------------------------------------------------------
+
+    pub fn apply_dsp(&mut self, dsp: DspSettings, cx: &mut Context<Self>) {
+        self.services.media.set_dsp(dsp);
+        self.snapshot = self.services.media.snapshot();
+        self.save_preferences();
+        cx.notify();
+    }
+
+    pub fn set_eq_band(&mut self, band_idx: usize, gain_db: f32, cx: &mut Context<Self>) {
+        let mut dsp = self.snapshot.dsp.clone();
+        dsp.set_band_gain(band_idx, gain_db);
+        dsp.custom_preset_name = None;
+        if band_idx < 10 {
+            // Instant 1:1 tracking on manual drag (zero lag)
+            self.eq_display_gains[band_idx].snap(dsp.gains_db[band_idx]);
+        }
+        self.apply_dsp(dsp, cx);
+    }
+
+    pub fn set_eq_preamp(&mut self, preamp_db: f32, cx: &mut Context<Self>) {
+        let mut dsp = self.snapshot.dsp.clone();
+        dsp.set_preamp_db(preamp_db);
+        self.preamp_display_spring.snap(dsp.preamp_db);
+        self.apply_dsp(dsp, cx);
+    }
+
+    pub fn toggle_eq_bypass(&mut self, cx: &mut Context<Self>) {
+        let mut dsp = self.snapshot.dsp.clone();
+        dsp.bypass = !dsp.bypass;
+        self.apply_dsp(dsp, cx);
+    }
+
+    pub fn apply_eq_preset(&mut self, preset: EqPreset, cx: &mut Context<Self>) {
+        let mut dsp = self.snapshot.dsp.clone();
+        dsp.apply_preset(preset);
+        dsp.custom_preset_name = None;
+        for (i, spring) in self.eq_display_gains.iter_mut().enumerate() {
+            spring.set_target(dsp.gains_db[i]);
+        }
+        self.preamp_display_spring.set_target(dsp.preamp_db);
+        self.apply_dsp(dsp, cx);
+        self.ensure_tick_loop(cx);
+    }
+
+    pub fn apply_custom_eq_preset(&mut self, preset: &CustomEqPreset, cx: &mut Context<Self>) {
+        let mut dsp = self.snapshot.dsp.clone();
+        dsp.apply_custom_preset(preset);
+        for (i, spring) in self.eq_display_gains.iter_mut().enumerate() {
+            spring.set_target(dsp.gains_db[i]);
+        }
+        self.preamp_display_spring.set_target(dsp.preamp_db);
+        self.apply_dsp(dsp, cx);
+        self.ensure_tick_loop(cx);
+    }
+
+    pub fn reset_eq(&mut self, cx: &mut Context<Self>) {
+        let mut dsp = self.snapshot.dsp.clone();
+        dsp.apply_preset(EqPreset::Flat);
+        dsp.preamp_db = 0.0;
+        dsp.bypass = false;
+        dsp.custom_preset_name = None;
+        for spring in &mut self.eq_display_gains {
+            spring.set_target(0.0);
+        }
+        self.preamp_display_spring.set_target(0.0);
+        self.apply_dsp(dsp, cx);
+        self.ensure_tick_loop(cx);
+    }
+
+    pub fn save_current_custom_eq_preset(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let name = self.eq_preset_name_input.trim().to_string();
+        if name.is_empty() {
+            return;
+        }
+        let dsp = &self.snapshot.dsp;
+        if let Ok(saved) =
+            self.services
+                .store
+                .save_custom_eq_preset(&name, dsp.preamp_db, dsp.gains_db)
+        {
+            self.custom_eq_presets = self
+                .services
+                .store
+                .list_custom_eq_presets()
+                .unwrap_or_default();
+            let mut next_dsp = self.snapshot.dsp.clone();
+            next_dsp.apply_custom_preset(&saved);
+            self.apply_dsp(next_dsp, cx);
+            self.eq_preset_name_input.clear();
+            self.eq_preset_input_open = false;
+            self.input_marked_range = None;
+            window.focus(&self.focus_handle);
+            self.set_notice(format!("Saved preset \"{name}\""), cx);
+        }
+    }
+
+    pub fn delete_custom_eq_preset(&mut self, name: &str, cx: &mut Context<Self>) {
+        if self
+            .services
+            .store
+            .delete_custom_eq_preset(name)
+            .unwrap_or(false)
+        {
+            self.custom_eq_presets = self
+                .services
+                .store
+                .list_custom_eq_presets()
+                .unwrap_or_default();
+            cx.notify();
+        }
+    }
+
+    pub fn apply_ambient(&mut self, ambient: AmbientSettings, cx: &mut Context<Self>) {
+        self.services.media.set_ambient(ambient);
+        self.snapshot = self.services.media.snapshot();
+        self.save_preferences();
+        cx.notify();
+    }
+
+    pub fn set_sleep_timer(&mut self, mins: Option<u32>, cx: &mut Context<Self>) {
+        self.services.media.set_sleep_timer(mins);
+        self.snapshot = self.services.media.snapshot();
+        self.save_preferences();
+        cx.notify();
+    }
+
+    // -------------------------------------------------------------------------
+    // Dual-Mode Smart Downloads, Subscriptions & Playlists (SQLite)
+    // -------------------------------------------------------------------------
+
+    pub fn start_download(&mut self, item: &MediaItem, kind: DownloadKind, cx: &mut Context<Self>) {
+        let custom_dir = Some(self.settings.effective_download_dir(kind));
+        let cookies_txt = if !self.incognito_mode {
+            self.services
+                .auth
+                .active_secrets()
+                .and_then(|s| s.netscape_cookies_txt)
+        } else {
+            None
+        };
+        match self
+            .services
+            .downloads
+            .enqueue_with_options(item, kind, custom_dir, cookies_txt)
+        {
+            Ok(_) => {
+                self.downloads = self.services.downloads.list_jobs();
+                self.download_menu_item = None;
+                self.set_notice(format!("Downloading {}", kind.label()), cx);
+            }
+            Err(err) => {
+                self.set_notice(format!("Download error: {err}"), cx);
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn cancel_download(&mut self, job_id: &str, cx: &mut Context<Self>) {
+        self.services.downloads.cancel(job_id);
+        self.downloads = self.services.downloads.list_jobs();
+        cx.notify();
+    }
+
+    pub fn delete_download(&mut self, job_id: &str, cx: &mut Context<Self>) {
+        let _ = self.services.downloads.delete_job(job_id, false);
+        self.downloads = self.services.downloads.list_jobs();
+        cx.notify();
+    }
+
+    pub fn reveal_download(&self, path: &PathBuf) {
+        let _ = reveal_in_finder(path);
+    }
+
+    pub fn play_completed_download(&mut self, rec: &DownloadRecord, cx: &mut Context<Self>) {
+        let Some(ref path) = rec.output_path else {
+            return;
+        };
+        let mut item = MediaItem::from_local_file(path.clone(), &rec.title, &rec.channel);
+        item.thumbnail_url = rec.thumbnail_url.clone();
+        item.is_music = rec.kind.is_audio_only();
+        let mode = if rec.kind.is_audio_only() {
+            PlaybackMode::AudioStudio
+        } else {
+            PlaybackMode::CinemaVideo
+        };
+        self.play_item(item, mode, true, cx);
+    }
+
+    pub fn toggle_subscription_for_item(&mut self, item: &MediaItem, cx: &mut Context<Self>) {
+        let channel_id = item
+            .channel_id
+            .clone()
+            .filter(|c| !c.is_empty())
+            .unwrap_or_else(|| format!("ch:{}", item.channel.to_lowercase()));
+        let subscribed = self
+            .services
+            .store
+            .is_subscribed(&channel_id)
+            .unwrap_or(false);
+        let now_subbed = !subscribed;
+        if subscribed {
+            let _ = self.services.store.remove_subscription(&channel_id);
+            self.set_notice(format!("Unsubscribed from {}", item.channel), cx);
+        } else {
+            let sub = ChannelSubscription {
+                channel_id: channel_id.clone(),
+                name: item.channel.clone(),
+                handle: None,
+                avatar_url: item
+                    .channel_avatar_url
+                    .clone()
+                    .or_else(|| item.thumbnail_url.clone()),
+                subscribed_at: chrono::Utc::now().timestamp(),
+                unread: false,
+            };
+            let _ = self.services.store.upsert_subscription(&sub);
+            self.set_notice(format!("Subscribed to {}", item.channel), cx);
+        }
+        if self.active_account.is_some()
+            && !self.incognito_mode
+            && self.settings.two_way_sync_likes
+            && channel_id.starts_with("UC")
+        {
+            let yt = self.services.yt.clone();
+            let cid = channel_id;
+            self.services.runtime.spawn(async move {
+                let _ = yt.set_subscription(&cid, now_subbed).await;
+            });
+        }
+        self.subscriptions = self.services.store.list_subscriptions().unwrap_or_default();
+        self.sort_subscriptions_by_activity();
+        cx.notify();
+    }
+
+    pub fn toggle_subscription_channel(
+        &mut self,
+        channel: &ChannelSubscription,
+        cx: &mut Context<Self>,
+    ) {
+        let channel_id = if !channel.channel_id.is_empty() {
+            channel.channel_id.clone()
+        } else {
+            format!("ch:{}", channel.name.to_lowercase())
+        };
+        let subscribed = self
+            .services
+            .store
+            .is_subscribed(&channel_id)
+            .unwrap_or(false);
+        let now_subbed = !subscribed;
+        if subscribed {
+            let _ = self.services.store.remove_subscription(&channel_id);
+            self.set_notice(format!("Unsubscribed from {}", channel.name), cx);
+        } else {
+            let mut sub = channel.clone();
+            sub.channel_id = channel_id.clone();
+            sub.subscribed_at = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            let _ = self.services.store.upsert_subscription(&sub);
+            self.set_notice(format!("Subscribed to {}", channel.name), cx);
+        }
+        if self.active_account.is_some()
+            && !self.incognito_mode
+            && self.settings.two_way_sync_likes
+            && channel_id.starts_with("UC")
+        {
+            let yt = self.services.yt.clone();
+            let cid_sync = channel_id.clone();
+            self.services.runtime.spawn(async move {
+                let _ = yt.set_subscription(&cid_sync, now_subbed).await;
+            });
+        }
+        self.subscriptions = self.services.store.list_subscriptions().unwrap_or_default();
+        self.sort_subscriptions_by_activity();
+        cx.notify();
+    }
+
+    pub fn is_item_channel_subscribed(&self, item: &MediaItem) -> bool {
+        let cid = item
+            .channel_id
+            .clone()
+            .filter(|c| !c.is_empty())
+            .unwrap_or_else(|| format!("ch:{}", item.channel.to_lowercase()));
+        self.subscriptions.iter().any(|s| s.channel_id == cid)
+    }
+
+    pub fn remove_subscription(&mut self, channel_id: &str, cx: &mut Context<Self>) {
+        let _ = self.services.store.remove_subscription(channel_id);
+        self.subscriptions = self.services.store.list_subscriptions().unwrap_or_default();
+        self.sort_subscriptions_by_activity();
+        cx.notify();
+    }
+
+    pub fn create_playlist_from_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.new_playlist_name_input.trim().to_string();
+        if name.is_empty() {
+            return;
+        }
+        if let Ok(pl) = self.services.store.create_playlist(&name, None) {
+            self.playlists = self.services.store.list_playlists().unwrap_or_default();
+            self.selected_playlist_id = Some(pl.id.clone());
+            self.selected_playlist_items.clear();
+            self.new_playlist_name_input.clear();
+            self.new_playlist_input_open = false;
+            self.input_marked_range = None;
+            window.focus(&self.focus_handle);
+            self.set_notice(format!("Created \"{name}\""), cx);
+        }
+        cx.notify();
+    }
+
+    pub fn select_playlist(&mut self, playlist_id: String, cx: &mut Context<Self>) {
+        self.selected_playlist_items = self
+            .services
+            .store
+            .list_playlist_items(&playlist_id)
+            .unwrap_or_default();
+        self.selected_playlist_id = Some(playlist_id);
+        cx.notify();
+    }
+
+    pub fn add_item_to_playlist(
+        &mut self,
+        playlist_id: &str,
+        item: &MediaItem,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .services
+            .store
+            .add_to_playlist(playlist_id, item)
+            .is_ok()
+        {
+            self.playlists = self.services.store.list_playlists().unwrap_or_default();
+            if self.selected_playlist_id.as_deref() == Some(playlist_id) {
+                self.selected_playlist_items = self
+                    .services
+                    .store
+                    .list_playlist_items(playlist_id)
+                    .unwrap_or_default();
+            }
+            self.playlist_picker_item = None;
+            self.set_notice("Saved to playlist", cx);
+        }
+        cx.notify();
+    }
+
+    pub fn save_queue_as_playlist(&mut self, cx: &mut Context<Self>) {
+        if self.queue.is_empty() {
+            return;
+        }
+        let name = format!("Queue {}", chrono::Local::now().format("%b %d %H:%M"));
+        if let Ok(pl) = self.services.store.create_playlist(&name, None) {
+            for item in &self.queue {
+                let _ = self.services.store.add_to_playlist(&pl.id, item);
+            }
+            self.playlists = self.services.store.list_playlists().unwrap_or_default();
+            self.set_notice(format!("Saved \"{name}\""), cx);
+        }
+        cx.notify();
+    }
+
+    pub fn delete_playlist(&mut self, playlist_id: &str, cx: &mut Context<Self>) {
+        let _ = self.services.store.delete_playlist(playlist_id);
+        self.playlists = self.services.store.list_playlists().unwrap_or_default();
+        if self.selected_playlist_id.as_deref() == Some(playlist_id) {
+            self.selected_playlist_id = self.playlists.first().map(|p| p.id.clone());
+            self.selected_playlist_items = self
+                .selected_playlist_id
+                .as_deref()
+                .and_then(|id| self.services.store.list_playlist_items(id).ok())
+                .unwrap_or_default();
+        }
+        cx.notify();
+    }
+
+    pub fn remove_item_from_playlist(
+        &mut self,
+        playlist_id: &str,
+        item_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let _ = self.services.store.remove_from_playlist(playlist_id, item_id);
+        self.playlists = self.services.store.list_playlists().unwrap_or_default();
+        self.selected_playlist_items = self
+            .services
+            .store
+            .list_playlist_items(playlist_id)
+            .unwrap_or_default();
+        cx.notify();
+    }
+
+    pub fn reload_library_data(&mut self) {
+        self.subscriptions = self.services.store.list_subscriptions().unwrap_or_default();
+        self.history = self.services.store.list_history(50).unwrap_or_default();
+        self.sort_subscriptions_by_activity();
+        self.playlists = self.services.store.list_playlists().unwrap_or_default();
+        if let Some(ref pid) = self.selected_playlist_id {
+            self.selected_playlist_items = self
+                .services
+                .store
+                .list_playlist_items(pid)
+                .unwrap_or_default();
+        }
+        self.downloads = self.services.downloads.list_jobs();
+    }
+
+    // -------------------------------------------------------------------------
+    // Floating Always-on-Top Native PiP Window (`P`)
+    // -------------------------------------------------------------------------
+
+    pub fn toggle_pip_window(&mut self, cx: &mut Context<Self>) {
+        if let Some(handle) = self.pip_window.take() {
+            let _ = handle.update(cx, |_, window, _| {
+                window.remove_window();
+            });
+            cx.notify();
+            return;
+        }
+
+        self.sync_shared_bridge();
+        let services = Arc::clone(&self.services);
+        let bounds = Bounds::centered(None, size(px(360.0), px(216.0)), cx);
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: None,
+            focus: false,
+            show: true,
+            kind: WindowKind::PopUp,
+            is_movable: true,
+            is_resizable: true,
+            is_minimizable: false,
+            window_min_size: Some(size(px(280.0), px(136.0))),
+            ..Default::default()
+        };
+
+        if let Ok(handle) = cx.open_window(options, |window, cx| {
+            macos_window::configure_floating_pip_window(window);
+            cx.new(|cx| PipWindow::new(services, window, cx))
+        }) {
+            self.pip_window = Some(handle);
+        }
+        cx.notify();
+    }
+
+    pub fn sync_shared_bridge(&self) {
+        let mut b = self.services.shared_bridge.write();
+        b.current_item = self.current_item.clone();
+        b.atmosphere_t = self.atmosphere_t;
+        b.playback_mode = self.playback_mode;
+        b.visualizer_mode = self.visualizer_mode;
+        b.marquee_enabled = self.settings.marquee_enabled;
+        b.marquee_speed_px_sec = self.settings.marquee_speed_px_sec;
+        b.chapters = self
+            .current_item
+            .as_ref()
+            .map(|i| i.chapters.clone())
+            .unwrap_or_default();
+        b.sponsors = self.sponsors.clone();
+        b.peaks = self.effective_peaks();
+    }
+
+    // -------------------------------------------------------------------------
+    // Search Focus, Command Palette Live Search & Keyboard/IME Input Handling
+    // -------------------------------------------------------------------------
+
+    pub fn open_command_palette(
+        &mut self,
+        prefill: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.command_palette_open = true;
+        self.about_open = false;
+        self.download_menu_item = None;
+        self.playlist_picker_item = None;
+        self.eq_preset_input_open = false;
+        self.new_playlist_input_open = false;
+        self.input_marked_range = None;
+        self.input_select_all = false;
+        self.cmd_selected = 0;
+        self.cmd_palette_spring.snap(0.0);
+        self.cmd_palette_spring.set_target(1.0);
+        if let Some(q) = prefill {
+            self.cmd_query = q;
+            self.trigger_command_search(cx);
+        }
+        window.focus(&self.search_focus);
+        cx.notify();
+    }
+
+    pub fn open_eq_preset_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.eq_preset_input_open = !self.eq_preset_input_open;
+        self.input_marked_range = None;
+        self.input_select_all = false;
+        if self.eq_preset_input_open {
+            self.new_playlist_input_open = false;
+            window.focus(&self.inline_input_focus);
+        } else {
+            window.focus(&self.focus_handle);
+        }
+        cx.notify();
+    }
+
+    pub fn open_new_playlist_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.new_playlist_input_open = !self.new_playlist_input_open;
+        self.input_marked_range = None;
+        self.input_select_all = false;
+        if self.new_playlist_input_open {
+            self.eq_preset_input_open = false;
+            window.focus(&self.inline_input_focus);
+        } else {
+            window.focus(&self.focus_handle);
+        }
+        cx.notify();
+    }
+
+    pub fn trigger_command_search(&mut self, cx: &mut Context<Self>) {
+        let query = self.cmd_query.trim().to_string();
+        self.cmd_search_seq = self.cmd_search_seq.wrapping_add(1);
+        let seq = self.cmd_search_seq;
+
+        if query.len() < 2 || parse_youtube_url(&query).is_some() {
+            self.cmd_searching = false;
+            self.cmd_loading_more = false;
+            self.cmd_continuation = None;
+            self.cmd_search_results.clear();
+            cx.notify();
+            return;
+        }
+
+        self.cmd_searching = true;
+        self.cmd_loading_more = false;
+        self.cmd_continuation = None;
+        let music_only = self.cmd_music_only;
+        let yt = self.services.yt.clone();
+        let rt = Arc::clone(&self.services.runtime);
+
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(220))
+                .await;
+
+            let still_current = this
+                .update(cx, |shell, _| shell.cmd_search_seq == seq)
+                .unwrap_or(false);
+            if !still_current {
+                return;
+            }
+
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            rt.spawn(async move {
+                let res = yt.search_paged(&query, music_only, None).await;
+                let _ = tx.send(res);
+            });
+
+            if let Ok(result) = rx.await {
+                let _ = this.update(cx, |shell, cx| {
+                    if shell.cmd_search_seq != seq {
+                        return;
+                    }
+                    shell.cmd_searching = false;
+                    if let Ok(page) = result {
+                        let urls: Vec<String> = page
+                            .items
+                            .iter()
+                            .filter_map(|i| i.thumbnail_url.clone())
+                            .take(12)
+                            .collect();
+                        shell.cmd_search_results = page.items;
+                        shell.cmd_continuation = page.continuation;
+                        for u in urls {
+                            shell.ensure_thumbnail(&u, cx);
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn load_more_command_search(&mut self, cx: &mut Context<Self>) {
+        if self.cmd_searching || self.cmd_loading_more {
+            return;
+        }
+        let Some(token) = self.cmd_continuation.clone() else {
+            return;
+        };
+        let query = self.cmd_query.trim().to_string();
+        if query.len() < 2 {
+            return;
+        }
+        self.cmd_loading_more = true;
+        let seq = self.cmd_search_seq;
+        let music_only = self.cmd_music_only;
+        let yt = self.services.yt.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.services.runtime.spawn(async move {
+            let res = yt.search_paged(&query, music_only, Some(&token)).await;
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(result) = rx.await {
+                let _ = this.update(cx, |shell, cx| {
+                    if shell.cmd_search_seq != seq {
+                        return;
+                    }
+                    shell.cmd_loading_more = false;
+                    if let Ok(page) = result {
+                        let mut seen: HashSet<String> = shell
+                            .cmd_search_results
+                            .iter()
+                            .map(|i| i.id.clone())
+                            .collect();
+                        let mut urls = Vec::new();
+                        for item in page.items {
+                            if seen.insert(item.id.clone()) {
+                                if let Some(ref u) = item.thumbnail_url {
+                                    if urls.len() < 8 {
+                                        urls.push(u.clone());
+                                    }
+                                }
+                                shell.cmd_search_results.push(item);
+                            }
+                        }
+                        shell.cmd_continuation = page.continuation;
+                        for u in urls {
+                            shell.ensure_thumbnail(&u, cx);
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn dismiss_modals(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.command_palette_open = false;
+        self.about_open = false;
+        self.settings_open = false;
+        self.sign_in_modal_open = false;
+        self.account_popover_open = false;
+        self.context_menu = None;
+        self.video_hud_menu = None;
+        self.download_menu_item = None;
+        self.playlist_picker_item = None;
+        self.eq_preset_input_open = false;
+        self.new_playlist_input_open = false;
+        self.input_marked_range = None;
+        self.input_select_all = false;
+        self.cmd_palette_spring.set_target(0.0);
+        self.modal_spring.set_target(0.0);
+        window.focus(&self.focus_handle);
+        cx.notify();
+    }
+
+    fn active_input_text(&self) -> Option<&str> {
+        if self.command_palette_open {
+            Some(self.cmd_query.as_str())
+        } else if self.eq_preset_input_open {
+            Some(self.eq_preset_name_input.as_str())
+        } else if self.new_playlist_input_open {
+            Some(self.new_playlist_name_input.as_str())
+        } else {
+            None
+        }
+    }
+
+    fn active_input_mut(&mut self) -> Option<(&mut String, usize, bool)> {
+        if self.command_palette_open {
+            Some((&mut self.cmd_query, 240, true))
+        } else if self.eq_preset_input_open {
+            Some((&mut self.eq_preset_name_input, 32, false))
+        } else if self.new_playlist_input_open {
+            Some((&mut self.new_playlist_name_input, 40, false))
+        } else {
+            None
+        }
+    }
+
+    pub fn handle_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Keyboard navigation (↑ / ↓ / Enter / Esc) when custom GPUI Glass Context Menu is open
+        if self.context_menu.is_some() {
+            let key = event.keystroke.key.as_str();
+            match key {
+                "escape" => {
+                    self.close_context_menu(cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "up" => {
+                    let total = crate::context_menu::context_menu_row_count(self);
+                    if let Some(ref mut cm) = self.context_menu {
+                        if total > 0 {
+                            cm.selected = if cm.selected == 0 {
+                                total - 1
+                            } else {
+                                cm.selected - 1
+                            };
+                            cm.submenu = None;
+                        }
+                    }
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                "down" => {
+                    let total = crate::context_menu::context_menu_row_count(self);
+                    if let Some(ref mut cm) = self.context_menu {
+                        if total > 0 {
+                            cm.selected = (cm.selected + 1) % total;
+                            cm.submenu = None;
+                        }
+                    }
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                "enter" => {
+                    crate::context_menu::execute_selected_context_action(self, window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        if !self.is_text_input_active() {
+            return;
+        }
+        let ks = &event.keystroke;
+        let key = ks.key.as_str();
+
+        if key == "escape" {
+            self.dismiss_modals(window, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if ks.modifiers.platform && key == "k" {
+            if self.command_palette_open {
+                self.dismiss_modals(window, cx);
+            } else {
+                self.open_command_palette(None, window, cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
+
+        // Cmd+A select all
+        if ks.modifiers.platform && key == "a" {
+            self.input_select_all = true;
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+
+        // Cmd+V paste (supports pasting YouTube URLs directly!)
+        if ks.modifiers.platform && key == "v" {
+            if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
+                let cleaned = text.replace(['\r', '\n'], " ");
+                let trimmed = cleaned.trim();
+                let had_select_all = self.input_select_all;
+                let is_search = if let Some((buf, max_len, is_cmd)) = self.active_input_mut() {
+                    if had_select_all {
+                        buf.clear();
+                    }
+                    for ch in trimmed.chars() {
+                        if buf.chars().count() < max_len {
+                            buf.push(ch);
+                        }
+                    }
+                    is_cmd
+                } else {
+                    false
+                };
+                self.input_select_all = false;
+                self.input_marked_range = None;
+                if is_search {
+                    self.cmd_selected = 0;
+                    self.trigger_command_search(cx);
+                }
+            }
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+
+        // Cmd+Backspace clear entire input
+        if ks.modifiers.platform && key == "backspace" {
+            let is_search = if let Some((buf, _, is_cmd)) = self.active_input_mut() {
+                buf.clear();
+                is_cmd
+            } else {
+                false
+            };
+            self.input_marked_range = None;
+            self.input_select_all = false;
+            if is_search {
+                self.cmd_search_results.clear();
+                self.cmd_selected = 0;
+            }
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+
+        // Control keys (Backspace, Delete, Enter, Up, Down)
+        match key {
+            "backspace" | "delete" => {
+                let had_select_all = self.input_select_all;
+                let is_search = if let Some((buf, _, is_cmd)) = self.active_input_mut() {
+                    if had_select_all {
+                        buf.clear();
+                    } else {
+                        buf.pop();
+                    }
+                    is_cmd
+                } else {
+                    false
+                };
+                self.input_select_all = false;
+                self.input_marked_range = None;
+                if is_search {
+                    self.cmd_selected = 0;
+                    self.trigger_command_search(cx);
+                }
+                cx.stop_propagation();
+                cx.notify();
+            }
+            "up" if self.command_palette_open => {
+                self.cmd_selected = self.cmd_selected.saturating_sub(1);
+                cx.stop_propagation();
+                cx.notify();
+            }
+            "down" if self.command_palette_open => {
+                let max_idx = if !self.cmd_search_results.is_empty() {
+                    self.cmd_search_results.len().saturating_sub(1)
+                } else {
+                    8
+                };
+                self.cmd_selected = (self.cmd_selected + 1).min(max_idx);
+                cx.stop_propagation();
+                cx.notify();
+            }
+            "enter" => {
+                if self.command_palette_open {
+                    self.execute_command_palette_selection(window, cx);
+                } else if self.eq_preset_input_open {
+                    self.save_current_custom_eq_preset(window, cx);
+                } else if self.new_playlist_input_open {
+                    self.create_playlist_from_input(window, cx);
+                }
+                cx.stop_propagation();
+            }
+            _ => {
+                // Printable keys are delivered through native macOS `EntityInputHandler`
+                // (`replace_text_in_range` / `replace_and_mark_text_in_range`) for full IME support.
+                // Fallback only if neither focus handle is currently focused on non-IME paths.
+                let ime_focused = self.search_focus.is_focused(window)
+                    || self.inline_input_focus.is_focused(window);
+                if !ime_focused && !ks.modifiers.platform && !ks.modifiers.control {
+                    if let Some(ref ch) = ks.key_char {
+                        if !ch.chars().all(|c| c.is_control()) {
+                            let had_select_all = self.input_select_all;
+                            let is_search =
+                                if let Some((buf, max_len, is_cmd)) = self.active_input_mut() {
+                                    if had_select_all {
+                                        buf.clear();
+                                    }
+                                    if buf.chars().count() < max_len {
+                                        buf.push_str(ch);
+                                    }
+                                    is_cmd
+                                } else {
+                                    false
+                                };
+                            self.input_select_all = false;
+                            if is_search {
+                                self.cmd_selected = 0;
+                                self.trigger_command_search(cx);
+                            }
+                            cx.stop_propagation();
+                            cx.notify();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn execute_command_palette_selection(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let query = self.cmd_query.trim().to_string();
+        if parse_youtube_url(&query).is_some() {
+            let mode = if self.cmd_selected == 1 {
+                PlaybackMode::AudioStudio
+            } else {
+                PlaybackMode::CinemaVideo
+            };
+            self.dismiss_modals(window, cx);
+            self.play_youtube_url(&query, mode, cx);
+            return;
+        }
+
+        if !self.cmd_search_results.is_empty() {
+            let idx = self.cmd_selected.min(self.cmd_search_results.len() - 1);
+            if let Some(item) = self.cmd_search_results.get(idx).cloned() {
+                let mode = if item.is_music || self.cmd_music_only {
+                    PlaybackMode::AudioStudio
+                } else {
+                    PlaybackMode::CinemaVideo
+                };
+                self.dismiss_modals(window, cx);
+                self.play_item(item, mode, true, cx);
+                return;
+            }
+        }
+
+        // If user typed a search query and hit Enter before results arrived, search immediately
+        if !query.is_empty() {
+            self.trigger_command_search(cx);
+            return;
+        }
+
+        // Quick action execution when query is empty
+        let idx = self.cmd_selected;
+        self.dismiss_modals(window, cx);
+        match idx {
+            0 => self.morph_playback_mode(cx),
+            1 => self.cycle_visualizer(cx),
+            2 => {
+                self.set_visualizer_mode(VisualizerMode::Pulse, cx);
+                if self.current_item.is_some() {
+                    self.set_playback_mode(PlaybackMode::AudioStudio, cx);
+                    self.navigate(ActiveRoute::Stage, cx);
+                }
+            }
+            3 => self.toggle_atmosphere(cx),
+            4 => self.open_local_file_dialog(cx),
+            5 => self.toggle_mic(cx),
+            6 => self.toggle_pip_window(cx),
+            7 => self.toggle_inspector(cx),
+            _ => self.open_settings_modal(None, cx),
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Real-Time 120Hz Spring + Video + Audio Tick Loop with True 0 FPS Idle Gating
+    // -------------------------------------------------------------------------
+
+    /// Returns `true` only when there is live motion, playback, active async work, or visible
+    /// marquee/orb animation. When `false`, the timer exits completely (`0` wakeups, `0%` GPU).
+    pub fn needs_live_tick(&self) -> bool {
+        self.has_active_ui_animations()
+            || self
+                .context_menu
+                .as_ref()
+                .is_some_and(|m| m.opened_at.elapsed() < Duration::from_millis(160))
+            || self.snapshot.is_playing
+            || self.snapshot.mic_active
+            || self.is_resolving_stream
+            || self.active_downloads_count() > 0
+            || self.is_text_input_active()
+            || self.sponsor_toast.is_some()
+            || self.status_notice.is_some()
+            || self.pip_window.is_some()
+            || (self.route == ActiveRoute::Listen && self.window_is_active)
+            || (self.route == ActiveRoute::Stage
+                && self.playback_mode == PlaybackMode::CinemaVideo
+                && self.current_item.is_some()
+                && self.snapshot.state == PlaybackState::Buffering)
+            || (self.settings.marquee_enabled
+                && self.window_is_active
+                && self.eco_policy != EcoRenderPolicy::Suspended0Fps
+                && self
+                    .current_item
+                    .as_ref()
+                    .is_some_and(|i| i.title.chars().count() > 26))
+    }
+
+    /// Wake the background animation/playback tick loop on demand (no-op if already running).
+    pub fn ensure_tick_loop(&mut self, cx: &mut Context<Self>) {
+        if self.tick_running || !self.needs_live_tick() {
+            return;
+        }
+        self.tick_running = true;
+        self.last_tick_at = Instant::now();
+
+        cx.spawn(async move |this, cx| {
+            loop {
+                let next_interval = this
+                    .update(cx, |shell, _| {
+                        if !shell.needs_live_tick() {
+                            shell.tick_running = false;
+                            None
+                        } else {
+                            Some(shell.desired_tick_interval_ms())
+                        }
+                    })
+                    .unwrap_or(None);
+
+                let Some(interval_ms) = next_interval else {
+                    break;
+                };
+
+                cx.background_executor()
+                    .timer(Duration::from_millis(interval_ms))
+                    .await;
+
+                let alive = this
+                    .update(cx, |shell, cx| {
+                        shell.on_tick(cx);
+                    })
+                    .is_ok();
+                if !alive {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub fn target_cinema_hud_opacity(&self) -> f32 {
+        let cinema_whisper = self.route == ActiveRoute::Stage
+            && self.playback_mode == PlaybackMode::CinemaVideo
+            && self.snapshot.is_playing
+            && !self.capsule_hovered
+            && !self.appbar_hovered
+            && !self.video_hud_hovered
+            && self.video_hud_menu.is_none()
+            && !self.scrubber_dragging
+            && !self.volume_dragging
+            && self.context_menu.is_none()
+            && self.last_pointer_activity.elapsed() >= Duration::from_secs(3);
+        if cinema_whisper {
+            0.24
+        } else {
+            1.0
+        }
+    }
+
+    /// Target opacity (`1.0` visible / `0.0` crystal-clear film) for the Apple TV+ / IINA
+    /// On-Video Hover Glass HUD controls (`2.5s` stillness auto-fade while playing) (#176).
+    pub fn target_video_hud_opacity(&self) -> f32 {
+        if self.route != ActiveRoute::Stage || self.playback_mode != PlaybackMode::CinemaVideo {
+            return 0.0;
+        }
+        let keep_visible = !self.snapshot.is_playing
+            || self.is_resolving_stream
+            || self.snapshot.state == PlaybackState::Buffering
+            || self.video_hud_hovered
+            || self.video_hud_menu.is_some()
+            || self.context_menu.is_some()
+            || self.last_pointer_activity.elapsed() < Duration::from_millis(2500);
+        if keep_visible {
+            1.0
+        } else {
+            0.0
+        }
+    }
+
+    pub fn note_pointer_activity(&mut self, cx: &mut Context<Self>) {
+        self.last_pointer_activity = Instant::now();
+        self.cinema_hud_spring
+            .set_target(self.target_cinema_hud_opacity());
+        self.video_hud_opacity
+            .set_target(self.target_video_hud_opacity());
+        if self.cinema_hud_spring.is_animating() || self.video_hud_opacity.is_animating() {
+            self.ensure_tick_loop(cx);
+            cx.notify();
+        }
+    }
+
+    pub fn note_pointer_move(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
+        self.last_pointer_activity = Instant::now();
+        let mut notify = false;
+        self.cinema_hud_spring
+            .set_target(self.target_cinema_hud_opacity());
+        self.video_hud_opacity
+            .set_target(self.target_video_hud_opacity());
+        if self.cinema_hud_spring.is_animating() || self.video_hud_opacity.is_animating() {
+            self.ensure_tick_loop(cx);
+            notify = true;
+        }
+        let allow_glow = self.glass_t > 0.01
+            && self.settings.cinematic_lighting
+            && !matches!(
+                self.eco_policy,
+                EcoRenderPolicy::Eco30Fps | EcoRenderPolicy::Suspended0Fps
+            );
+        if allow_glow {
+            let moved = self
+                .pointer_pos
+                .map(|prev| {
+                    let dx = f32::from(pos.x) - f32::from(prev.x);
+                    let dy = f32::from(pos.y) - f32::from(prev.y);
+                    dx * dx + dy * dy >= 9.0
+                })
+                .unwrap_or(true);
+            if moved {
+                self.pointer_pos = Some(pos);
+                notify = true;
+            }
+        } else if self.pointer_pos.is_some() {
+            self.pointer_pos = None;
+            notify = true;
+        }
+        if notify {
+            cx.notify();
+        }
+    }
+
+    fn has_active_ui_animations(&self) -> bool {
+        self.atmosphere_anim_start.is_some()
+            || self.rail_width_spring.is_animating()
+            || self.inspector_width_spring.is_animating()
+            || self.cmd_palette_spring.is_animating()
+            || self.modal_spring.is_animating()
+            || self.atmo_pill_spring.is_animating()
+            || self.stage_mode_spring.is_animating()
+            || self.stage_viz_spring.is_animating()
+            || self.inspector_tab_spring.is_animating()
+            || self.settings_tab_spring.is_animating()
+            || self.hero_aura_spring.is_animating()
+            || self.hero_transition_start.is_some()
+            || self.hero_dot_springs.iter().any(|s| s.is_animating())
+            || self.stage_morph_spring.is_animating()
+            || self.viz_fade_start.is_some()
+            || self.eq_display_gains.iter().any(|s| s.is_animating())
+            || self.preamp_display_spring.is_animating()
+            || self.play_press_spring.is_animating()
+            || self.lyrics_scroll_spring.is_animating()
+            || self.route_enter_start.is_some()
+            || self.vinyl_angular_vel.is_animating()
+            || self.vinyl_angular_vel.value > 0.002
+            || self.cinema_hud_spring.is_animating()
+            || (self.cinema_hud_spring.value - self.target_cinema_hud_opacity()).abs() > 0.005
+            || self.video_hud_opacity.is_animating()
+            || (self.video_hud_opacity.value - self.target_video_hud_opacity()).abs() > 0.005
+            || self.video_hud_ripple.is_some()
+    }
+
+    fn desired_tick_interval_ms(&self) -> u64 {
+        if self.has_active_ui_animations() {
+            return if self.eco_policy == EcoRenderPolicy::Full120Fps {
+                8
+            } else {
+                16
+            };
+        }
+        // Throttle gently when window is unfocused in background
+        if !self.window_is_active {
+            if self.snapshot.is_playing || self.snapshot.mic_active {
+                return 66;
+            }
+            return 250;
+        }
+        // Cinema Video Stage: poll smoothly at 60Hz while video is playing/buffering
+        if self.route == ActiveRoute::Stage
+            && self.playback_mode == PlaybackMode::CinemaVideo
+            && self.current_item.is_some()
+            && (self.snapshot.is_playing || self.snapshot.state == PlaybackState::Buffering)
+        {
+            return 16;
+        }
+        // Audio Studio Stage: follow EcoRenderPolicy when playing or mic active
+        if self.route == ActiveRoute::Stage
+            && (self.snapshot.is_playing || self.snapshot.mic_active)
+        {
+            return self.eco_policy.frame_interval_ms().unwrap_or(33).max(16);
+        }
+        // Living ambient Listen Audio Spheres (respect Eco 30fps cap)
+        if self.route == ActiveRoute::Listen {
+            return self.eco_policy.frame_interval_ms().unwrap_or(33).max(24);
+        }
+        if self.snapshot.is_playing || self.snapshot.mic_active {
+            return 33;
+        }
+        // Smooth Marquee scrolling on Stage / Capsule when track title overflows
+        if self.settings.marquee_enabled
+            && self.eco_policy != EcoRenderPolicy::Suspended0Fps
+            && self
+                .current_item
+                .as_ref()
+                .is_some_and(|i| i.title.chars().count() > 26)
+        {
+            return 33;
+        }
+        if self.is_text_input_active() {
+            return 80;
+        }
+        if self.active_downloads_count() > 0 || self.is_resolving_stream {
+            return 120;
+        }
+        250
+    }
+
+    fn on_tick(&mut self, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        let dt = now.duration_since(self.last_tick_at).as_secs_f32().clamp(0.001, 0.05);
+        self.last_tick_at = now;
+        let mut dirty = false;
+
+        // 1. Advance 520ms cubic-bezier Tri-Atmosphere optical morph (atmosphere_t + glass_t)
+        if let Some(start) = self.atmosphere_anim_start {
+            let elapsed = start.elapsed().as_secs_f32() * 1000.0;
+            let raw = (elapsed / OPTICS_ATMOSPHERE_MS as f32).clamp(0.0, 1.0);
+            let eased = cubic_bezier_optics(raw);
+            let target = self.atmosphere_target_t;
+            let g_target = self.glass_target_t;
+            self.atmosphere_t =
+                self.atmosphere_anim_from + (target - self.atmosphere_anim_from) * eased;
+            self.glass_t = self.glass_anim_from + (g_target - self.glass_anim_from) * eased;
+            if raw >= 1.0 {
+                self.atmosphere_t = target;
+                self.glass_t = g_target;
+                self.atmosphere_anim_start = None;
+            }
+            dirty = true;
+        }
+
+        // 2. Advance 120Hz Apple ProMotion Liquid Spring physics across all 5 animation groups (#158)
+        if self.rail_width_spring.step(dt) {
+            dirty = true;
+        }
+        if self.inspector_width_spring.step(dt) {
+            dirty = true;
+        }
+        if self.cmd_palette_spring.step(dt) {
+            dirty = true;
+        }
+        if self.modal_spring.step(dt) {
+            dirty = true;
+        }
+        if self.atmo_pill_spring.step(dt) {
+            dirty = true;
+        }
+        if self.stage_mode_spring.step(dt) {
+            dirty = true;
+        }
+        if self.stage_viz_spring.step(dt) {
+            dirty = true;
+        }
+        if self.inspector_tab_spring.step(dt) {
+            dirty = true;
+        }
+        if self.settings_tab_spring.step(dt) {
+            dirty = true;
+        }
+        if let Some(hero_rgb) = self.current_watch_hero_dominant_rgb() {
+            self.hero_aura_spring.set_target(hero_rgb);
+        }
+        if self.hero_aura_spring.step(dt) {
+            dirty = true;
+        }
+        for dot in &mut self.hero_dot_springs {
+            if dot.step(dt) {
+                dirty = true;
+            }
+        }
+        if let Some(start) = self.hero_transition_start {
+            if start.elapsed() >= Duration::from_millis(320) {
+                self.hero_transition_start = None;
+            }
+            dirty = true;
+        }
+        if self.stage_morph_spring.step(dt) {
+            dirty = true;
+        }
+        if let Some(start) = self.viz_fade_start {
+            if start.elapsed() >= Duration::from_millis(260) {
+                self.viz_fade_start = None;
+            }
+            dirty = true;
+        }
+        for eq_s in &mut self.eq_display_gains {
+            if eq_s.step(dt) {
+                dirty = true;
+            }
+        }
+        if self.preamp_display_spring.step(dt) {
+            dirty = true;
+        }
+        if self.play_press_spring.step(dt) {
+            dirty = true;
+        }
+        // Smooth Apple-Music-style lyrics spring glide & Inspector Lyrics auto-scroll
+        if let Some(active_idx) = self.active_lyric_index() {
+            self.lyrics_scroll_spring.set_target(active_idx as f32);
+            if self.inspector_open
+                && self.inspector_tab == InspectorTab::Lyrics
+                && self.last_auto_scrolled_lyric != Some(active_idx)
+            {
+                self.last_auto_scrolled_lyric = Some(active_idx);
+                let target_y = (active_idx as f32 * 38.0 - 150.0).max(0.0);
+                self.inspector_scroll
+                    .set_offset(point(px(0.0), px(-target_y)));
+            }
+        }
+        if self.lyrics_scroll_spring.step(dt) {
+            dirty = true;
+        }
+        if let Some(start) = self.route_enter_start {
+            if start.elapsed() >= Duration::from_millis(360) {
+                self.route_enter_start = None;
+            }
+            dirty = true;
+        }
+
+        // Living Listen Audio Spheres shimmer, focused blinking caret & active Marquee glide
+        if (self.route == ActiveRoute::Listen && self.window_is_active)
+            || self.is_text_input_active()
+            || (self.settings.marquee_enabled
+                && self.window_is_active
+                && self.eco_policy != EcoRenderPolicy::Suspended0Fps
+                && self
+                    .current_item
+                    .as_ref()
+                    .is_some_and(|i| i.title.chars().count() > 26))
+        {
+            dirty = true;
+        }
+
+        // 3. Refresh player snapshot, live FFT metrics & Cinema Video frame availability
+        let prev_pos = self.snapshot.position_sec;
+        let prev_playing = self.snapshot.is_playing;
+        let prev_state = self.snapshot.state;
+        self.snapshot = self.services.media.snapshot();
+        self.playback_speed = self.snapshot.playback_speed;
+        self.metrics = self.services.media.latest_metrics();
+
+        // Smooth Ambient Cinema Aura EMA (video aura in Cinema Video, subtle harmonic tint per track otherwise)
+        let target_aura =
+            if self.route == ActiveRoute::Stage && self.playback_mode == PlaybackMode::CinemaVideo {
+                self.services.media.ambient_aura_rgb()
+            } else if let Some(item) = self.current_item.as_ref() {
+                let hash = item
+                    .id
+                    .bytes()
+                    .fold(0u32, |acc, b| acc.wrapping_mul(31).wrapping_add(b as u32));
+                const ACOUSTIC_AURAS: [[f32; 3]; 5] = [
+                    [0.24, 0.34, 0.72], // electric indigo
+                    [0.72, 0.28, 0.16], // warm ember
+                    [0.54, 0.24, 0.56], // twilight orchid
+                    [0.16, 0.52, 0.48], // deep teal aurora
+                    [0.64, 0.36, 0.22], // amber bronze
+                ];
+                ACOUSTIC_AURAS[(hash as usize) % ACOUSTIC_AURAS.len()]
+            } else {
+                [0.20, 0.24, 0.34]
+            };
+        let aura_alpha = (dt * 5.0).clamp(0.03, 0.30);
+        for (smooth, target) in self.aura_rgb_smooth.iter_mut().zip(target_aura.iter()) {
+            *smooth += (*target - *smooth) * aura_alpha;
+        }
+        if self.route == ActiveRoute::Stage && self.playback_mode == PlaybackMode::CinemaVideo {
+            if let Some(frame) = self.services.media.latest_video_frame() {
+                if frame.generation != self.video_frame_gen {
+                    dirty = true;
+                }
+            }
+        }
+
+        // Smooth spinning Vinyl Disc inertial spring (~14s/rev playing, smooth coast to 0 on pause)
+        let target_omega = if self.snapshot.is_playing {
+            std::f32::consts::TAU / 14.0
+        } else {
+            0.0
+        };
+        self.vinyl_angular_vel.set_target(target_omega);
+        if self.vinyl_angular_vel.step(dt) {
+            dirty = true;
+        }
+        if self.vinyl_angular_vel.value > 0.001 {
+            self.vinyl_angle_rad = (self.vinyl_angle_rad + self.vinyl_angular_vel.value * dt)
+                .rem_euclid(std::f32::consts::TAU);
+            dirty = true;
+        }
+
+        // Cinema Auto-Fade Whisper Mode (120Hz critically-damped spring between 1.0 <-> 0.24)
+        self.cinema_hud_spring
+            .set_target(self.target_cinema_hud_opacity());
+        if self.cinema_hud_spring.step(dt) {
+            dirty = true;
+        }
+
+        // Apple TV+ / IINA On-Video Hover Glass HUD Auto-Fade (1.0 <-> 0.0 after 2.5s stillness)
+        self.video_hud_opacity
+            .set_target(self.target_video_hud_opacity());
+        if self.video_hud_opacity.step(dt) {
+            dirty = true;
+        }
+        if let Some((_, ts)) = self.video_hud_ripple {
+            if ts.elapsed() >= Duration::from_millis(420) {
+                self.video_hud_ripple = None;
+            }
+            dirty = true;
+        }
+
+        if self.snapshot.is_playing || self.snapshot.mic_active {
+            self.paused_since = None;
+            dirty = true;
+        } else if prev_playing && !self.snapshot.is_playing {
+            self.paused_since = Some(Instant::now());
+            dirty = true;
+        }
+
+        if (self.snapshot.position_sec - prev_pos).abs() > 0.05
+            || self.snapshot.state != prev_state
+        {
+            dirty = true;
+        }
+
+        // 4. SponsorBlock auto-skip (honoring selected categories in AppSettings)
+        if self.sponsorblock_enabled && self.snapshot.is_playing && !self.sponsors.is_empty() {
+            let pos = self.snapshot.position_sec;
+            if let Some(seg) = self
+                .sponsors
+                .iter()
+                .find(|s| {
+                    pos >= s.start_sec
+                        && pos < s.end_sec - 0.5
+                        && !self.skipped_sponsor_uuids.contains(&s.uuid)
+                        && (self.settings.sponsorblock_categories.is_empty()
+                            || self.settings.sponsorblock_categories.contains(&s.category))
+                })
+                .cloned()
+            {
+                self.skipped_sponsor_uuids.insert(seg.uuid.clone());
+                self.services.media.seek(seg.end_sec);
+                macos_window::trigger_haptic_alignment();
+                self.sponsor_toast = Some(SponsorToast {
+                    label: seg.category.label().to_string(),
+                    skipped_from_sec: seg.start_sec,
+                    skipped_duration_sec: (seg.end_sec - seg.start_sec).max(0.0),
+                    created_at: Instant::now(),
+                });
+                dirty = true;
+            }
+        }
+
+        if let Some(ref toast) = self.sponsor_toast {
+            if toast.created_at.elapsed() >= Duration::from_secs(4) {
+                self.sponsor_toast = None;
+                dirty = true;
+            }
+        }
+        if let Some((_, ts)) = self.status_notice {
+            if ts.elapsed() >= Duration::from_secs(3) {
+                self.status_notice = None;
+                dirty = true;
+            }
+        }
+
+        // 5. Loop active track cleanly OR auto-advance queue when track ends
+        let just_ended = prev_state != PlaybackState::Ended
+            && (self.snapshot.state == PlaybackState::Ended || self.services.media.is_finished());
+        if just_ended {
+            if self.loop_current_track {
+                self.seek_to(0.0, cx);
+                self.services.media.play();
+                self.paused_since = None;
+                self.snapshot = self.services.media.snapshot();
+                dirty = true;
+            } else if self.queue.len() > 1 {
+                self.play_next(cx);
+                dirty = true;
+            }
+        }
+
+        // 6. Persist waveform peaks & resume timestamp to SQLite periodically
+        if let Some(ref item) = self.current_item {
+            let live_peaks = self.services.media.waveform_peaks();
+            if !live_peaks.is_empty() && self.saved_peaks_for_id.as_deref() != Some(&item.id) {
+                self.cached_peaks = live_peaks.clone();
+                let _ = self.services.store.save_waveform_peaks(&item.id, &live_peaks);
+                self.saved_peaks_for_id = Some(item.id.clone());
+                dirty = true;
+            }
+            if self.snapshot.is_playing
+                && self.last_history_persist.elapsed() >= Duration::from_secs(5)
+            {
+                let _ = self
+                    .services
+                    .store
+                    .update_playback_position(&item.id, self.snapshot.position_sec);
+                self.last_history_persist = Instant::now();
+            }
+            // Periodic cross-device watch progress sync (strictly no-op when Incognito / signed out / disabled)
+            if self.snapshot.is_playing
+                && self.active_account.is_some()
+                && !self.incognito_mode
+                && self.settings.two_way_sync_history
+                && self.last_remote_progress_report.elapsed() >= Duration::from_secs(20)
+            {
+                if let Some(vid) = item.source.youtube_id().map(ToString::to_string) {
+                    let pos = self.snapshot.position_sec;
+                    let dur = self.effective_duration_sec();
+                    let yt = self.services.yt.clone();
+                    self.services.runtime.spawn(async move {
+                        let _ = yt.report_playback_progress(&vid, pos, dur).await;
+                    });
+                    self.last_remote_progress_report = Instant::now();
+                }
+            }
+        }
+
+        // 7. Refresh live downloads progress
+        let latest_downloads = self.services.downloads.list_jobs();
+        if latest_downloads != self.downloads {
+            self.downloads = latest_downloads;
+            dirty = true;
+        }
+
+        // 8. Handle requests from Floating PiP window
+        let (focus_stage, do_prev, do_next, do_morph, close_pip) = {
+            let mut b = self.services.shared_bridge.write();
+            let res = (
+                std::mem::take(&mut b.request_focus_stage),
+                std::mem::take(&mut b.request_prev),
+                std::mem::take(&mut b.request_next),
+                std::mem::take(&mut b.request_morph),
+                std::mem::take(&mut b.request_close_pip),
+            );
+            b.atmosphere_t = self.atmosphere_t;
+            b.playback_mode = self.playback_mode;
+            b.visualizer_mode = self.visualizer_mode;
+            res
+        };
+        if focus_stage {
+            self.navigate(ActiveRoute::Stage, cx);
+            dirty = true;
+        }
+        if do_prev {
+            self.play_prev(cx);
+            dirty = true;
+        }
+        if do_next {
+            self.play_next(cx);
+            dirty = true;
+        }
+        if do_morph {
+            self.morph_playback_mode(cx);
+            dirty = true;
+        }
+        if close_pip {
+            self.pip_window = None;
+            dirty = true;
+        }
+
+        // 9. Release offscreen GPU shader buffers if idle/away from Audio Studio Stage OR on Zero-Shader Pulse
+        let needs_wgpu_stage = self.route == ActiveRoute::Stage
+            && self.playback_mode == PlaybackMode::AudioStudio
+            && self.visualizer_mode.uses_wgpu_shader();
+        if !needs_wgpu_stage {
+            self.services.shader_engine.release_targets();
+        }
+
+        if dirty {
+            cx.notify();
+        }
+    }
+
+    /// Synchronize the live video or lazy wgpu Metal shader `RenderImage` during render,
+    /// dropping evicted thumbnail tiles and previous video/shader/crossfade tiles via `window.drop_image`
+    /// for strictly bounded Metal VRAM (`0 MB` wgpu VRAM on Watch/Listen startup & Zero-Shader Pulse!).
+    pub fn update_stage_surfaces(&mut self, window: &mut Window) {
+        // 1. Track window focus for background Eco throttling & sync Watch Hero aura RGB target
+        self.window_is_active = window.is_window_active();
+        if self.route == ActiveRoute::Watch && self.watch_filter != 4 {
+            if let Some(hero_rgb) = self.current_watch_hero_dominant_rgb() {
+                self.hero_aura_spring.set_target(hero_rgb);
+            }
+        }
+
+        // 2. Drain any LRU-evicted thumbnails & retired crossfade images out of GPUI's Metal atlas
+        //    strictly when no live crossfade/window still holds a strong Arc reference (#182).
+        for evicted in self.services.thumbnails.drain_evicted() {
+            if Arc::strong_count(&evicted) == 1 {
+                let _ = window.drop_image(evicted);
+            }
+        }
+        for retired in self.pending_drop_images.drain(..) {
+            if Arc::strong_count(&retired) == 1 {
+                let _ = window.drop_image(retired);
+            }
+        }
+        if self.hero_transition_start.is_none() && self.hero_prev_backdrop.is_some() {
+            // Borrowed from `ThumbnailCache`; release Arc without dropping from atlas
+            self.hero_prev_backdrop = None;
+        }
+        if self.viz_fade_start.is_none() && self.prev_shader_frame_slot.is_some() {
+            replace_render_image_slot(window, &mut self.prev_shader_frame_slot, None);
+        }
+
+        if self.clear_video_slot_pending {
+            self.clear_video_slot_pending = false;
+            replace_render_image_slot(window, &mut self.video_frame_slot, None);
+        }
+
+        if self.route != ActiveRoute::Stage {
+            // Release cached shader RenderImage + wgpu offscreen textures whenever away from Stage
+            if self.shader_frame_slot.is_some() {
+                replace_render_image_slot(window, &mut self.shader_frame_slot, None);
+            }
+            if self.prev_shader_frame_slot.is_some() {
+                replace_render_image_slot(window, &mut self.prev_shader_frame_slot, None);
+            }
+            self.services.shader_engine.release_targets();
+            return;
+        }
+
+        if self.playback_mode == PlaybackMode::CinemaVideo {
+            if self.shader_frame_slot.is_some() {
+                replace_render_image_slot(window, &mut self.shader_frame_slot, None);
+                self.services.shader_engine.release_targets();
+            }
+            if self.prev_shader_frame_slot.is_some() {
+                replace_render_image_slot(window, &mut self.prev_shader_frame_slot, None);
+            }
+            if let Some(frame) = self.services.media.latest_video_frame() {
+                if frame.generation != self.video_frame_gen || self.video_frame_slot.is_none() {
+                    self.video_frame_gen = frame.generation;
+                    replace_render_image_slot(
+                        window,
+                        &mut self.video_frame_slot,
+                        Some(Arc::clone(&frame.render_image)),
+                    );
+                }
+            }
+            return;
+        }
+
+        // Zero-Shader Pure-Vector Pulse Mode (#162): 0 MB wgpu VRAM, drop any cached shader texture!
+        if !self.visualizer_mode.uses_wgpu_shader() {
+            if self.shader_frame_slot.is_some() {
+                replace_render_image_slot(window, &mut self.shader_frame_slot, None);
+            }
+            self.services.shader_engine.release_targets();
+            return;
+        }
+
+        // Audio Studio Mode: render lazy wgpu/Metal WGSL shader respecting EcoRenderPolicy & focus
+        let idle_paused = !self.snapshot.is_playing
+            && !self.snapshot.mic_active
+            && self
+                .paused_since
+                .map(|t| t.elapsed() >= Duration::from_secs(5))
+                .unwrap_or(false)
+            && self.atmosphere_anim_start.is_none()
+            && self.shader_frame_slot.is_some();
+
+        let effective_policy = if idle_paused {
+            self.services.shader_engine.release_targets();
+            EcoRenderPolicy::Suspended0Fps
+        } else if !self.window_is_active {
+            EcoRenderPolicy::Eco30Fps
+        } else {
+            self.eco_policy
+        };
+
+        let Some(min_interval) = effective_policy.frame_interval_ms() else {
+            return;
+        };
+
+        let needs_initial = self.shader_frame_slot.is_none();
+        if !needs_initial
+            && self.last_shader_render.elapsed() < Duration::from_millis(min_interval)
+        {
+            return;
+        }
+
+        let vp = window.viewport_size();
+        let stage_w = (f32::from(vp.width)
+            - self.rail_width_spring.value
+            - self.inspector_width_spring.value
+            - 64.0)
+            .clamp(320.0, 1280.0) as u32;
+        let stage_h = (f32::from(vp.height) - 200.0).clamp(220.0, 760.0) as u32;
+
+        let dt = self
+            .last_shader_render
+            .elapsed()
+            .as_secs_f32()
+            .clamp(0.004, 0.1);
+        self.last_shader_render = Instant::now();
+
+        let seed = self
+            .current_item
+            .as_ref()
+            .map(|i| scene_seed_from_id(&i.id))
+            .unwrap_or(0.42);
+        let dur = self.effective_duration_sec();
+        let progress = if dur > 0.0 {
+            (self.snapshot.position_sec / dur).clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        };
+
+        let req = ShaderRenderRequest {
+            mode: self.visualizer_mode,
+            logical_width: stage_w,
+            logical_height: stage_h,
+            dpi_scale: window.scale_factor(),
+            eco_policy: effective_policy,
+            time_sec: self.shader_start.elapsed().as_secs_f32(),
+            delta_time: dt,
+            atmosphere_t: self.atmosphere_t,
+            morph_t: 1.0,
+            is_playing: self.snapshot.is_playing || self.snapshot.mic_active,
+            playback_progress: progress,
+            scene_seed: seed,
+            track_palette: [SPARK_VIOLET_RGB, SPARK_EMBER_RGB, SPARK_ROSE_RGB],
+            metrics: self.metrics,
+        };
+
+        if let Some(next_img) = self.services.shader_engine.render_image(&req) {
+            replace_render_image_slot(window, &mut self.shader_frame_slot, Some(next_img));
+        }
+    }
+}
+
+// -------------------------------------------------------------------------
+// Native macOS `EntityInputHandler` (Full Latin + Vietnamese Telex/VNI IME)
+// -------------------------------------------------------------------------
+
+fn utf16_offset_to_utf8(s: &str, utf16_offset: usize) -> usize {
+    let mut u8_pos = 0;
+    let mut u16_pos = 0;
+    for ch in s.chars() {
+        if u16_pos >= utf16_offset {
+            break;
+        }
+        u16_pos += ch.len_utf16();
+        u8_pos += ch.len_utf8();
+    }
+    u8_pos
+}
+
+fn utf8_offset_to_utf16(s: &str, utf8_offset: usize) -> usize {
+    let clamped = utf8_offset.min(s.len());
+    let mut u16_pos = 0;
+    for (idx, ch) in s.char_indices() {
+        if idx >= clamped {
+            break;
+        }
+        u16_pos += ch.len_utf16();
+    }
+    u16_pos
+}
+
+impl EntityInputHandler for ZefluxAppShell {
+    fn text_for_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        actual_range: &mut Option<Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let text = self.active_input_text()?;
+        let start = utf16_offset_to_utf8(text, range_utf16.start);
+        let end = utf16_offset_to_utf8(text, range_utf16.end).max(start);
+        actual_range.replace(utf8_offset_to_utf16(text, start)..utf8_offset_to_utf16(text, end));
+        Some(text[start..end].to_string())
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _ignore_disabled_input: bool,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        let text = self.active_input_text()?;
+        let end = utf8_offset_to_utf16(text, text.len());
+        let range = if self.input_select_all {
+            0..end
+        } else {
+            end..end
+        };
+        Some(UTF16Selection {
+            range,
+            reversed: false,
+        })
+    }
+
+    fn marked_text_range(
+        &self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Range<usize>> {
+        let text = self.active_input_text()?;
+        let r = self.input_marked_range.as_ref()?;
+        Some(utf8_offset_to_utf16(text, r.start)..utf8_offset_to_utf16(text, r.end))
+    }
+
+    fn unmark_text(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {
+        self.input_marked_range = None;
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        new_text: &str,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let marked = self.input_marked_range.take();
+        let select_all = std::mem::take(&mut self.input_select_all);
+        let is_search = if let Some((buf, max_len, is_cmd)) = self.active_input_mut() {
+            let range = if let Some(r16) = range_utf16 {
+                let s = utf16_offset_to_utf8(buf, r16.start);
+                let e = utf16_offset_to_utf8(buf, r16.end).max(s);
+                s..e
+            } else if let Some(m) = marked {
+                m.start.min(buf.len())..m.end.min(buf.len())
+            } else if select_all {
+                0..buf.len()
+            } else {
+                buf.len()..buf.len()
+            };
+            let cleaned = new_text.replace(['\r', '\n'], "");
+            let candidate = format!("{}{}{}", &buf[..range.start], cleaned, &buf[range.end..]);
+            if candidate.chars().count() <= max_len {
+                *buf = candidate;
+            }
+            is_cmd
+        } else {
+            false
+        };
+
+        if is_search {
+            self.cmd_selected = 0;
+            self.trigger_command_search(cx);
+        }
+        cx.notify();
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        new_text: &str,
+        _new_selected_range_utf16: Option<Range<usize>>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let prev_marked = self.input_marked_range.clone();
+        let select_all = std::mem::take(&mut self.input_select_all);
+        let (new_marked, is_search) =
+            if let Some((buf, max_len, is_cmd)) = self.active_input_mut() {
+                let range = if let Some(r16) = range_utf16 {
+                    let s = utf16_offset_to_utf8(buf, r16.start);
+                    let e = utf16_offset_to_utf8(buf, r16.end).max(s);
+                    s..e
+                } else if let Some(m) = prev_marked {
+                    m.start.min(buf.len())..m.end.min(buf.len())
+                } else if select_all {
+                    0..buf.len()
+                } else {
+                    buf.len()..buf.len()
+                };
+                let cleaned = new_text.replace(['\r', '\n'], "");
+                let candidate = format!("{}{}{}", &buf[..range.start], cleaned, &buf[range.end..]);
+                let marked = if candidate.chars().count() <= max_len {
+                    let start = range.start;
+                    let end = start + cleaned.len();
+                    *buf = candidate;
+                    (!cleaned.is_empty()).then_some(start..end)
+                } else {
+                    None
+                };
+                (marked, is_cmd)
+            } else {
+                (None, false)
+            };
+
+        self.input_marked_range = new_marked;
+        if is_search {
+            self.cmd_selected = 0;
+            self.trigger_command_search(cx);
+        }
+        cx.notify();
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _range_utf16: Range<usize>,
+        bounds: Bounds<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        Some(bounds)
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _point: Point<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        let text = self.active_input_text()?;
+        Some(utf8_offset_to_utf16(text, text.len()))
+    }
+}
+
+/// Format large view counts concisely (`1.2M`, `42K`, `890`).
+pub fn format_views(views: u64) -> String {
+    if views >= 1_000_000_000 {
+        format!("{:.1}B", views as f64 / 1_000_000_000.0)
+    } else if views >= 1_000_000 {
+        format!("{:.1}M", views as f64 / 1_000_000.0)
+    } else if views >= 1_000 {
+        format!("{:.1}K", views as f64 / 1_000.0)
+    } else {
+        views.to_string()
+    }
+}
