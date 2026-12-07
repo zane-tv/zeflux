@@ -21,9 +21,9 @@ pub use model::{
 };
 pub use rich_text::{parse_rich_text, RichTextSegment};
 pub use store::{
-    ensure_private_dir, harden_file_permissions, MaintenanceReport, WalCheckpointStats,
-    ZefluxStore, INBOX_SEEN_TTL_SECS, MAX_HISTORY_ROWS, MAX_INBOX_SEEN_ROWS,
-    MAX_WAVEFORM_CACHE_ROWS, WAVEFORM_CACHE_TTL_SECS,
+    default_app_data_dir, default_logs_dir, ensure_private_dir, harden_file_permissions,
+    MaintenanceReport, WalCheckpointStats, ZefluxStore, INBOX_SEEN_TTL_SECS, MAX_HISTORY_ROWS,
+    MAX_INBOX_SEEN_ROWS, MAX_WAVEFORM_CACHE_ROWS, WAVEFORM_CACHE_TTL_SECS,
 };
 pub use theme::{
     cubic_bezier_optics, hsla_to_rgb_f32, hsla_to_rgba_f32, lerp_palette, lerp_palette_between,

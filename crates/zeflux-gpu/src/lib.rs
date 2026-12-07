@@ -9,9 +9,10 @@ pub use canvas::{
     paint_vinyl_halo, paint_waveform_scrubber, paint_waveform_scrubber_with_duration,
 };
 pub use shader_engine::{
-    combined_wgsl_source, replace_render_image_slot, resolve_target_extent, LazyShaderEngine,
-    RenderBackend, RenderedShaderFrame, ShaderBenchResult, ShaderEngine, ShaderRenderRequest,
-    AURORA_WGSL, COMMON_WGSL, LYRICS_BG_WGSL, ORB_WGSL, SILK_WGSL,
+    combined_wgsl_source, preferred_wgpu_backends, replace_render_image_slot,
+    resolve_target_extent, LazyShaderEngine, RenderBackend, RenderedShaderFrame, ShaderBenchResult,
+    ShaderEngine, ShaderRenderRequest, AURORA_WGSL, COMMON_WGSL, LYRICS_BG_WGSL, ORB_WGSL,
+    SILK_WGSL,
 };
 pub use uniforms::{
     scene_seed_from_id, AudioFrameUniforms, EGGSHELL_RGB, OBSIDIAN_RGB, SPARK_EMBER_RGB,
@@ -92,14 +93,17 @@ mod tests {
     #[test]
     fn all_four_wgsl_shaders_compile_and_render_via_wgpu() {
         let engine = ShaderEngine::new();
-        // On Apple Silicon macOS hardware, verify Metal GPU backend is selected!
+        // On local Apple Silicon/Intel macOS desktops (non-CI), verify hardware Metal GPU is selected;
+        // on virtualized CI runners (macos-15/ubuntu/windows) without GPU passthrough, CpuFallback is valid.
         #[cfg(target_os = "macos")]
-        assert_eq!(
-            engine.backend(),
-            RenderBackend::MetalGpu,
-            "Expected hardware Metal GPU adapter on macOS, got {:?}",
-            engine.backend()
-        );
+        if std::env::var_os("CI").is_none() {
+            assert_eq!(
+                engine.backend(),
+                RenderBackend::MetalGpu,
+                "Expected hardware Metal GPU adapter on local macOS, got {:?}",
+                engine.backend()
+            );
+        }
 
         let mut metrics = AudioMetrics {
             sub_bass: 0.72,
@@ -327,7 +331,10 @@ mod tests {
             .expect("active lazy render must produce frame");
         assert!(lazy.is_initialized());
         #[cfg(target_os = "macos")]
-        assert_eq!(lazy.backend(), Some(RenderBackend::MetalGpu));
+        if std::env::var_os("CI").is_none() {
+            assert_eq!(lazy.backend(), Some(RenderBackend::MetalGpu));
+        }
+        assert!(lazy.backend().is_some());
         assert_eq!(frame.bgra.len(), (frame.width * frame.height * 4) as usize);
 
         // release_targets frees offscreen buffers cleanly and subsequent renders still work
@@ -586,5 +593,27 @@ mod tests {
         assert!(eq_curve_hit_test(ok_bounds, gpui::point(gpui::px(f32::NAN), gpui::px(10.0))).is_none());
         assert!(!canvas::pointer_within_glow_margin(nan_bounds, 10.0, 10.0, 148.0));
         assert!(!canvas::pointer_within_glow_margin(ok_bounds, 10.0, 10.0, f32::NAN));
+    }
+
+    #[test]
+    fn wgpu_preferred_backends_supports_macos_linux_and_windows() {
+        let backends = preferred_wgpu_backends();
+        assert!(backends.contains(wgpu::Backends::METAL));
+        assert!(backends.contains(wgpu::Backends::VULKAN));
+        assert!(backends.contains(wgpu::Backends::DX12));
+        assert!(RenderBackend::MetalGpu.is_gpu());
+        assert!(!RenderBackend::CpuFallback.is_gpu());
+
+        for mode in VisualizerMode::ALL {
+            if mode.uses_wgpu_shader() {
+                let src = combined_wgsl_source(mode);
+                assert!(src.contains("fn vs_main"), "{mode:?} WGSL missing vs_main");
+                assert!(src.contains("fn fs_main"), "{mode:?} WGSL missing fs_main");
+                assert!(
+                    src.contains("struct AudioFrameUniforms"),
+                    "{mode:?} WGSL missing AudioFrameUniforms"
+                );
+            }
+        }
     }
 }

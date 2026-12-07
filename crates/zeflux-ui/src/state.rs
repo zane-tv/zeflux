@@ -566,11 +566,17 @@ pub struct ZefluxAppShell {
     pub cinema_hud_spring: SpringValue,
     pub scrubber_hover_progress: Option<f32>,
     pub scrubber_dragging: bool,
-    // Apple TV+ / IINA On-Video Hover Glass HUD Controls (#176)
+    // Apple TV+ / IINA On-Video Hover Glass HUD & True Video-Only Fullscreen (#176, #217)
     pub video_hud_opacity: SpringValue,
     pub video_hud_hovered: bool,
+    pub video_surface_hovered: bool,
+    pub video_hud_dismissed: bool,
+    pub last_video_pointer_activity: Instant,
     pub video_hud_menu: Option<VideoHudMenu>,
     pub video_hud_ripple: Option<(VideoHudRippleKind, Instant)>,
+    pub video_fullscreen: bool,
+    pub video_fullscreen_saw_os_fs: bool,
+    pub pending_exit_os_fullscreen: bool,
     pub video_captions_enabled: bool,
     pub video_fill_mode: bool,
     pub loop_current_track: bool,
@@ -819,8 +825,14 @@ impl ZefluxAppShell {
             scrubber_dragging: false,
             video_hud_opacity: SpringValue::new(0.0, SPRING_LIQUID),
             video_hud_hovered: false,
+            video_surface_hovered: false,
+            video_hud_dismissed: false,
+            last_video_pointer_activity: now,
             video_hud_menu: None,
             video_hud_ripple: None,
+            video_fullscreen: false,
+            video_fullscreen_saw_os_fs: false,
+            pending_exit_os_fullscreen: false,
             video_captions_enabled: false,
             video_fill_mode: false,
             loop_current_track: false,
@@ -894,8 +906,31 @@ impl ZefluxAppShell {
             shell.refresh_subscription_inbox(cx);
             shell.refresh_account_library(cx);
         }
+        // Background non-blocking startup check for `ffmpeg` & `yt-dlp` runtime tools (#225)
+        shell.check_runtime_dependencies_async(cx);
         shell.ensure_tick_loop(cx);
         shell
+    }
+
+    fn check_runtime_dependencies_async(&self, cx: &mut Context<Self>) {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.services.runtime.spawn_blocking(move || {
+            let missing = detect_missing_runtime_deps();
+            let _ = tx.send(missing);
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(missing) = rx.await {
+                if missing.is_empty() {
+                    return;
+                }
+                let _ = this.update(cx, |shell, cx| {
+                    let msg = missing_deps_install_hint(&missing, shell.settings.language);
+                    tracing::warn!(missing = ?missing, "{msg}");
+                    shell.set_notice(msg, cx);
+                });
+            }
+        })
+        .detach();
     }
 
     pub fn atmosphere_slot(a: Atmosphere) -> f32 {
@@ -1588,6 +1623,11 @@ impl ZefluxAppShell {
         }
         if target != ActiveRoute::Stage {
             self.stage_cinema_auto = false;
+            if self.video_fullscreen {
+                self.video_fullscreen = false;
+                self.video_fullscreen_saw_os_fs = false;
+                self.pending_exit_os_fullscreen = true;
+            }
         }
         self.sync_atmosphere_target(cx);
         cx.notify();
@@ -2731,6 +2771,8 @@ impl ZefluxAppShell {
         self.comment_posting = false;
         self.playback_mode = preferred_mode;
         self.video_hud_menu = None;
+        self.video_hud_dismissed = false;
+        self.last_video_pointer_activity = Instant::now();
         self.video_quality_override = None;
         self.last_pointer_activity = Instant::now();
         self.video_hud_opacity.set_target(1.0);
@@ -3237,16 +3279,37 @@ impl ZefluxAppShell {
         }
     }
 
-    /// Safely open an external `http://` or `https://` URL in the default browser using `--` (#206).
+    /// Safely open an external `http://` or `https://` URL in the default browser across
+    /// macOS (`/usr/bin/open --`), Linux (`xdg-open`), and Windows (`rundll32`) (#206, #222).
     pub fn open_external_url(&self, raw_url: &str) -> bool {
         let Some(url) = validate_external_http_url(raw_url) else {
             return false;
         };
-        std::process::Command::new("/usr/bin/open")
-            .arg("--")
-            .arg(url)
-            .spawn()
-            .is_ok()
+        #[cfg(target_os = "macos")]
+        {
+            std::process::Command::new("/usr/bin/open")
+                .arg("--")
+                .arg(url)
+                .spawn()
+                .is_ok()
+        }
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            std::process::Command::new("rundll32")
+                .args(["url.dll,FileProtocolHandler", url])
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn()
+                .is_ok()
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            std::process::Command::new("xdg-open")
+                .arg(url)
+                .spawn()
+                .is_ok()
+        }
     }
 
     /// Copy compact `https://youtu.be/{id}` or `https://youtu.be/{id}?t={sec}` share link (#199).
@@ -4017,9 +4080,9 @@ impl ZefluxAppShell {
         }
         self.snapshot = self.services.media.snapshot();
         self.last_pointer_activity = Instant::now();
-        self.video_hud_opacity
-            .set_target(self.target_video_hud_opacity());
         if self.route == ActiveRoute::Stage && self.playback_mode == PlaybackMode::CinemaVideo {
+            self.video_hud_dismissed = false;
+            self.last_video_pointer_activity = Instant::now();
             self.video_hud_ripple = Some((
                 if playing {
                     VideoHudRippleKind::Play
@@ -4029,6 +4092,8 @@ impl ZefluxAppShell {
                 Instant::now(),
             ));
         }
+        self.video_hud_opacity
+            .set_target(self.target_video_hud_opacity());
         self.ensure_tick_loop(cx);
         cx.notify();
     }
@@ -4046,6 +4111,11 @@ impl ZefluxAppShell {
         if mode == PlaybackMode::CinemaVideo && !self.snapshot.has_video {
             self.set_notice("Audio only track", cx);
             return;
+        }
+        if mode != PlaybackMode::CinemaVideo && self.video_fullscreen {
+            self.video_fullscreen = false;
+            self.video_fullscreen_saw_os_fs = false;
+            self.pending_exit_os_fullscreen = true;
         }
         self.playback_mode = mode;
         self.stage_mode_spring.set_target(match mode {
@@ -4171,16 +4241,119 @@ impl ZefluxAppShell {
         }
     }
 
-    /// Direct video canvas interaction:
-    /// - Single click: dismiss open HUD menu if any, otherwise toggle Play/Pause + center ripple.
-    /// - Double click: restore prior playback state if click-1 flipped it, then toggle Fullscreen + ripple!
+    /// Immediately hide the On-Video Hover Glass HUD and close any open Speed / Quality popovers
+    /// whenever the user clicks outside the video player stage (#217).
+    pub fn dismiss_video_hud(&mut self, cx: &mut Context<Self>) {
+        let changed = self.video_hud_menu.is_some()
+            || !self.video_hud_dismissed
+            || self.video_hud_hovered
+            || self.video_hud_opacity.target > 0.005
+            || self.video_hud_opacity.value > 0.005;
+        if !changed {
+            return;
+        }
+        self.video_hud_menu = None;
+        self.video_hud_hovered = false;
+        self.video_hud_dismissed = true;
+        self.video_hud_opacity.set_target(0.0);
+        self.ensure_tick_loop(cx);
+        cx.notify();
+    }
+
+    /// Record pointer activity strictly inside the Cinema Video stage (waking the HUD cleanly).
+    pub fn note_video_pointer_activity(&mut self, cx: &mut Context<Self>) {
+        self.video_hud_dismissed = false;
+        self.last_video_pointer_activity = Instant::now();
+        self.last_pointer_activity = Instant::now();
+        self.cinema_hud_spring
+            .set_target(self.target_cinema_hud_opacity());
+        self.video_hud_opacity
+            .set_target(self.target_video_hud_opacity());
+        if self.cinema_hud_spring.is_animating() || self.video_hud_opacity.is_animating() {
+            self.ensure_tick_loop(cx);
+            cx.notify();
+        }
+    }
+
+    /// Track pointer enter/leave on the Cinema Video stage so the HUD fades out cleanly on leave (#217).
+    pub fn set_video_surface_hovered(&mut self, hovered: bool, cx: &mut Context<Self>) {
+        if self.video_surface_hovered == hovered {
+            return;
+        }
+        self.video_surface_hovered = hovered;
+        if hovered {
+            self.video_hud_dismissed = false;
+            self.last_video_pointer_activity = Instant::now();
+        } else if self.video_hud_menu.is_none() {
+            self.video_hud_hovered = false;
+        }
+        self.video_hud_opacity
+            .set_target(self.target_video_hud_opacity());
+        self.ensure_tick_loop(cx);
+        cx.notify();
+    }
+
+    /// True when dedicated Video-Only Fullscreen mode is actively rendering edge-to-edge video (#217).
+    pub fn is_video_fullscreen_active(&self) -> bool {
+        self.video_fullscreen
+            && self.route == ActiveRoute::Stage
+            && self.playback_mode == PlaybackMode::CinemaVideo
+            && self.current_item.is_some()
+    }
+
+    /// Keep `video_fullscreen` synchronized with macOS native fullscreen state:
+    /// once OS fullscreen is observed (`saw_os_fs = true`), exiting via macOS system gesture/menu bar
+    /// automatically resets `video_fullscreen = false` so app chrome is never stuck hidden (#217).
+    pub fn sync_video_fullscreen_with_os(&mut self, os_is_fullscreen: bool) -> bool {
+        sync_video_fullscreen_flags(
+            &mut self.video_fullscreen,
+            &mut self.video_fullscreen_saw_os_fs,
+            os_is_fullscreen,
+        )
+    }
+
+    pub fn enter_video_fullscreen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.video_fullscreen = true;
+        self.video_fullscreen_saw_os_fs = window.is_fullscreen();
+        self.pending_exit_os_fullscreen = false;
+        self.video_hud_dismissed = false;
+        self.last_video_pointer_activity = Instant::now();
+        self.video_hud_opacity.set_target(1.0);
+        if !window.is_fullscreen() {
+            window.toggle_fullscreen();
+        }
+        self.trigger_video_ripple(VideoHudRippleKind::Fullscreen, cx);
+    }
+
+    pub fn exit_video_fullscreen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.video_fullscreen = false;
+        self.video_fullscreen_saw_os_fs = false;
+        self.pending_exit_os_fullscreen = false;
+        self.video_hud_menu = None;
+        if window.is_fullscreen() {
+            window.toggle_fullscreen();
+        }
+        self.trigger_video_ripple(VideoHudRippleKind::Fullscreen, cx);
+    }
+
+    pub fn toggle_video_fullscreen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.video_fullscreen {
+            self.exit_video_fullscreen(window, cx);
+        } else {
+            self.enter_video_fullscreen(window, cx);
+        }
+    }
+
+    /// Direct video canvas interaction (#176, #217):
+    /// - Single click: close open Speed/Quality popover without pausing; otherwise toggle Play/Pause + ripple.
+    /// - Double click: restore prior playback state if click-1 flipped it, then toggle Video-Only Fullscreen + ripple!
     pub fn handle_video_surface_click(
         &mut self,
         click_count: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.note_pointer_activity(cx);
+        self.note_video_pointer_activity(cx);
         if self.video_hud_menu.is_some() {
             self.video_hud_menu = None;
             cx.notify();
@@ -4201,8 +4374,7 @@ impl ZefluxAppShell {
                     self.snapshot = self.services.media.snapshot();
                 }
             }
-            window.toggle_fullscreen();
-            self.trigger_video_ripple(VideoHudRippleKind::Fullscreen, cx);
+            self.toggle_video_fullscreen(window, cx);
         } else {
             let was_playing = self.snapshot.is_playing;
             self.last_video_click = Some((Instant::now(), was_playing));
@@ -4216,7 +4388,7 @@ impl ZefluxAppShell {
         } else {
             Some(menu)
         };
-        self.note_pointer_activity(cx);
+        self.note_video_pointer_activity(cx);
         cx.notify();
     }
 
@@ -5538,23 +5710,24 @@ impl ZefluxAppShell {
     }
 
     /// Target opacity (`1.0` visible / `0.0` crystal-clear film) for the Apple TV+ / IINA
-    /// On-Video Hover Glass HUD controls (`2.5s` stillness auto-fade while playing) (#176).
+    /// On-Video Hover Glass HUD controls (`2.5s` stillness auto-fade, instant hide on outside click,
+    /// and clean fade-out on pointer leave) (#176, #217).
     pub fn target_video_hud_opacity(&self) -> f32 {
-        if self.route != ActiveRoute::Stage || self.playback_mode != PlaybackMode::CinemaVideo {
-            return 0.0;
-        }
-        let keep_visible = !self.snapshot.is_playing
-            || self.is_resolving_stream
-            || self.snapshot.state == PlaybackState::Buffering
-            || self.video_hud_hovered
-            || self.video_hud_menu.is_some()
-            || self.context_menu.is_some()
-            || self.last_pointer_activity.elapsed() < Duration::from_millis(2500);
-        if keep_visible {
-            1.0
-        } else {
-            0.0
-        }
+        compute_video_hud_target_opacity(VideoHudOpacityInputs {
+            on_cinema_stage: self.route == ActiveRoute::Stage
+                && self.playback_mode == PlaybackMode::CinemaVideo,
+            dismissed: self.video_hud_dismissed,
+            menu_open: self.video_hud_menu.is_some(),
+            hud_hovered: self.video_hud_hovered,
+            scrubber_dragging: self.scrubber_dragging,
+            surface_hovered: self.video_surface_hovered,
+            video_fullscreen: self.video_fullscreen,
+            is_playing: self.snapshot.is_playing,
+            is_loading: self.is_resolving_stream
+                || self.snapshot.state == PlaybackState::Buffering,
+            pointer_recent: self.last_video_pointer_activity.elapsed()
+                < Duration::from_millis(2500),
+        })
     }
 
     pub fn note_pointer_activity(&mut self, cx: &mut Context<Self>) {
@@ -6063,8 +6236,15 @@ impl ZefluxAppShell {
     /// dropping evicted thumbnail tiles and previous video/shader/crossfade tiles via `window.drop_image`
     /// for strictly bounded Metal VRAM (`0 MB` wgpu VRAM on Watch/Listen startup & Zero-Shader Pulse!).
     pub fn update_stage_surfaces(&mut self, window: &mut Window) {
-        // 1. Track window focus for background Eco throttling & sync Watch Hero aura RGB target
+        // 1. Track window focus, synchronize Video-Only Fullscreen with OS fullscreen, & sync Hero aura (#217)
         self.window_is_active = window.is_window_active();
+        if self.pending_exit_os_fullscreen {
+            self.pending_exit_os_fullscreen = false;
+            if window.is_fullscreen() {
+                window.toggle_fullscreen();
+            }
+        }
+        self.sync_video_fullscreen_with_os(window.is_fullscreen());
         if self.route == ActiveRoute::Watch && self.watch_filter != 4 {
             if let Some(hero_rgb) = self.current_watch_hero_dominant_rgb() {
                 self.hero_aura_spring.set_target(hero_rgb);
@@ -6459,14 +6639,157 @@ pub fn sanitize_filename_stem(title: &str, fallback_id: &str) -> String {
 }
 
 fn default_downloads_dir() -> PathBuf {
-    if let Some(home) = std::env::var_os("HOME") {
-        let dl = PathBuf::from(&home).join("Downloads");
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+    if let Some(h) = home {
+        let dl = PathBuf::from(&h).join("Downloads");
         if dl.is_dir() {
             return dl;
         }
-        return PathBuf::from(home);
+        return PathBuf::from(h);
     }
-    PathBuf::from("/tmp")
+    std::env::temp_dir()
+}
+
+/// Pure inputs for computing On-Video Hover Glass HUD target opacity (`0.0` or `1.0`) (#217).
+#[derive(Clone, Copy, Debug)]
+pub struct VideoHudOpacityInputs {
+    pub on_cinema_stage: bool,
+    pub dismissed: bool,
+    pub menu_open: bool,
+    pub hud_hovered: bool,
+    pub scrubber_dragging: bool,
+    pub surface_hovered: bool,
+    pub video_fullscreen: bool,
+    pub is_playing: bool,
+    pub is_loading: bool,
+    pub pointer_recent: bool,
+}
+
+/// Pure, deterministic HUD visibility rules (#217):
+/// - Outside Cinema Stage -> always `0.0`.
+/// - Explicitly dismissed by clicking outside (with no popover open) -> immediately `0.0` (even paused).
+/// - Popover open / HUD hovered / scrubbing -> always `1.0`.
+/// - Pointer left video stage (windowed mode) -> `0.0` so controls fade out cleanly instead of lingering.
+/// - Inside video stage or Video-Only Fullscreen -> visible when paused/loading or within 2.5s of motion.
+pub fn compute_video_hud_target_opacity(i: VideoHudOpacityInputs) -> f32 {
+    if !i.on_cinema_stage {
+        return 0.0;
+    }
+    if i.dismissed && !i.menu_open {
+        return 0.0;
+    }
+    if i.menu_open || i.hud_hovered || i.scrubber_dragging {
+        return 1.0;
+    }
+    if !i.surface_hovered && !i.video_fullscreen {
+        return 0.0;
+    }
+    if !i.is_playing || i.is_loading || i.pointer_recent {
+        1.0
+    } else {
+        0.0
+    }
+}
+
+/// Pure OS-fullscreen synchronization guard for Video-Only Fullscreen (#217).
+/// Returns `true` when it detects the user exited OS fullscreen via system gesture/menu bar
+/// and automatically resets `video_fullscreen = false`.
+pub fn sync_video_fullscreen_flags(
+    video_fullscreen: &mut bool,
+    saw_os_fs: &mut bool,
+    os_is_fullscreen: bool,
+) -> bool {
+    if !*video_fullscreen {
+        *saw_os_fs = false;
+        return false;
+    }
+    if os_is_fullscreen {
+        *saw_os_fs = true;
+        return false;
+    }
+    if *saw_os_fs {
+        *video_fullscreen = false;
+        *saw_os_fs = false;
+        return true;
+    }
+    false
+}
+
+/// Check if a CLI tool (`yt-dlp` / `yt-dlp.exe`) exists in `PATH` or common OS install locations.
+fn is_executable_discoverable(base_name: &str) -> bool {
+    #[cfg(windows)]
+    let exe_name = format!("{base_name}.exe");
+    #[cfg(not(windows))]
+    let exe_name = base_name.to_string();
+
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            if dir.join(&exe_name).is_file() {
+                return true;
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        for dir in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"] {
+            if std::path::Path::new(dir).join(&exe_name).is_file() {
+                return true;
+            }
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        for dir in ["/usr/bin", "/usr/local/bin"] {
+            if std::path::Path::new(dir).join(&exe_name).is_file() {
+                return true;
+            }
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            if PathBuf::from(home).join(".local/bin").join(&exe_name).is_file() {
+                return true;
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            if PathBuf::from(local)
+                .join("Microsoft/WinGet/Links")
+                .join(&exe_name)
+                .is_file()
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Non-blocking startup dependency check returning missing tools (`ffmpeg`, `yt-dlp`) (#225).
+pub fn detect_missing_runtime_deps() -> Vec<&'static str> {
+    let mut missing = Vec::new();
+    if !zeflux_media::is_ffmpeg_available() {
+        missing.push("ffmpeg");
+    }
+    if !is_executable_discoverable("yt-dlp") {
+        missing.push("yt-dlp");
+    }
+    missing
+}
+
+/// Format a crisp, localized OS-specific install notice for missing `ffmpeg` / `yt-dlp` (#225).
+pub fn missing_deps_install_hint(missing: &[&str], lang: AppLanguage) -> String {
+    let s = strings(lang);
+    let list = missing.join(" & ");
+    let cmd = if cfg!(target_os = "macos") {
+        "brew install ffmpeg yt-dlp"
+    } else if cfg!(target_os = "windows") {
+        "winget install Gyan.FFmpeg yt-dlp.yt-dlp"
+    } else {
+        "sudo apt install ffmpeg yt-dlp"
+    };
+    format!("{} {list} · {} {cmd}", s.missing_deps_prefix, s.missing_deps_install)
 }
 
 #[cfg(test)]
@@ -6497,5 +6820,95 @@ mod tests {
             "Rick-Astley-Never-Gonna-Give-You-Up-4K"
         );
         assert_eq!(sanitize_filename_stem("///...", "abc123"), "abc123");
+    }
+
+    #[test]
+    fn video_hud_opacity_dismiss_and_hover_leave_logic() {
+        let base = VideoHudOpacityInputs {
+            on_cinema_stage: true,
+            dismissed: false,
+            menu_open: false,
+            hud_hovered: false,
+            scrubber_dragging: false,
+            surface_hovered: true,
+            video_fullscreen: false,
+            is_playing: true,
+            is_loading: false,
+            pointer_recent: true,
+        };
+        // Active hover + recent motion shows HUD
+        assert_eq!(compute_video_hud_target_opacity(base), 1.0);
+        // Clicking outside sets dismissed=true -> immediately hides EVEN when paused!
+        assert_eq!(
+            compute_video_hud_target_opacity(VideoHudOpacityInputs {
+                dismissed: true,
+                is_playing: false,
+                ..base
+            }),
+            0.0
+        );
+        // Pointer leaves video stage with no open menu -> cleanly fades to 0.0
+        assert_eq!(
+            compute_video_hud_target_opacity(VideoHudOpacityInputs {
+                surface_hovered: false,
+                is_playing: false,
+                ..base
+            }),
+            0.0
+        );
+        // Open Speed/Quality menu keeps HUD visible even if pointer leaves video canvas
+        assert_eq!(
+            compute_video_hud_target_opacity(VideoHudOpacityInputs {
+                surface_hovered: false,
+                menu_open: true,
+                ..base
+            }),
+            1.0
+        );
+        // In Video-Only Fullscreen: visible on motion, auto-fades to 0.0 after 2.5s stillness
+        assert_eq!(
+            compute_video_hud_target_opacity(VideoHudOpacityInputs {
+                surface_hovered: false,
+                video_fullscreen: true,
+                pointer_recent: true,
+                ..base
+            }),
+            1.0
+        );
+        assert_eq!(
+            compute_video_hud_target_opacity(VideoHudOpacityInputs {
+                surface_hovered: false,
+                video_fullscreen: true,
+                pointer_recent: false,
+                ..base
+            }),
+            0.0
+        );
+    }
+
+    #[test]
+    fn video_fullscreen_os_sync_prevents_stuck_chrome_state() {
+        let mut video_fs = true;
+        let mut saw_os_fs = false;
+        // Frame 1: macOS fullscreen animation hasn't completed yet (os_is_fullscreen=false) -> stay true!
+        assert!(!sync_video_fullscreen_flags(&mut video_fs, &mut saw_os_fs, false));
+        assert!(video_fs);
+        assert!(!saw_os_fs);
+        // Frame 2: macOS enters native fullscreen -> latch saw_os_fs=true
+        assert!(!sync_video_fullscreen_flags(&mut video_fs, &mut saw_os_fs, true));
+        assert!(video_fs);
+        assert!(saw_os_fs);
+        // Frame 3: user exits fullscreen via system gesture/menu bar -> auto-restores app chrome!
+        assert!(sync_video_fullscreen_flags(&mut video_fs, &mut saw_os_fs, false));
+        assert!(!video_fs);
+        assert!(!saw_os_fs);
+    }
+
+    #[test]
+    fn missing_deps_hint_includes_os_install_command() {
+        let en = missing_deps_install_hint(&["ffmpeg", "yt-dlp"], AppLanguage::En);
+        let vi = missing_deps_install_hint(&["ffmpeg"], AppLanguage::Vi);
+        assert!(en.contains("ffmpeg") && en.contains("yt-dlp"));
+        assert!(vi.contains("Thiếu") && vi.contains("ffmpeg"));
     }
 }

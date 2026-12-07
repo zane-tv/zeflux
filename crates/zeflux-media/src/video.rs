@@ -19,7 +19,10 @@
 //!   slots immediately while audio plays continuously without a single glitch!
 
 use crate::audio::AudioSharedState;
-use crate::waveform::{resolve_ffmpeg_bin, resolve_ffprobe_bin, run_command_with_timeout};
+use crate::waveform::{
+    configure_background_command, resolve_ffmpeg_bin, resolve_ffprobe_bin,
+    run_command_with_timeout,
+};
 use gpui::RenderImage;
 use image::{Frame, RgbaImage};
 use parking_lot::{Mutex, RwLock};
@@ -252,6 +255,7 @@ pub fn ema_smooth_aura(prev: [f32; 3], raw: [f32; 3], dt_sec: f32) -> [f32; 3] {
 }
 
 /// Extract YouTube numeric `itag=` query parameter if present in a googlevideo URL.
+#[cfg(target_os = "macos")]
 fn extract_youtube_itag(url: &str) -> Option<u32> {
     let (_, query) = url.split_once('?')?;
     for pair in query.split('&') {
@@ -264,58 +268,69 @@ fn extract_youtube_itag(url: &str) -> Option<u32> {
     None
 }
 
-/// Determine whether Apple M1/M2 macOS VideoToolbox safely accelerates this stream.
+/// Determine whether macOS VideoToolbox safely accelerates this stream.
 ///
-/// Apple M1/M2 does NOT support hardware AV1 or VP9 decoding; in FFmpeg 9.0.2 passing
-/// `-hwaccel videotoolbox` on AV1 causes `videotoolbox_vld` setup failure and stalls stdout.
-/// Returns `true` for H.264/HEVC/ProRes and `false` for AV1/VP9 so software NEON decode runs immediately.
+/// - On macOS (`#[cfg(target_os = "macos")]`): returns `true` for H.264/HEVC/ProRes and `false`
+///   for AV1/VP9 (Apple M1/M2 lack hardware AV1/VP9 decode, and FFmpeg 9.0.2 stalls stdout on
+///   `videotoolbox_vld` setup failure for AV1).
+/// - On Linux & Windows (`#[cfg(not(target_os = "macos"))]`) always returns `false` so FFmpeg
+///   uses safe cross-platform decode without macOS-only `-hwaccel videotoolbox`.
 pub fn url_supports_videotoolbox(url: &str, probed_codec: Option<&str>) -> bool {
-    if let Some(codec) = probed_codec {
-        let lower = codec.trim().to_ascii_lowercase();
-        if lower.contains("av1")
-            || lower.contains("av01")
-            || lower.contains("vp9")
-            || lower.contains("vp09")
-            || lower.contains("vp8")
-            || lower.contains("theora")
-        {
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (url, probed_codec);
+        false
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(codec) = probed_codec {
+            let lower = codec.trim().to_ascii_lowercase();
+            if lower.contains("av1")
+                || lower.contains("av01")
+                || lower.contains("vp9")
+                || lower.contains("vp09")
+                || lower.contains("vp8")
+                || lower.contains("theora")
+            {
+                return false;
+            }
+            return lower.contains("h264")
+                || lower.contains("avc")
+                || lower.contains("hevc")
+                || lower.contains("h265")
+                || lower.contains("prores")
+                || lower.contains("mpeg");
+        }
+
+        if let Some(itag) = extract_youtube_itag(url) {
+            // Known YouTube AV1 itags (394-402, 571, 694-701) & VP9 itags (242-248, 271, 278, 302-315, 330-337, 602-628)
+            let is_av1 = matches!(itag, 394..=402 | 571 | 694..=701);
+            let is_vp9 = matches!(
+                itag,
+                242..=248 | 271 | 278 | 302 | 303 | 308 | 313 | 315 | 330..=337 | 602..=628
+            );
+            if is_av1 || is_vp9 {
+                return false;
+            }
+            // Known YouTube H.264 / AVC1 itags
+            let is_h264 = matches!(
+                itag,
+                18 | 22 | 133..=138 | 160 | 229..=232 | 264 | 266 | 270 | 298 | 299 | 311 | 312
+            );
+            if is_h264 {
+                return true;
+            }
+        }
+
+        // Also skip VideoToolbox for `.webm` URLs/paths (almost always VP8/VP9/AV1)
+        let lower_url = url.to_ascii_lowercase();
+        if lower_url.contains("mime=video%2fwebm") || lower_url.ends_with(".webm") {
             return false;
         }
-        return lower.contains("h264")
-            || lower.contains("avc")
-            || lower.contains("hevc")
-            || lower.contains("h265")
-            || lower.contains("prores")
-            || lower.contains("mpeg");
-    }
 
-    if let Some(itag) = extract_youtube_itag(url) {
-        // Known YouTube AV1 itags (394-402, 571, 694-701) & VP9 itags (242-248, 271, 278, 302-315, 330-337, 602-628)
-        let is_av1 = matches!(itag, 394..=402 | 571 | 694..=701);
-        let is_vp9 = matches!(
-            itag,
-            242..=248 | 271 | 278 | 302 | 303 | 308 | 313 | 315 | 330..=337 | 602..=628
-        );
-        if is_av1 || is_vp9 {
-            return false;
-        }
-        // Known YouTube H.264 / AVC1 itags
-        let is_h264 = matches!(
-            itag,
-            18 | 22 | 133..=138 | 160 | 229..=232 | 264 | 266 | 270 | 298 | 299 | 311 | 312
-        );
-        if is_h264 {
-            return true;
-        }
+        true
     }
-
-    // Also skip VideoToolbox for `.webm` URLs/paths (almost always VP8/VP9/AV1)
-    let lower_url = url.to_ascii_lowercase();
-    if lower_url.contains("mime=video%2fwebm") || lower_url.ends_with(".webm") {
-        return false;
-    }
-
-    true
 }
 
 #[derive(Clone, Debug)]
@@ -485,9 +500,12 @@ pub(crate) fn build_video_ffmpeg_args(
         "warning".to_string(),
     ];
 
+    #[cfg(target_os = "macos")]
     if use_videotoolbox {
         args.extend(["-hwaccel".to_string(), "videotoolbox".to_string()]);
     }
+    #[cfg(not(target_os = "macos"))]
+    let _ = use_videotoolbox;
 
     if is_remote_http(url) {
         args.extend([
@@ -535,8 +553,9 @@ fn spawn_video_ffmpeg(
     use_videotoolbox: bool,
 ) -> std::io::Result<Child> {
     let args = build_video_ffmpeg_args(url, start_sec, meta, speed, use_videotoolbox);
-    Command::new(resolve_ffmpeg_bin())
-        .args(&args)
+    let mut cmd = Command::new(resolve_ffmpeg_bin());
+    configure_background_command(&mut cmd);
+    cmd.args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1185,18 +1204,31 @@ mod tests {
             "https://rr1.googlevideo.com/videoplayback?itag=313&mime=video%2Fwebm",
             None
         ));
-        assert!(url_supports_videotoolbox(
-            "https://rr1.googlevideo.com/videoplayback?itag=137&mime=video%2Fmp4",
-            None
-        ));
-        assert!(url_supports_videotoolbox(
-            "https://rr1.googlevideo.com/videoplayback?itag=136&mime=video%2Fmp4",
-            None
-        ));
         assert!(!url_supports_videotoolbox("local.webm", Some("vp9")));
         assert!(!url_supports_videotoolbox("local.mp4", Some("av1")));
-        assert!(url_supports_videotoolbox("local.mp4", Some("h264")));
-        assert!(url_supports_videotoolbox("local.mov", Some("hevc")));
+
+        #[cfg(target_os = "macos")]
+        {
+            assert!(url_supports_videotoolbox(
+                "https://rr1.googlevideo.com/videoplayback?itag=137&mime=video%2Fmp4",
+                None
+            ));
+            assert!(url_supports_videotoolbox(
+                "https://rr1.googlevideo.com/videoplayback?itag=136&mime=video%2Fmp4",
+                None
+            ));
+            assert!(url_supports_videotoolbox("local.mp4", Some("h264")));
+            assert!(url_supports_videotoolbox("local.mov", Some("hevc")));
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert!(!url_supports_videotoolbox(
+                "https://rr1.googlevideo.com/videoplayback?itag=137&mime=video%2Fmp4",
+                None
+            ));
+            assert!(!url_supports_videotoolbox("local.mp4", Some("h264")));
+        }
     }
 
     #[test]

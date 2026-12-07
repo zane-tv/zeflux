@@ -27,6 +27,36 @@ pub const HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(18);
 pub const DEFAULT_USER_AGENT: &str =
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Apply platform-specific hidden-window creation flags (`CREATE_NO_WINDOW` on Windows)
+/// to a `tokio::process::Command` so background subprocesses never flash console windows.
+pub fn configure_background_tokio_command(cmd: &mut Command) {
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = cmd;
+    }
+}
+
+/// Apply platform-specific hidden-window creation flags (`CREATE_NO_WINDOW` on Windows)
+/// to a `std::process::Command` so background subprocesses never flash console windows.
+pub fn configure_background_std_command(cmd: &mut std::process::Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = cmd;
+    }
+}
+
 /// Build Zeflux's hardened production `reqwest::Client`:
 /// - Explicit `8s` connect timeout and `18s` request timeout
 /// - Strict HTTPS-only transport (`https_only(true)`) with TLS 1.2+ via `rustls`
@@ -109,6 +139,7 @@ pub async fn run_command_with_timeout(
     max_stdout: usize,
     max_stderr: usize,
 ) -> Result<BoundedCommandOutput> {
+    configure_background_tokio_command(&mut cmd);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -330,12 +361,23 @@ mod tests {
 
     #[tokio::test]
     async fn run_command_with_timeout_kills_and_reaps_hung_subprocess() {
-        let mut cmd = Command::new("/bin/sleep");
-        cmd.arg("30");
+        #[cfg(unix)]
+        let cmd = {
+            let mut c = Command::new("/bin/sleep");
+            c.arg("30");
+            c
+        };
+        #[cfg(windows)]
+        let cmd = {
+            let mut c = Command::new("cmd");
+            c.args(["/C", "ping -n 30 127.0.0.1 >nul"]);
+            c
+        };
+
         let start = std::time::Instant::now();
-        let err = run_command_with_timeout(cmd, Duration::from_millis(120), 4096, 4096)
+        let err = run_command_with_timeout(cmd, Duration::from_millis(150), 4096, 4096)
             .await
-            .expect_err("sleep 30 must time out");
+            .expect_err("hung subprocess must time out");
         assert!(err.to_string().contains("timed out"));
         assert!(
             start.elapsed() < Duration::from_secs(3),
@@ -345,8 +387,19 @@ mod tests {
 
     #[tokio::test]
     async fn run_command_with_timeout_caps_stdout_without_blocking() {
-        let mut cmd = Command::new("/bin/sh");
-        cmd.args(["-c", "printf '0123456789abcdef'"]);
+        #[cfg(unix)]
+        let cmd = {
+            let mut c = Command::new("/bin/sh");
+            c.args(["-c", "printf '0123456789abcdef'"]);
+            c
+        };
+        #[cfg(windows)]
+        let cmd = {
+            let mut c = Command::new("cmd");
+            c.args(["/C", "echo 0123456789abcdef"]);
+            c
+        };
+
         let out = run_command_with_timeout(cmd, Duration::from_secs(3), 8, 1024)
             .await
             .expect("command should succeed");

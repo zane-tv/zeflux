@@ -436,20 +436,26 @@ fn render_info_tab(
             .next()
             .unwrap_or(&vs.codec)
             .to_ascii_uppercase();
-        let res = match (vs.width, vs.height) {
-            (Some(w), Some(h)) => format!("{w}×{h}"),
-            (_, Some(h)) => format!("{h}p"),
+        let res = match vs.height {
+            Some(h) if h >= 2160 => "4K".to_string(),
+            Some(h) if h >= 1440 => "1440p".to_string(),
+            Some(h) if h > 0 => format!("{h}p"),
             _ => vs.badge_label(),
         };
         let fps = vs
             .fps
             .filter(|&f| f > 1.0)
-            .map(|f| format!(" · {}fps", f.round() as u32))
+            .map(|f| format!("{}", f.round() as u32))
             .unwrap_or_default();
-        if codec.is_empty() {
-            format!("{res}{fps}")
+        let res_fps = if fps.is_empty() {
+            res
         } else {
-            format!("{codec} · {res}{fps}")
+            format!("{res}{fps}")
+        };
+        if codec.is_empty() {
+            res_fps
+        } else {
+            format!("{codec} · {res_fps}")
         }
     } else if shell.playing_offline_file {
         if shell.snapshot.has_video {
@@ -1173,6 +1179,7 @@ fn render_info_tab(
                                     MouseButton::Left,
                                     cx.listener(|shell, _, window, cx| {
                                         cx.stop_propagation();
+                                        shell.dismiss_video_hud(cx);
                                         shell.focus_comment_input(window, cx);
                                     }),
                                 )
@@ -1374,12 +1381,13 @@ fn render_telemetry_cell(label: &str, value: &str, palette: &ZefluxPalette) -> i
     div()
         .flex_1()
         .min_w_0()
-        .px(px(8.0))
+        .px(px(9.0))
         .py(px(6.0))
         .rounded(px(9.0))
         .bg(palette.canvas)
         .border_1()
         .border_color(palette.border_hairline)
+        .overflow_hidden()
         .flex()
         .flex_col()
         .gap(px(2.0))
@@ -1394,8 +1402,9 @@ fn render_telemetry_cell(label: &str, value: &str, palette: &ZefluxPalette) -> i
             div()
                 .w_full()
                 .min_w_0()
+                .pr(px(2.0))
                 .line_clamp(1)
-                .text_size(px(11.0))
+                .text_size(px(10.5))
                 .font_family("Geist Mono")
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(palette.text_primary)

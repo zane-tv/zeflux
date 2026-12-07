@@ -1,8 +1,15 @@
-use anyhow::{anyhow, bail, Context, Result};
+#[cfg(not(target_os = "macos"))]
+use crate::store::default_app_data_dir;
+use crate::store::{ensure_private_dir, harden_file_permissions};
+#[cfg(target_os = "macos")]
+use anyhow::anyhow;
+use anyhow::{bail, Context, Result};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fmt;
+use std::path::{Path, PathBuf};
+#[cfg(target_os = "macos")]
 use std::process::Command;
 use std::sync::Arc;
 
@@ -170,12 +177,19 @@ impl fmt::Debug for AuthSecrets {
 
 #[derive(Clone)]
 enum KeychainBackend {
+    #[cfg(target_os = "macos")]
     MacOsSecurity { service: String },
+    FileBacked {
+        path: PathBuf,
+        lock: Arc<Mutex<()>>,
+    },
     InMemory(Arc<Mutex<HashMap<String, String>>>),
 }
 
-/// Encrypted credential store backed by native macOS Login Keychain (`/usr/bin/security`),
-/// with a deterministic in-memory mock backend for automated tests.
+/// Cross-platform credential store:
+/// - macOS: encrypted natively inside macOS Login Keychain (`/usr/bin/security`).
+/// - Linux / Windows: private file-backed store (`0o600` on Unix) inside the app data dir.
+/// - Tests: deterministic in-memory mock (`KeychainStore::in_memory()`).
 #[derive(Clone)]
 pub struct KeychainStore {
     backend: KeychainBackend,
@@ -190,10 +204,16 @@ impl Default for KeychainStore {
 impl fmt::Debug for KeychainStore {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.backend {
+            #[cfg(target_os = "macos")]
             KeychainBackend::MacOsSecurity { service } => f
                 .debug_struct("KeychainStore")
                 .field("backend", &"macos_security")
                 .field("service", service)
+                .finish(),
+            KeychainBackend::FileBacked { path, .. } => f
+                .debug_struct("KeychainStore")
+                .field("backend", &"file_backed")
+                .field("path", path)
                 .finish(),
             KeychainBackend::InMemory(map) => f
                 .debug_struct("KeychainStore")
@@ -205,21 +225,42 @@ impl fmt::Debug for KeychainStore {
 }
 
 impl KeychainStore {
-    /// Native macOS Login Keychain store using service `com.zeflux.auth`.
+    /// Default OS credential store using service `com.zeflux.auth`.
     pub fn new() -> Self {
         Self::with_service(KEYCHAIN_SERVICE)
     }
 
-    /// Native macOS Login Keychain store using a custom service identifier.
+    /// OS credential store using a custom service identifier.
+    /// Uses macOS Login Keychain on macOS and a `0o600` file-backed store on Linux/Windows.
     pub fn with_service(service: impl Into<String>) -> Self {
+        let service = service.into();
+        #[cfg(target_os = "macos")]
+        {
+            Self {
+                backend: KeychainBackend::MacOsSecurity { service },
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let file_stem = sanitize_service_filename(&service);
+            let path = default_app_data_dir()
+                .unwrap_or_else(|_| std::env::temp_dir().join("zeflux"))
+                .join(format!("{file_stem}.secrets"));
+            Self::file_backed(path)
+        }
+    }
+
+    /// Private file-backed credential store (`0o700` dir, `0o600` file on Unix).
+    pub fn file_backed(path: impl Into<PathBuf>) -> Self {
         Self {
-            backend: KeychainBackend::MacOsSecurity {
-                service: service.into(),
+            backend: KeychainBackend::FileBacked {
+                path: path.into(),
+                lock: Arc::new(Mutex::new(())),
             },
         }
     }
 
-    /// Isolated in-memory store for unit tests (never touches OS Keychain).
+    /// Isolated in-memory store for unit tests (never touches OS Keychain or disk).
     pub fn in_memory() -> Self {
         Self {
             backend: KeychainBackend::InMemory(Arc::new(Mutex::new(HashMap::new()))),
@@ -233,6 +274,7 @@ impl KeychainStore {
         let encoded = hex_encode(&json);
 
         match &self.backend {
+            #[cfg(target_os = "macos")]
             KeychainBackend::MacOsSecurity { service } => {
                 let output = Command::new("/usr/bin/security")
                     .args([
@@ -257,6 +299,12 @@ impl KeychainStore {
                 }
                 Ok(())
             }
+            KeychainBackend::FileBacked { path, lock } => {
+                let _guard = lock.lock();
+                let mut entries = read_file_vault(path)?;
+                entries.insert(account_key.to_string(), encoded);
+                write_file_vault(path, &entries)
+            }
             KeychainBackend::InMemory(map) => {
                 map.lock().insert(account_key.to_string(), encoded);
                 Ok(())
@@ -269,6 +317,7 @@ impl KeychainStore {
         validate_account_key(account_key)?;
 
         let maybe_raw = match &self.backend {
+            #[cfg(target_os = "macos")]
             KeychainBackend::MacOsSecurity { service } => {
                 let output = Command::new("/usr/bin/security")
                     .args([
@@ -293,6 +342,10 @@ impl KeychainStore {
                     ));
                 }
                 Some(String::from_utf8_lossy(&output.stdout).trim().to_string())
+            }
+            KeychainBackend::FileBacked { path, lock } => {
+                let _guard = lock.lock();
+                read_file_vault(path)?.remove(account_key)
             }
             KeychainBackend::InMemory(map) => map.lock().get(account_key).cloned(),
         };
@@ -319,6 +372,7 @@ impl KeychainStore {
         validate_account_key(account_key)?;
 
         match &self.backend {
+            #[cfg(target_os = "macos")]
             KeychainBackend::MacOsSecurity { service } => {
                 let output = Command::new("/usr/bin/security")
                     .args(["delete-generic-password", "-s", service, "-a", account_key])
@@ -337,9 +391,73 @@ impl KeychainStore {
                 }
                 Ok(true)
             }
+            KeychainBackend::FileBacked { path, lock } => {
+                let _guard = lock.lock();
+                let mut entries = read_file_vault(path)?;
+                let removed = entries.remove(account_key).is_some();
+                if removed {
+                    write_file_vault(path, &entries)?;
+                }
+                Ok(removed)
+            }
             KeychainBackend::InMemory(map) => Ok(map.lock().remove(account_key).is_some()),
         }
     }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn sanitize_service_filename(service: &str) -> String {
+    let cleaned: String = service
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if cleaned.is_empty() {
+        "auth".to_string()
+    } else {
+        cleaned
+    }
+}
+
+fn read_file_vault(path: &Path) -> Result<HashMap<String, String>> {
+    match std::fs::read_to_string(path) {
+        Ok(raw) => {
+            if raw.trim().is_empty() {
+                return Ok(HashMap::new());
+            }
+            serde_json::from_str(&raw).context("failed to parse file-backed auth store")
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(HashMap::new()),
+        Err(err) => Err(err).with_context(|| format!("failed to read {}", path.display())),
+    }
+}
+
+fn write_file_vault(path: &Path, entries: &HashMap<String, String>) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        ensure_private_dir(parent)?;
+    }
+    let payload = serde_json::to_vec(entries).context("failed to serialize file-backed auth store")?;
+    let mut tmp_name = path.as_os_str().to_os_string();
+    tmp_name.push(".tmp");
+    let tmp_path = PathBuf::from(tmp_name);
+
+    std::fs::write(&tmp_path, &payload)
+        .with_context(|| format!("failed to write temporary vault {}", tmp_path.display()))?;
+    harden_file_permissions(&tmp_path);
+
+    if std::fs::rename(&tmp_path, path).is_err() {
+        // Fallback for Windows when target file already exists.
+        std::fs::write(path, &payload)
+            .with_context(|| format!("failed to write vault {}", path.display()))?;
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+    harden_file_permissions(path);
+    Ok(())
 }
 
 fn validate_account_key(key: &str) -> Result<()> {
@@ -352,6 +470,7 @@ fn validate_account_key(key: &str) -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
 fn is_keychain_not_found(exit_code: Option<i32>, stderr: &str) -> bool {
     exit_code == Some(44) || stderr.to_ascii_lowercase().contains("could not be found")
 }
@@ -453,6 +572,39 @@ mod tests {
 
         assert!(kc.delete_secrets("acct-1").unwrap());
         assert!(kc.load_secrets("acct-1").unwrap().is_none());
+    }
+
+    #[test]
+    fn file_backed_keychain_roundtrip_permissions_and_delete() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("zeflux_vault_test_{}", uuid::Uuid::new_v4()));
+        let vault_path = tmp_dir.join("auth.secrets");
+        let kc = KeychainStore::file_backed(&vault_path);
+
+        assert!(kc.load_secrets("acct-1").unwrap().is_none());
+        assert!(!kc.delete_secrets("acct-1").unwrap());
+
+        let secrets = AuthSecrets {
+            cookie_header: Some("SID=abc; SAPISID=xyz".into()),
+            sapisid: Some("xyz".into()),
+            oauth_access_token: Some("ya29.token".into()),
+            ..Default::default()
+        };
+        kc.save_secrets("acct-1", &secrets).unwrap();
+        assert_eq!(kc.load_secrets("acct-1").unwrap(), Some(secrets));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_mode = std::fs::metadata(&tmp_dir).unwrap().permissions().mode() & 0o777;
+            let file_mode = std::fs::metadata(&vault_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o700);
+            assert_eq!(file_mode, 0o600);
+        }
+
+        assert!(kc.delete_secrets("acct-1").unwrap());
+        assert!(kc.load_secrets("acct-1").unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 
     #[test]

@@ -225,6 +225,8 @@ pub struct UiStrings {
     pub loading_comments: &'static str,
     pub no_comments_yet: &'static str,
     pub local_file_no_comments: &'static str,
+    pub missing_deps_prefix: &'static str,
+    pub missing_deps_install: &'static str,
 }
 
 pub const EN: UiStrings = UiStrings {
@@ -441,6 +443,8 @@ pub const EN: UiStrings = UiStrings {
     loading_comments: "Loading comments…",
     no_comments_yet: "No comments yet.",
     local_file_no_comments: "Comments are unavailable for local files.",
+    missing_deps_prefix: "Missing",
+    missing_deps_install: "Install:",
 };
 
 pub const VI: UiStrings = UiStrings {
@@ -657,6 +661,8 @@ pub const VI: UiStrings = UiStrings {
     loading_comments: "Đang tải bình luận…",
     no_comments_yet: "Chưa có bình luận nào.",
     local_file_no_comments: "Không hỗ trợ bình luận cho tệp trên máy.",
+    missing_deps_prefix: "Thiếu",
+    missing_deps_install: "Cài đặt:",
 };
 
 #[inline]

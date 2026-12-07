@@ -43,6 +43,7 @@ use tracing::debug;
 
 pub use crate::player::{PlaybackState, PlayerSnapshot};
 pub use crate::video::VideoFrame;
+pub use crate::waveform::{is_ffmpeg_available, resolve_ffmpeg_bin, resolve_ffprobe_bin};
 pub use zeflux_core::{AmbientSettings, AudioMetrics, DspSettings, EqPreset, PlaybackMode};
 
 /// Measured real-time performance telemetry for `zeflux-media` DSP, FFT & Ambient synthesis.
@@ -805,6 +806,15 @@ mod tests {
         assert!(!local_audio.iter().any(|a| a == "-reconnect"));
         assert!(!local_audio.iter().any(|a| a == "-rw_timeout"));
 
+        let local_audio_win = crate::player::build_audio_ffmpeg_args(
+            r"C:\Users\demo\track.flac",
+            0.0,
+            48_000,
+            1.0,
+        );
+        assert!(!local_audio_win.iter().any(|a| a == "-reconnect"));
+        assert!(!local_audio_win.iter().any(|a| a == "-rw_timeout"));
+
         let remote_meta = crate::video::ProbedVideoMeta {
             out_width: 1280,
             out_height: 720,
@@ -824,6 +834,11 @@ mod tests {
         assert!(http_video.windows(2).any(|w| w == ["-reconnect_streamed", "1"]));
         assert!(http_video.windows(2).any(|w| w == ["-reconnect_delay_max", "5"]));
         assert!(http_video.windows(2).any(|w| w == ["-rw_timeout", "15000000"]));
+        assert_eq!(
+            http_video.windows(2).any(|w| w == ["-hwaccel", "videotoolbox"]),
+            cfg!(target_os = "macos"),
+            "VideoToolbox hwaccel flag must ONLY be emitted on macOS"
+        );
 
         let local_video = crate::video::build_video_ffmpeg_args(
             "/Users/demo/movie.mp4",
@@ -1151,7 +1166,9 @@ mod tests {
     #[test]
     #[ignore = "live YouTube network smoke test (run with ZEFLUX_MUTE=1 cargo test -p zeflux-media -- --ignored --nocapture)"]
     fn live_youtube_cinema_video_streams_non_black_frames_and_clears_on_prepare_switch() {
-        let ytdlp = if Path::new("/opt/homebrew/bin/yt-dlp").exists() {
+        let ytdlp = if cfg!(windows) {
+            "yt-dlp.exe"
+        } else if Path::new("/opt/homebrew/bin/yt-dlp").exists() {
             "/opt/homebrew/bin/yt-dlp"
         } else {
             "yt-dlp"

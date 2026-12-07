@@ -6,23 +6,25 @@
 <br />
 
 <p>
-  <a href="https://github.com/zane-tv/zeflux/releases"><img src="https://img.shields.io/badge/macOS-Apple%20Silicon%2013%2B-0b0a09?style=flat-square&logo=apple&logoColor=f7f5f2&labelColor=1e1c19" alt="macOS Apple Silicon 13+" /></a>
+  <a href="https://github.com/zane-tv/zeflux/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/zane-tv/zeflux/ci.yml?branch=main&style=flat-square&label=CI&labelColor=1e1c19" alt="CI Status" /></a>
+  <a href="https://github.com/zane-tv/zeflux/releases"><img src="https://img.shields.io/badge/Platforms-macOS%20%7C%20Windows%20%7C%20Linux-0b0a09?style=flat-square&labelColor=1e1c19" alt="macOS | Windows | Linux" /></a>
   <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-1.89%2B-0b0a09?style=flat-square&logo=rust&logoColor=f7f5f2&labelColor=1e1c19" alt="Rust 1.89+" /></a>
   <a href="https://www.gpui.rs/"><img src="https://img.shields.io/badge/GPUI-0.2.2-0b0a09?style=flat-square&labelColor=1e1c19" alt="GPUI 0.2.2" /></a>
-  <a href="https://wgpu.rs/"><img src="https://img.shields.io/badge/Metal-120Hz%20WGSL-0447ff?style=flat-square&labelColor=1e1c19" alt="Metal 120Hz WGSL" /></a>
+  <a href="https://wgpu.rs/"><img src="https://img.shields.io/badge/Shaders-Metal%20%7C%20DX12%20%7C%20Vulkan-0447ff?style=flat-square&labelColor=1e1c19" alt="Metal | DX12 | Vulkan" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-ff4704?style=flat-square&labelColor=1e1c19" alt="MIT License" /></a>
 </p>
 
 <h3>Cinema &amp; Sound in Pure Motion</h3>
 
 <p>
-  A whisper-quiet, fluid native macOS instrument for <strong>YouTube</strong> and <strong>YouTube Music</strong>.
-  Zero Electron, zero browser clutter — instant launch, 120Hz ProMotion motion, real-time acoustic visuals,
-  and studio-grade 64-bit audio in a single <strong>21 MB</strong> app.
+  A whisper-quiet, fluid native desktop instrument for <strong>YouTube</strong> and <strong>YouTube Music</strong> across
+  <strong>macOS</strong>, <strong>Windows</strong>, and <strong>Linux</strong>.
+  Zero Electron, zero browser clutter — instant launch, 120Hz motion, real-time acoustic visuals,
+  and studio-grade 64-bit audio in a single <strong>~21 MB</strong> native binary.
 </p>
 
 <p>
-  <a href="https://github.com/zane-tv/zeflux/releases/latest"><strong>Download macOS DMG</strong></a>
+  <a href="https://github.com/zane-tv/zeflux/releases/latest"><strong>Download Latest Release</strong></a>
   &nbsp;&middot;&nbsp;
   <a href="#screenshots">Screenshots</a>
   &nbsp;&middot;&nbsp;
@@ -133,7 +135,7 @@
 ## Features
 
 - **Tri-Atmosphere &amp; 120Hz Motion (`L`):** Morph fluidly across **Editorial Light (`☀`)**, **Obsidian Cinema (`☾`)**, and full-window **Dark Glass (`◈`)** over native macOS vibrancy with 4-layer overhead &amp; corner cinematic lighting and critically damped ProMotion springs that settle to `0 FPS` at rest.
-- **Frameless Cinema Video &amp; Hover Glass HUD:** Hardware VideoToolbox decode (`H.264`/`HEVC`/`ProRes`) + NEON fallback (`VP9`/`AV1`), auto-fading glass transport (`-10s / Play / +10s`), pitch-preserving **`0.5× – 2.0×`** speed, live quality switching (`Auto / 720p / 1080p / 4K`), on-video `CC` captions, `Fit / Fill`, Loop, and zero-glitch **Video ↔ Audio Morph (`M`)**.
+- **Frameless Cinema Video, True Fullscreen &amp; Hover Glass HUD:** Hardware VideoToolbox decode on macOS (`H.264`/`HEVC`/`ProRes`) + cross-platform FFmpeg decode, auto-fading glass transport (`-10s / Play / +10s`) that dismisses cleanly on outside click, edge-to-edge **Video-Only Fullscreen (`F`)** with built-in timeline scrubber, pitch-preserving **`0.5× – 2.0×`** speed, live quality switching (`Auto / 720p / 1080p / 4K`), on-video `CC` captions, `Fit / Fill`, Loop, and zero-glitch **Video ↔ Audio Morph (`M`)**.
 - **Five Audio-Reactive Visuals (`1`–`5` / `V`):** Blown liquid-crystal **Orb**, **Silk** ribbons, **3D Volumetric Polar Aurora** + mirror lake, zero-shader pure-vector **`Pulse`** (`0 MB` `wgpu` VRAM), and **Kinetic Synced Lyrics** (LRCLIB).
 - **Split Dual-Island Playbar:** Audio-reactive artwork aura, spinning circular vinyl halo with rotational inertia, and luminous Tactile Waveform Scrubber with optical lens magnifier, SponsorBlock markers, and chapter detents.
 - **6-Tab Expandable Inspector (`I`):** Dedicated **`Info`** tab featuring a full-bleed `16:9` HD thumbnail saver, collapsible smart description with clickable seek timestamps &amp; URLs, live `Geist Mono` stream telemetry &amp; clickable tags, and real YouTube comments (`Top` / `Newest`, expandable replies, and authenticated comment composer) alongside **Queue**, **Lyrics**, **Chapters**, **EQ**, and **Ambient**.
@@ -192,32 +194,36 @@
 
 ## Install &amp; Build
 
-**Requirements:** macOS 13.0+ (Apple Silicon `arm64`) and Homebrew media tools (`ffmpeg`, `yt-dlp`).
+### Pre-Built Releases ([GitHub Releases](https://github.com/zane-tv/zeflux/releases/latest))
 
-```bash
-brew install ffmpeg yt-dlp
-```
+| Platform | Artifacts | Runtime Media Tools |
+|---|---|---|
+| **macOS** *(Apple Silicon &amp; Intel, 13.0+)* | `Zeflux-<ver>-macos-arm64.dmg` &middot; `macos-x86_64.dmg` | `brew install ffmpeg yt-dlp` |
+| **Windows** *(x64)* | `Zeflux-<ver>-windows-x86_64.exe` &middot; `.zip` | `winget install Gyan.FFmpeg yt-dlp.yt-dlp` |
+| **Linux** *(x64)* | `Zeflux-<ver>-linux-x86_64.deb` &middot; `.tar.gz` | `sudo apt install ffmpeg yt-dlp` |
 
-### Download Pre-Built macOS App
-1. Grab **`Zeflux-0.2.0-arm64.dmg`** from [GitHub Releases](https://github.com/zane-tv/zeflux/releases/latest) and drag **Zeflux.app** into **Applications**.
-2. On first launch (ad-hoc signed), right-click **Zeflux.app → Open** (or run `xattr -dr com.apple.quarantine /Applications/Zeflux.app`).
+> **macOS Gatekeeper note:** First launch of an ad-hoc signed `.app` requires right-click **Zeflux.app → Open** (or `xattr -dr com.apple.quarantine /Applications/Zeflux.app`).
 
-### Run or Package from Source (Rust `1.89+` + Apple Command Line Tools)
+### Compile &amp; Package from Source (Rust `1.89+`)
 
 ```bash
 git clone https://github.com/zane-tv/zeflux.git
 cd zeflux
 
 # Launch optimized release app
-cargo run --release -p zeflux-app
+cargo run --release --locked -p zeflux-app
 
-# Or build signed dist/Zeflux.app + dist/Zeflux-0.2.0-arm64.dmg
-./scripts/build-macos-app.sh
+# Package native installer (macOS / Linux / Windows)
+./scripts/build-macos-app.sh       # macOS .app + .dmg
+./scripts/package-linux.sh         # Linux .tar.gz + .deb
+./scripts/package-windows.ps1      # Windows .exe + .zip
 
-# Run workspace tests silently or hardware benchmarks
-ZEFLUX_MUTE=1 cargo test --workspace
+# Run silent test suite & local hardware benchmarks
+ZEFLUX_MUTE=1 cargo test --workspace --locked
 ./target/release/zeflux --bench
 ```
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for Linux &amp; Windows build dependencies, [CHANGELOG.md](CHANGELOG.md) for release history, and [SECURITY.md](SECURITY.md) for our security architecture.
 
 ---
 

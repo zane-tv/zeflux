@@ -767,7 +767,8 @@ impl DownloadKind {
         }
     }
 
-    /// Default output directory: `~/Music/Zeflux` for audio, `~/Movies/Zeflux` for video.
+    /// Default output directory: `~/Music/Zeflux` for audio, `~/Movies/Zeflux` (macOS) or
+    /// `~/Videos/Zeflux` (Linux/Windows) for video.
     pub fn default_dir(self) -> PathBuf {
         if self.is_audio_only() {
             dirs::audio_dir()
@@ -775,9 +776,14 @@ impl DownloadKind {
                 .unwrap_or_else(|| PathBuf::from("Music"))
                 .join("Zeflux")
         } else {
+            let fallback_name = if cfg!(target_os = "macos") {
+                "Movies"
+            } else {
+                "Videos"
+            };
             dirs::video_dir()
-                .or_else(|| dirs::home_dir().map(|h| h.join("Movies")))
-                .unwrap_or_else(|| PathBuf::from("Movies"))
+                .or_else(|| dirs::home_dir().map(|h| h.join(fallback_name)))
+                .unwrap_or_else(|| PathBuf::from(fallback_name))
                 .join("Zeflux")
         }
     }
@@ -1245,9 +1251,14 @@ mod tests {
         assert!(!DownloadKind::Video4k.is_audio_only());
 
         let audio_dir = DownloadKind::AudioOpus.default_dir();
+        assert_eq!(audio_dir.file_name().and_then(|s| s.to_str()), Some("Zeflux"));
+        #[cfg(target_os = "macos")]
         assert!(audio_dir.ends_with("Music/Zeflux"), "got {}", audio_dir.display());
 
         let video_dir = DownloadKind::Video1080p.default_dir();
+        assert_eq!(video_dir.file_name().and_then(|s| s.to_str()), Some("Zeflux"));
+        assert_ne!(audio_dir, video_dir);
+        #[cfg(target_os = "macos")]
         assert!(video_dir.ends_with("Movies/Zeflux"), "got {}", video_dir.display());
     }
 

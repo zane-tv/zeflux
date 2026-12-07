@@ -1,3 +1,8 @@
+#![cfg_attr(
+    all(target_os = "windows", not(debug_assertions)),
+    windows_subsystem = "windows"
+)]
+
 use gpui::{
     px, size, App, AppContext, Application, Bounds, TitlebarOptions, WindowBackgroundAppearance,
     WindowBounds, WindowDecorations, WindowOptions,
@@ -9,7 +14,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use zeflux_core::{
-    ensure_private_dir, harden_file_permissions, EcoRenderPolicy, MediaItem, ZefluxStore,
+    default_logs_dir, ensure_private_dir, harden_file_permissions, EcoRenderPolicy, MediaItem,
+    ZefluxStore,
 };
 use zeflux_gpu::{ShaderBenchResult, ShaderEngine};
 use zeflux_media::{benchmark_dsp_and_fft, DspFftBenchmark};
@@ -132,6 +138,7 @@ fn run_cli_benchmark() -> anyhow::Result<()> {
 
 /// Ensure Homebrew & `/usr/local/bin` are on `PATH` when `Zeflux.app` is launched
 /// directly from Finder, Spotlight, or the Dock (macOS LaunchServices provides only `/usr/bin:/bin`).
+#[cfg(target_os = "macos")]
 fn ensure_macos_gui_path() {
     let current = std::env::var("PATH").unwrap_or_default();
     let mut parts: Vec<&str> = current.split(':').filter(|s| !s.is_empty()).collect();
@@ -146,6 +153,9 @@ fn ensure_macos_gui_path() {
         std::env::set_var("PATH", prefix.join(":"));
     }
 }
+
+#[cfg(not(target_os = "macos"))]
+fn ensure_macos_gui_path() {}
 
 /// Maximum `crash.log` size (`1 MiB`) before automatic rotation/truncation.
 const MAX_CRASH_LOG_BYTES: u64 = 1_048_576;
@@ -171,13 +181,12 @@ fn sanitize_crash_text(raw: &str) -> String {
     trimmed.replace(['\r', '\n'], " ")
 }
 
-fn crash_log_path() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    Some(PathBuf::from(home).join("Library/Logs/Zeflux/crash.log"))
+fn crash_log_path() -> PathBuf {
+    default_logs_dir().join("crash.log")
 }
 
-/// Install a sanitized production panic hook that records crash summaries to
-/// `~/Library/Logs/Zeflux/crash.log` (`0o700` dir, `0o600` file, `<= 1 MiB` auto-rotated).
+/// Install a sanitized production panic hook that records crash summaries to the platform
+/// logs directory (`crash.log`, `0o700` dir / `0o600` file on Unix, `<= 1 MiB` auto-rotated).
 fn install_crash_report_hook() {
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -203,25 +212,24 @@ fn install_crash_report_hook() {
         let safe_msg = sanitize_crash_text(payload);
         let version = env!("CARGO_PKG_VERSION");
 
-        if let Some(log_path) = crash_log_path() {
-            if let Some(parent) = log_path.parent() {
-                let _ = ensure_private_dir(parent);
+        let log_path = crash_log_path();
+        if let Some(parent) = log_path.parent() {
+            let _ = ensure_private_dir(parent);
+        }
+        if let Ok(meta) = fs::metadata(&log_path) {
+            if meta.len() > MAX_CRASH_LOG_BYTES {
+                let backup = log_path.with_extension("log.prev");
+                let _ = fs::rename(&log_path, &backup);
+                harden_file_permissions(&backup);
             }
-            if let Ok(meta) = fs::metadata(&log_path) {
-                if meta.len() > MAX_CRASH_LOG_BYTES {
-                    let backup = log_path.with_extension("log.prev");
-                    let _ = fs::rename(&log_path, &backup);
-                    harden_file_permissions(&backup);
-                }
-            }
-            if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&log_path) {
-                let _ = writeln!(
-                    f,
-                    "[unix={ts}] Zeflux v{version} panic on thread '{thread_name}' at {location}: {safe_msg}"
-                );
-                let _ = f.flush();
-                harden_file_permissions(&log_path);
-            }
+        }
+        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&log_path) {
+            let _ = writeln!(
+                f,
+                "[unix={ts}] Zeflux v{version} panic on thread '{thread_name}' at {location}: {safe_msg}"
+            );
+            let _ = f.flush();
+            harden_file_permissions(&log_path);
         }
 
         // Preserve default stderr reporting for debug diagnostics

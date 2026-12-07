@@ -329,9 +329,13 @@ pub fn render_app_bar(
                         .gap(px(8.0))
                         .cursor_pointer()
                         .hover(|s| s.border_color(palette.border_strong))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                            cx.stop_propagation();
-                        })
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|shell, _, _, cx| {
+                                shell.dismiss_video_hud(cx);
+                                cx.stop_propagation();
+                            }),
+                        )
                         .on_click(cx.listener(|shell, _, window, cx| {
                             shell.open_command_palette(None, window, cx);
                         }))

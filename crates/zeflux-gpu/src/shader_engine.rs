@@ -48,10 +48,25 @@ pub struct ShaderBenchResult {
 /// Active rendering backend selected by `ShaderEngine`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RenderBackend {
-    /// Hardware-accelerated `wgpu` Metal (macOS) / primary GPU backend.
+    /// Hardware-accelerated `wgpu` GPU backend (Metal on macOS, DX12/Vulkan on Windows, Vulkan on Linux).
     MetalGpu,
-    /// Graceful deterministic CPU software fallback (used only when no GPU adapter exists).
+    /// Graceful deterministic CPU software fallback (used only when no hardware GPU adapter exists).
     CpuFallback,
+}
+
+impl RenderBackend {
+    /// Returns `true` when rendering via hardware-accelerated `wgpu` GPU (Metal/DX12/Vulkan).
+    #[inline]
+    pub const fn is_gpu(self) -> bool {
+        matches!(self, Self::MetalGpu)
+    }
+}
+
+/// Cross-platform primary `wgpu` backend mask (Metal on macOS, DX12/Vulkan on Windows,
+/// Vulkan on Linux) with zero hardcoded single-OS backend restrictions.
+#[inline]
+pub const fn preferred_wgpu_backends() -> wgpu::Backends {
+    wgpu::Backends::PRIMARY
 }
 
 /// Complete per-frame render request submitted by the UI stage.
@@ -258,10 +273,7 @@ struct GpuState {
 
 impl GpuState {
     fn try_init() -> anyhow::Result<(Self, String)> {
-        #[cfg(target_os = "macos")]
-        let backends = wgpu::Backends::METAL;
-        #[cfg(not(target_os = "macos"))]
-        let backends = wgpu::Backends::PRIMARY;
+        let backends = preferred_wgpu_backends();
 
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
             backends,
@@ -300,7 +312,7 @@ impl GpuState {
         {
             let healthy = Arc::clone(&gpu_healthy);
             device.on_uncaptured_error(Box::new(move |err| {
-                error!(error = %err, "wgpu uncaptured GPU error; marking Metal device for recovery");
+                error!(error = %err, "wgpu uncaptured GPU error; marking GPU device for recovery");
                 healthy.store(false, Ordering::Release);
             }));
         }
@@ -310,7 +322,7 @@ impl GpuState {
                 warn!(
                     ?reason,
                     message = %message,
-                    "wgpu Metal device lost; marking engine for recovery"
+                    "wgpu GPU device lost; marking engine for recovery"
                 );
                 healthy.store(false, Ordering::Release);
             });
@@ -599,7 +611,7 @@ impl ShaderEngine {
     pub fn new() -> Self {
         match GpuState::try_init() {
             Ok((gpu, adapter_name)) => {
-                info!(adapter = %adapter_name, "zeflux-gpu initialized Metal/wgpu shader engine");
+                info!(adapter = %adapter_name, "zeflux-gpu initialized wgpu hardware GPU shader engine");
                 Self {
                     inner: Mutex::new(EngineInner::Gpu(Box::new(gpu))),
                     backend: AtomicU8::new(BACKEND_METAL_GPU),
@@ -666,18 +678,18 @@ impl ShaderEngine {
 
         let mut guard = self.inner.lock();
 
-        // Recover gracefully if Metal reported device-lost or an uncaptured GPU error
+        // Recover gracefully if the GPU reported device-lost or an uncaptured error
         let needs_recovery = matches!(&*guard, EngineInner::Gpu(gpu) if !gpu.is_healthy());
         if needs_recovery {
-            warn!("attempting one-shot Metal GPU device recovery after device-lost/error");
+            warn!("attempting one-shot wgpu GPU device recovery after device-lost/error");
             match GpuState::try_init() {
                 Ok((fresh_gpu, _)) => {
-                    info!("Metal GPU shader engine recovered cleanly");
+                    info!("wgpu GPU shader engine recovered cleanly");
                     *guard = EngineInner::Gpu(Box::new(fresh_gpu));
                     self.backend.store(BACKEND_METAL_GPU, Ordering::Release);
                 }
                 Err(err) => {
-                    warn!(error = %err, "Metal GPU recovery failed; switching to CPU fallback");
+                    warn!(error = %err, "wgpu GPU recovery failed; switching to CPU fallback");
                     *guard = EngineInner::CpuFallback;
                     self.backend.store(BACKEND_CPU_FALLBACK, Ordering::Release);
                 }

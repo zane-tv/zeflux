@@ -1,0 +1,57 @@
+name: Bug Report
+description: Report a crash, visual glitch, playback error, or unexpected behavior in Zeflux
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting an issue! Please make sure **no personal cookies, tokens, or account credentials** are included in logs or screenshots.
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System
+      options:
+        - macOS (Apple Silicon / arm64)
+        - macOS (Intel / x86_64)
+        - Windows (x86_64)
+        - Linux (x86_64)
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Zeflux Version
+      placeholder: "e.g. v0.2.0 or commit SHA"
+    validations:
+      required: true
+  - type: input
+    id: runtime_tools
+    attributes:
+      label: Runtime Tool Versions (optional)
+      placeholder: "e.g. ffmpeg 7.1, yt-dlp 2025.xx.xx"
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the issue clearly, including what you expected to happen.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to Reproduce
+      placeholder: |
+        1. Open Zeflux
+        2. Navigate to ...
+        3. Click / press ...
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Sanitized Crash Log or Screenshots (optional)
+      description: |
+        Attach screenshots or sanitized excerpts from `crash.log`
+        (macOS: `~/Library/Logs/Zeflux/crash.log`, Linux: `~/.local/state/zeflux/crash.log`, Windows: `%LOCALAPPDATA%\Zeflux\Logs\crash.log`).
+      render: text

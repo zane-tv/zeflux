@@ -1,5 +1,5 @@
 use crate::auth::TempCookieFile;
-use crate::http::validate_ytdlp_target;
+use crate::http::{configure_background_tokio_command, validate_ytdlp_target};
 use crate::ytdlp::{
     find_ffmpeg_binary, find_ytdlp_binary, format_ytdlp_error, should_retry_ytdlp_error,
 };
@@ -187,7 +187,10 @@ fn extract_after_keyword<'a>(haystack: &'a str, needle: &str) -> Option<&'a str>
     }
 }
 
-/// Reveal a downloaded file in macOS Finder (`open -R <path>`).
+/// Reveal a downloaded file in the OS file manager:
+/// - macOS: `open -R -- <path>`
+/// - Windows: `explorer /select,<path>`
+/// - Linux/other: `xdg-open <parent_dir>`
 pub fn reveal_in_finder(path: impl AsRef<Path>) -> Result<()> {
     let path = path.as_ref();
     if !path.exists() {
@@ -207,12 +210,25 @@ pub fn reveal_in_finder(path: impl AsRef<Path>) -> Result<()> {
             .with_context(|| format!("failed to reveal {} in Finder", path.display()))?;
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let raw = canonical.to_string_lossy();
+        let display_path = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+        std::process::Command::new("explorer")
+            .arg(format!("/select,{display_path}"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .with_context(|| format!("failed to reveal {} in Explorer", path.display()))?;
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let parent = path.parent().unwrap_or(path);
         let canonical = parent.canonicalize().unwrap_or_else(|_| parent.to_path_buf());
         std::process::Command::new("xdg-open")
-            .arg("--")
             .arg(&canonical)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -601,7 +617,9 @@ impl DownloadManager {
                 player_client
             );
 
-            let mut child = match Command::new(&self.inner.ytdlp_bin)
+            let mut cmd = Command::new(&self.inner.ytdlp_bin);
+            configure_background_tokio_command(&mut cmd);
+            let mut child = match cmd
                 .args(&args)
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
@@ -814,7 +832,11 @@ mod tests {
         assert!(m4a_args.contains(&"--embed-chapters".to_string()));
         assert!(m4a_args.contains(&"--newline".to_string()));
         assert!(m4a_args.contains(&"--progress".to_string()));
-        assert!(m4a_args.contains(&"/Users/test/Music/Zeflux/%(title)s - %(uploader)s.%(ext)s".to_string()));
+        let expected_template = audio_dir
+            .join("%(title)s - %(uploader)s.%(ext)s")
+            .to_string_lossy()
+            .to_string();
+        assert!(m4a_args.contains(&expected_template));
         assert_eq!(
             &m4a_args[m4a_args.len() - 2..],
             &["--", "https://www.youtube.com/watch?v=dQw4w9WgXcQ"]

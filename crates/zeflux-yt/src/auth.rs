@@ -1064,6 +1064,13 @@ pub fn parse_shebang_python_line(first_line: &str) -> Option<PathBuf> {
 }
 
 fn detect_ytdlp_python_interpreter(ytdlp_path: &Path) -> Option<PathBuf> {
+    if ytdlp_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+    {
+        return None;
+    }
     use std::io::{BufRead, BufReader};
     let file = std::fs::File::open(ytdlp_path).ok()?;
     let mut reader = BufReader::new(file);
@@ -1154,7 +1161,15 @@ pub fn format_browser_cookie_error(browser: BrowserKind, raw_stderr: &str) -> St
 
 /// Extract YouTube/Google cookies from `browser` into Netscape format via a transient `0600`
 /// file (immediately overwritten and unlinked on `Drop`).
+/// Safari cookie extraction is strictly gated to macOS; Chrome/Edge/Brave/Firefox work cross-platform.
 async fn extract_browser_cookies_netscape(browser: BrowserKind) -> Result<String> {
+    #[cfg(not(target_os = "macos"))]
+    if browser == BrowserKind::Safari {
+        bail!(
+            "Safari cookie sign-in is only supported on macOS. Sign in with Chrome, Edge, Brave, Firefox, or cookies.txt."
+        );
+    }
+
     let ytdlp = find_ytdlp_binary();
     let browser_spec = browser.ytdlp_browser_spec();
     let mut last_stderr = String::new();

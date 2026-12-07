@@ -24,24 +24,88 @@ use symphonia::core::probe::Hint;
 /// Standard bar count used by the Floating Playback Capsule & Tactile Waveform Scrubber.
 pub const DEFAULT_WAVEFORM_BARS: usize = 140;
 
-/// Resolve the preferred `ffmpeg` binary path (`/opt/homebrew/bin/ffmpeg` with PATH fallback).
+/// Configure a background subprocess `Command` for cross-platform safety:
+/// on Windows, applies `CREATE_NO_WINDOW` (`0x0800_0000`) so spawning `ffmpeg`/`ffprobe`
+/// never flashes a black console window over the native GUI.
+pub(crate) fn configure_background_command(cmd: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = cmd;
+    }
+}
+
+/// Resolve the preferred `ffmpeg` binary path across macOS, Linux, and Windows.
 pub fn resolve_ffmpeg_bin() -> &'static str {
-    const HOMEBREW_FFMPEG: &str = "/opt/homebrew/bin/ffmpeg";
-    if Path::new(HOMEBREW_FFMPEG).exists() {
-        HOMEBREW_FFMPEG
-    } else {
+    #[cfg(target_os = "macos")]
+    {
+        for candidate in ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"] {
+            if Path::new(candidate).exists() {
+                return candidate;
+            }
+        }
+        "ffmpeg"
+    }
+    #[cfg(target_os = "linux")]
+    {
+        for candidate in ["/usr/bin/ffmpeg", "/usr/local/bin/ffmpeg"] {
+            if Path::new(candidate).exists() {
+                return candidate;
+            }
+        }
+        "ffmpeg"
+    }
+    #[cfg(windows)]
+    {
+        "ffmpeg.exe"
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+    {
         "ffmpeg"
     }
 }
 
-/// Resolve the preferred `ffprobe` binary path (`/opt/homebrew/bin/ffprobe` with PATH fallback).
+/// Resolve the preferred `ffprobe` binary path across macOS, Linux, and Windows.
 pub fn resolve_ffprobe_bin() -> &'static str {
-    const HOMEBREW_FFPROBE: &str = "/opt/homebrew/bin/ffprobe";
-    if Path::new(HOMEBREW_FFPROBE).exists() {
-        HOMEBREW_FFPROBE
-    } else {
+    #[cfg(target_os = "macos")]
+    {
+        for candidate in ["/opt/homebrew/bin/ffprobe", "/usr/local/bin/ffprobe"] {
+            if Path::new(candidate).exists() {
+                return candidate;
+            }
+        }
         "ffprobe"
     }
+    #[cfg(target_os = "linux")]
+    {
+        for candidate in ["/usr/bin/ffprobe", "/usr/local/bin/ffprobe"] {
+            if Path::new(candidate).exists() {
+                return candidate;
+            }
+        }
+        "ffprobe"
+    }
+    #[cfg(windows)]
+    {
+        "ffprobe.exe"
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+    {
+        "ffprobe"
+    }
+}
+
+/// Fast non-blocking-style check verifying whether `ffmpeg` is discoverable on this machine.
+pub fn is_ffmpeg_available() -> bool {
+    let mut cmd = Command::new(resolve_ffmpeg_bin());
+    cmd.arg("-version");
+    run_command_with_timeout(&mut cmd, Duration::from_secs(2))
+        .is_some_and(|out| out.status.success())
 }
 
 /// RAII subprocess guard guaranteeing deterministic `kill()` + `wait()` reaping on any
@@ -77,6 +141,7 @@ impl Drop for ChildReaper {
 /// guaranteeing `stdin(Stdio::null())`, bounded stdout read, and deterministic `kill()` + `wait()`
 /// reaping if it stalls.
 pub(crate) fn run_command_with_timeout(cmd: &mut Command, timeout: Duration) -> Option<Output> {
+    configure_background_command(cmd);
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -221,6 +286,7 @@ pub fn compute_waveform_ffmpeg(
     }
 
     let mut cmd = Command::new(resolve_ffmpeg_bin());
+    configure_background_command(&mut cmd);
     cmd.args(["-nostdin", "-loglevel", "error"]);
     if source.starts_with("http://") || source.starts_with("https://") {
         cmd.args([

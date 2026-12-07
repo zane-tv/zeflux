@@ -1,0 +1,36 @@
+name: Feature Request
+description: Suggest a capability, visualizer, audio DSP control, or desktop ergonomics improvement
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Use Case
+      description: What workflow or listening/watching experience would this improve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe how you envision the feature working in Zeflux.
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Watch / Cinema Video
+        - Listen / YouTube Music
+        - Audio DSP / EQ / Ambient
+        - GPU Visualizers / Pulse
+        - Accounts / Sync / Downloads
+        - Cross-Platform / Packaging
+        - Other
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional Context (optional)
+      description: Any references, mockups, or constraints to keep in mind.

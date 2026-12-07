@@ -30,8 +30,10 @@ use crate::actions::{
     TogglePlayPause, ToggleRail, UndoSponsorSkip, VizAurora, VizLyrics, VizOrb, VizPulse, VizSilk,
     VolumeDown, VolumeUp,
 };
-use gpui::{canvas, div, prelude::*, px, Context, Hsla, Render, Rgba, Window};
-use zeflux_core::{lerp_palette, theme::lerp_hsla_via_rgba, EcoRenderPolicy, VisualizerMode};
+use gpui::{canvas, div, prelude::*, px, rgb, Context, Hsla, MouseButton, Render, Rgba, Window};
+use zeflux_core::{
+    lerp_palette, theme::lerp_hsla_via_rgba, EcoRenderPolicy, PlaybackMode, VisualizerMode,
+};
 use zeflux_gpu::paint_cinematic_lighting;
 
 impl Render for ZefluxAppShell {
@@ -59,9 +61,13 @@ impl Render for ZefluxAppShell {
         self.ensure_tick_loop(cx);
 
         let palette = self.palette();
+        let is_video_fs = self.is_video_fullscreen_active();
         // Edge-to-edge full-window smoked glass canvas (`alpha 0.38`) in Dark Glass so macOS
         // vibrancy & 4-Layer Cinematic Lighting flood seamlessly across App Bar, Rail & Workspace (#181).
-        let root_bg = if self.glass_t > 0.001 {
+        // True Video Fullscreen uses pure `#000000` with zero app chrome (#217).
+        let root_bg = if is_video_fs {
+            rgb(0x000000).into()
+        } else if self.glass_t > 0.001 {
             let base = lerp_palette(self.atmosphere_t).canvas;
             let smoked_canvas: Hsla = Rgba {
                 r: 12.0 / 255.0,
@@ -96,6 +102,13 @@ impl Render for ZefluxAppShell {
             .flex_col()
             .overflow_hidden()
             .track_focus(&self.focus_handle)
+            // Clicking ANYWHERE outside the video stage immediately hides the on-video HUD & popovers (#217)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|shell, _, _, cx| {
+                    shell.dismiss_video_hud(cx);
+                }),
+            )
             .on_mouse_move(cx.listener(|shell, ev: &gpui::MouseMoveEvent, _, cx| {
                 shell.note_pointer_move(ev.position, cx);
             }))
@@ -134,6 +147,8 @@ impl Render for ZefluxAppShell {
                     || shell.comment_input_active
                 {
                     shell.dismiss_modals(window, cx);
+                } else if shell.video_fullscreen {
+                    shell.exit_video_fullscreen(window, cx);
                 } else if window.is_fullscreen() {
                     window.toggle_fullscreen();
                 }
@@ -167,8 +182,16 @@ impl Render for ZefluxAppShell {
                 .on_action(cx.listener(|shell, _: &ToggleRail, _, cx| {
                     shell.toggle_rail(cx);
                 }))
-                .on_action(cx.listener(|_, _: &ToggleFullscreen, window, _| {
-                    window.toggle_fullscreen();
+                .on_action(cx.listener(|shell, _: &ToggleFullscreen, window, cx| {
+                    if shell.video_fullscreen
+                        || (shell.route == ActiveRoute::Stage
+                            && shell.playback_mode == PlaybackMode::CinemaVideo
+                            && shell.current_item.is_some())
+                    {
+                        shell.toggle_video_fullscreen(window, cx);
+                    } else {
+                        window.toggle_fullscreen();
+                    }
                 }))
                 .on_action(cx.listener(|shell, _: &SeekBackward, _, cx| {
                     shell.seek_relative(-10.0, cx);
@@ -217,130 +240,145 @@ impl Render for ZefluxAppShell {
                 }));
         }
 
-        // 4-Layer Cinematic Lighting Backdrop behind Smoked Glass Chrome (`DarkGlass` mode)
-        if self.glass_t > 0.01 && self.settings.cinematic_lighting {
-            let aura_rgb = self.active_lighting_aura_rgb();
-            let sub_bass = self.metrics.sub_bass;
-            let vocal = self.metrics.vocal;
-            let beat_pulse = self.metrics.beat_pulse;
-            let glass_t = self.glass_t;
-            let pointer_pos = self.pointer_pos;
-            let allow_pointer_glow = !matches!(
-                self.eco_policy,
-                EcoRenderPolicy::Eco30Fps | EcoRenderPolicy::Suspended0Fps
-            );
-            let is_playing = self.snapshot.is_playing || self.snapshot.mic_active;
+        if is_video_fs {
+            // True Video-Only Fullscreen (#217): pure `#000000` edge-to-edge video canvas + Hover Glass HUD,
+            // completely hiding App Bar, Left Sidebar, Right Inspector, and Bottom Floating Playbar!
             root = root.child(
-                div().absolute().inset_0().child(
-                    canvas(
-                        |_, _, _| {},
-                        move |bounds, _, window, _| {
-                            paint_cinematic_lighting(
-                                window,
-                                bounds,
-                                aura_rgb,
-                                sub_bass,
-                                vocal,
-                                beat_pulse,
-                                glass_t,
-                                pointer_pos,
-                                allow_pointer_glow,
-                                is_playing,
-                            );
-                        },
-                    )
-                    .size_full(),
-                ),
-            );
-        }
-
-        // Compose 52px Custom App Bar + Body (Spring Rail | Main Workspace + Capsule | Spring Inspector)
-        root = root
-            .child(app_bar::render_app_bar(self, &palette, cx))
-            .child(
                 div()
-                    .flex_1()
-                    .w_full()
+                    .size_full()
+                    .min_w_0()
                     .min_h_0()
-                    .flex()
-                    .flex_row()
-                    .overflow_hidden()
-                    // Left Collapsible Editorial Rail (spring-animated 224 <-> 64px)
-                    .child(rail::render_rail(self, &palette, cx))
-                    // Center Main Workspace + Floating 68px Playback Capsule
-                    .child(
-                        div()
-                            .flex_1()
-                            .h_full()
-                            .min_w_0()
-                            .relative()
-                            .overflow_hidden()
-                            .child(
-                                div()
-                                    .size_full()
-                                    .min_w_0()
-                                    .pt(px(10.0 * (1.0 - route_enter)))
-                                    .opacity(0.65 + 0.35 * route_enter)
-                                    .child(match &self.route {
-                                        ActiveRoute::Watch => views::watch::render_watch_view(
-                                            self,
-                                            content_width,
-                                            &palette,
-                                            cx,
-                                        )
-                                        .into_any_element(),
-                                        ActiveRoute::Listen => {
-                                            views::listen::render_listen_view(
-                                                self,
-                                                content_width,
-                                                &palette,
-                                                cx,
-                                            )
-                                            .into_any_element()
-                                        }
-                                        ActiveRoute::Stage => {
-                                            views::stage::render_stage_view(
-                                                self, &palette, window, cx,
-                                            )
-                                            .into_any_element()
-                                        }
-                                        ActiveRoute::Library => {
-                                            views::library::render_library_view(
-                                                self,
-                                                content_width,
-                                                &palette,
-                                                cx,
-                                            )
-                                            .into_any_element()
-                                        }
-                                        ActiveRoute::Channel(ch) => {
-                                            let channel = ch.clone();
-                                            views::channel::render_channel_view(
-                                                self,
-                                                &channel,
-                                                content_width,
-                                                &palette,
-                                                cx,
-                                            )
-                                            .into_any_element()
-                                        }
-                                    }),
-                            )
-                            // Floating Playback Capsule anchored 14px above workspace bottom
-                            .child(
-                                div()
-                                    .absolute()
-                                    .bottom_0()
-                                    .left_0()
-                                    .right_0()
-                                    .child(capsule::render_capsule(self, &palette, cx)),
-                            ),
-                    )
-                    // Right Toggleable Inspector (spring-animated 0 <-> 340px)
-                    .when(show_inspector, |row| {
-                        row.child(inspector::render_inspector(self, &palette, cx))
-                    }),
+                    .bg(rgb(0x000000))
+                    .child(views::stage::render_fullscreen_video_view(
+                        self, &palette, window, cx,
+                    )),
             );
+        } else {
+            // 4-Layer Cinematic Lighting Backdrop behind Smoked Glass Chrome (`DarkGlass` mode)
+            if self.glass_t > 0.01 && self.settings.cinematic_lighting {
+                let aura_rgb = self.active_lighting_aura_rgb();
+                let sub_bass = self.metrics.sub_bass;
+                let vocal = self.metrics.vocal;
+                let beat_pulse = self.metrics.beat_pulse;
+                let glass_t = self.glass_t;
+                let pointer_pos = self.pointer_pos;
+                let allow_pointer_glow = !matches!(
+                    self.eco_policy,
+                    EcoRenderPolicy::Eco30Fps | EcoRenderPolicy::Suspended0Fps
+                );
+                let is_playing = self.snapshot.is_playing || self.snapshot.mic_active;
+                root = root.child(
+                    div().absolute().inset_0().child(
+                        canvas(
+                            |_, _, _| {},
+                            move |bounds, _, window, _| {
+                                paint_cinematic_lighting(
+                                    window,
+                                    bounds,
+                                    aura_rgb,
+                                    sub_bass,
+                                    vocal,
+                                    beat_pulse,
+                                    glass_t,
+                                    pointer_pos,
+                                    allow_pointer_glow,
+                                    is_playing,
+                                );
+                            },
+                        )
+                        .size_full(),
+                    ),
+                );
+            }
+
+            // Compose 52px Custom App Bar + Body (Spring Rail | Main Workspace + Capsule | Spring Inspector)
+            root = root
+                .child(app_bar::render_app_bar(self, &palette, cx))
+                .child(
+                    div()
+                        .flex_1()
+                        .w_full()
+                        .min_h_0()
+                        .flex()
+                        .flex_row()
+                        .overflow_hidden()
+                        // Left Collapsible Editorial Rail (spring-animated 224 <-> 64px)
+                        .child(rail::render_rail(self, &palette, cx))
+                        // Center Main Workspace + Floating 68px Playback Capsule
+                        .child(
+                            div()
+                                .flex_1()
+                                .h_full()
+                                .min_w_0()
+                                .relative()
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .size_full()
+                                        .min_w_0()
+                                        .pt(px(10.0 * (1.0 - route_enter)))
+                                        .opacity(0.65 + 0.35 * route_enter)
+                                        .child(match &self.route {
+                                            ActiveRoute::Watch => views::watch::render_watch_view(
+                                                self,
+                                                content_width,
+                                                &palette,
+                                                cx,
+                                            )
+                                            .into_any_element(),
+                                            ActiveRoute::Listen => {
+                                                views::listen::render_listen_view(
+                                                    self,
+                                                    content_width,
+                                                    &palette,
+                                                    cx,
+                                                )
+                                                .into_any_element()
+                                            }
+                                            ActiveRoute::Stage => {
+                                                views::stage::render_stage_view(
+                                                    self, &palette, window, cx,
+                                                )
+                                                .into_any_element()
+                                            }
+                                            ActiveRoute::Library => {
+                                                views::library::render_library_view(
+                                                    self,
+                                                    content_width,
+                                                    &palette,
+                                                    cx,
+                                                )
+                                                .into_any_element()
+                                            }
+                                            ActiveRoute::Channel(ch) => {
+                                                let channel = ch.clone();
+                                                views::channel::render_channel_view(
+                                                    self,
+                                                    &channel,
+                                                    content_width,
+                                                    &palette,
+                                                    cx,
+                                                )
+                                                .into_any_element()
+                                            }
+                                        }),
+                                )
+                                // Floating Playback Capsule anchored 14px above workspace bottom
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .bottom_0()
+                                        .left_0()
+                                        .right_0()
+                                        .child(capsule::render_capsule(self, &palette, cx)),
+                                ),
+                        )
+                        // Right Toggleable Inspector (spring-animated 0 <-> 340px)
+                        .when(show_inspector, |row| {
+                            row.child(inspector::render_inspector(self, &palette, cx))
+                        }),
+                );
+        }
 
         // Subtle animated status notice pill
         if let Some((ref notice, ts)) = self.status_notice {

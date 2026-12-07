@@ -45,6 +45,45 @@ pub struct WalCheckpointStats {
     pub checkpointed_frames: i64,
 }
 
+/// Cross-platform application data directory:
+/// - macOS: `~/Library/Application Support/Zeflux`
+/// - Windows: `%APPDATA%\Zeflux`
+/// - Linux/Unix: `$XDG_DATA_HOME/zeflux` (or `~/.local/share/zeflux`)
+pub fn default_app_data_dir() -> Result<PathBuf> {
+    let base = dirs::data_dir().context("could not resolve system application data directory")?;
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    let dir = base.join("Zeflux");
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let dir = base.join("zeflux");
+    Ok(dir)
+}
+
+/// Cross-platform logs directory (used by crash reporting and diagnostics):
+/// - macOS: `~/Library/Logs/Zeflux`
+/// - Windows: `%LOCALAPPDATA%\Zeflux\Logs`
+/// - Linux/Unix: `$XDG_STATE_HOME/zeflux` (or `~/.local/state/zeflux`)
+pub fn default_logs_dir() -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        dirs::home_dir()
+            .map(|h| h.join("Library").join("Logs").join("Zeflux"))
+            .unwrap_or_else(|| std::env::temp_dir().join("zeflux-logs"))
+    }
+    #[cfg(target_os = "windows")]
+    {
+        dirs::data_local_dir()
+            .map(|d| d.join("Zeflux").join("Logs"))
+            .unwrap_or_else(|| std::env::temp_dir().join("Zeflux").join("Logs"))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        dirs::state_dir()
+            .or_else(|| dirs::home_dir().map(|h| h.join(".local").join("state")))
+            .map(|d| d.join("zeflux"))
+            .unwrap_or_else(|| std::env::temp_dir().join("zeflux-logs"))
+    }
+}
+
 /// Creates `dir` (including missing parents) and enforces owner-only `0o700` permissions on Unix.
 pub fn ensure_private_dir(dir: &Path) -> Result<()> {
     std::fs::create_dir_all(dir)
@@ -223,12 +262,12 @@ impl Drop for ZefluxStore {
 }
 
 impl ZefluxStore {
-    /// Default macOS Application Support database path:
-    /// `~/Library/Application Support/Zeflux/zeflux.db`.
+    /// Default cross-platform SQLite database path:
+    /// - macOS: `~/Library/Application Support/Zeflux/zeflux.db`
+    /// - Windows: `%APPDATA%\Zeflux\zeflux.db`
+    /// - Linux: `$XDG_DATA_HOME/zeflux/zeflux.db` (`~/.local/share/zeflux/zeflux.db`)
     pub fn default_db_path() -> Result<PathBuf> {
-        let base = dirs::data_dir()
-            .context("could not resolve system application support directory")?;
-        Ok(base.join("Zeflux").join("zeflux.db"))
+        Ok(default_app_data_dir()?.join("zeflux.db"))
     }
 
     /// Open (or create) the persistent SQLite database at the default application support path.
@@ -1855,5 +1894,29 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn cross_platform_data_and_logs_dirs_resolve() {
+        let data_dir = default_app_data_dir().unwrap();
+        assert!(data_dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("zeflux")));
+
+        let db_path = ZefluxStore::default_db_path().unwrap();
+        assert_eq!(db_path.file_name().and_then(|s| s.to_str()), Some("zeflux.db"));
+
+        let logs_dir = default_logs_dir();
+        assert!(!logs_dir.as_os_str().is_empty());
+        #[cfg(target_os = "macos")]
+        assert!(logs_dir.ends_with("Library/Logs/Zeflux"));
+        #[cfg(target_os = "windows")]
+        assert!(logs_dir.ends_with("Zeflux\\Logs"));
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        assert!(logs_dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|n| n.contains("zeflux")));
     }
 }

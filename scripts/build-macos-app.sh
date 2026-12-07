@@ -8,20 +8,43 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 DIST_DIR="$REPO_ROOT/dist"
 APP_NAME="Zeflux"
 BUNDLE_ID="com.zeflux.app"
-VERSION="0.2.0"
-ARCH="$(uname -m)"
+RAW_VERSION="${VERSION:-0.2.0}"
+VERSION="${RAW_VERSION#v}"
+TARGET_TRIPLE="${TARGET_TRIPLE:-${1:-}}"
+
+if [[ -n "$TARGET_TRIPLE" ]]; then
+  case "$TARGET_TRIPLE" in
+    aarch64-apple-darwin) PKG_ARCH="macos-arm64" ;;
+    x86_64-apple-darwin)  PKG_ARCH="macos-x86_64" ;;
+    *)                    PKG_ARCH="$TARGET_TRIPLE" ;;
+  esac
+  BIN_PATH="$REPO_ROOT/target/${TARGET_TRIPLE}/release/zeflux"
+  DMG_PATH="$DIST_DIR/${DMG_NAME:-${APP_NAME}-${VERSION}-${PKG_ARCH}.dmg}"
+else
+  ARCH="$(uname -m)"
+  BIN_PATH="$REPO_ROOT/target/release/zeflux"
+  DMG_PATH="$DIST_DIR/${DMG_NAME:-${APP_NAME}-${VERSION}-${ARCH}.dmg}"
+fi
 
 APP_BUNDLE="$DIST_DIR/${APP_NAME}.app"
-DMG_PATH="$DIST_DIR/${APP_NAME}-${VERSION}-${ARCH}.dmg"
 ICON_SVG="$REPO_ROOT/assets/brand/zeflux-app-icon-dark.svg"
+ICON_PNG_FALLBACK="$REPO_ROOT/assets/brand/icon-512.png"
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/zeflux-pkg.XXXXXX")"
 trap 'rm -rf "$WORK_DIR"' EXIT
 
-echo "==> [1/6] Building optimized release binary (cargo build --release -p zeflux-app)..."
 cd "$REPO_ROOT"
-cargo build --release -p zeflux-app
+if [[ "${SKIP_BUILD:-0}" != "1" ]]; then
+  if [[ -n "$TARGET_TRIPLE" ]]; then
+    echo "==> [1/6] Building optimized release binary (cargo build --release --locked --target $TARGET_TRIPLE -p zeflux-app)..."
+    cargo build --release --locked --target "$TARGET_TRIPLE" -p zeflux-app
+  else
+    echo "==> [1/6] Building optimized release binary (cargo build --release -p zeflux-app)..."
+    cargo build --release -p zeflux-app
+  fi
+else
+  echo "==> [1/6] Using prebuilt release binary at $BIN_PATH..."
+fi
 
-BIN_PATH="$REPO_ROOT/target/release/zeflux"
 if [[ ! -x "$BIN_PATH" ]]; then
   echo "ERROR: release binary not found at $BIN_PATH" >&2
   exit 1
@@ -31,6 +54,10 @@ echo "==> [2/6] Rendering 1024x1024 transparent Retina icon PNG from SVG..."
 ICON_1024="$WORK_DIR/Zeflux-1024.png"
 if command -v rsvg-convert >/dev/null 2>&1; then
   rsvg-convert -w 1024 -h 1024 "$ICON_SVG" -o "$ICON_1024"
+elif [[ "${CI:-}" == "true" && -f "$ICON_PNG_FALLBACK" ]]; then
+  # Headless GitHub Actions macOS runners lack a WindowServer session for WKWebView snapshots;
+  # upscale our lossless pre-rendered 512x512 RGBA transparent brand PNG cleanly instead.
+  sips -z 1024 1024 "$ICON_PNG_FALLBACK" --out "$ICON_1024" >/dev/null
 else
   # Native zero-dependency Apple WebKit SVG renderer preserving all <feDropShadow>,
   # <feGaussianBlur>, radial/linear gradients, and 100% transparent outer squircle alpha.

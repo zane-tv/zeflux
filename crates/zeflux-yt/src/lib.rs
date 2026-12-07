@@ -39,7 +39,8 @@ pub use download::{
     DownloadProgressUpdate,
 };
 pub use http::{
-    build_http_client, is_valid_channel_id, is_valid_playlist_id, sanitize_ytdlp_search_query,
+    build_http_client, configure_background_std_command, configure_background_tokio_command,
+    is_valid_channel_id, is_valid_playlist_id, sanitize_ytdlp_search_query,
     validate_ytdlp_playlist_url, validate_ytdlp_target, HTTP_CONNECT_TIMEOUT,
     HTTP_REQUEST_TIMEOUT, MAX_RESPONSE_BYTES,
 };
@@ -69,8 +70,9 @@ pub use sync::{
 pub use text::{decode_html_entities, sanitize_display_text, sanitize_multiline_text};
 pub use ytdlp::{
     build_resolve_attempt_plan, find_ffmpeg_binary, find_ffprobe_binary, find_ytdlp_binary,
-    format_ytdlp_error, parse_ytdlp_info_json, parse_ytdlp_info_json_with_max_height,
-    should_retry_ytdlp_error, CaptionTrack, ResolvedMedia, YtDlpAttempt, YtDlpResolver,
+    format_ytdlp_error, is_tool_available, parse_ytdlp_info_json,
+    parse_ytdlp_info_json_with_max_height, should_retry_ytdlp_error, CaptionTrack, ResolvedMedia,
+    YtDlpAttempt, YtDlpResolver,
 };
 
 const STREAM_CACHE_TTL: Duration = Duration::from_secs(3 * 3600);
@@ -741,11 +743,13 @@ mod tests {
             resolved.chapters.len()
         );
 
-        // Verify ffmpeg VideoToolbox decodes 1 full BGRA frame directly from the resolved video_stream.url.
-        let ff_out = tokio::process::Command::new(find_ffmpeg_binary())
+        // Verify ffmpeg decodes 1 full BGRA frame directly from the resolved video_stream.url.
+        let mut ff_cmd = tokio::process::Command::new(find_ffmpeg_binary());
+        configure_background_tokio_command(&mut ff_cmd);
+        #[cfg(target_os = "macos")]
+        ff_cmd.args(["-hwaccel", "videotoolbox"]);
+        let ff_out = ff_cmd
             .args([
-                "-hwaccel",
-                "videotoolbox",
                 "-nostdin",
                 "-loglevel",
                 "error",

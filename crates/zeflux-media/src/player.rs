@@ -10,7 +10,10 @@
 
 use crate::audio::{AudioSharedState, TaggedStereoFrame};
 use crate::video::HTTP_USER_AGENT;
-use crate::waveform::{resolve_ffmpeg_bin, resolve_ffprobe_bin, run_command_with_timeout};
+use crate::waveform::{
+    configure_background_command, resolve_ffmpeg_bin, resolve_ffprobe_bin,
+    run_command_with_timeout,
+};
 use parking_lot::{Mutex, RwLock};
 use ringbuf::traits::{Observer, Producer};
 use ringbuf::HeapProd;
@@ -813,8 +816,9 @@ fn spawn_audio_ffmpeg(
     speed: f32,
 ) -> std::io::Result<Child> {
     let args = build_audio_ffmpeg_args(source, start_sec, target_sample_rate, speed);
-    Command::new(resolve_ffmpeg_bin())
-        .args(&args)
+    let mut cmd = Command::new(resolve_ffmpeg_bin());
+    configure_background_command(&mut cmd);
+    cmd.args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

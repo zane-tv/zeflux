@@ -7,14 +7,16 @@ use crate::tooltip::zeflux_tooltip;
 use gpui::{
     canvas, div, img, point, prelude::*, px, quad, rgb, rgba, size, transparent_black, BorderStyle,
     Bounds, BoxShadow, ContentMask, Context, Corners, Edges, FontWeight, Hsla, MouseButton,
-    MouseDownEvent, ObjectFit, Pixels, Rgba, SharedString, Window,
+    MouseDownEvent, MouseMoveEvent, ObjectFit, Pixels, Rgba, SharedString, Window,
 };
+use std::cell::Cell;
+use std::rc::Rc;
 use zeflux_core::{
     model::format_duration, PlaybackMode, VideoQuality, VisualizerMode, ZefluxPalette,
 };
 use zeflux_gpu::{
     paint_glass_panel_rim, paint_mini_orb_with_phase, paint_pulse_visualizer, paint_shader_image,
-    paint_vinyl_halo,
+    paint_vinyl_halo, paint_waveform_scrubber_with_duration,
 };
 
 /// Compute exact uncropped natural aspect-ratio bounds (`contain` / Fit) centered inside `container`
@@ -222,12 +224,28 @@ pub fn render_stage_view(
     );
 
     if is_video {
-        // 100% borderless, full-bleed edge-to-edge Cinema Video Stage (#99, #176)
-        render_cinema_video_stage(shell, &item, top_controls, palette, window, cx).into_any_element()
+        // 100% borderless, full-bleed edge-to-edge Cinema Video Stage (#99, #176, #217)
+        render_cinema_video_stage(shell, &item, top_controls, palette, window, false, cx)
+            .into_any_element()
     } else {
         // 100% borderless, full-bleed edge-to-edge Audio Studio (#75)
         render_audio_studio_stage(shell, &item, top_controls, palette, cx).into_any_element()
     }
+}
+
+/// True Video-Only Fullscreen View (#217): renders ONLY the edge-to-edge video canvas on pure `#000000`
+/// with the On-Video Hover Glass HUD (built-in timeline scrubber, elapsed/duration, mute toggle, and
+/// Exit Fullscreen) — completely hiding Top Bar, Sidebar, Inspector, and Bottom Floating Playbar!
+pub fn render_fullscreen_video_view(
+    shell: &ZefluxAppShell,
+    palette: &ZefluxPalette,
+    window: &Window,
+    cx: &mut Context<ZefluxAppShell>,
+) -> impl IntoElement {
+    let Some(item) = shell.current_item.clone() else {
+        return div().size_full().bg(rgb(0x000000)).into_any_element();
+    };
+    render_cinema_video_stage(shell, &item, div(), palette, window, true, cx).into_any_element()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -592,7 +610,13 @@ fn render_stage_top_controls(
                                 .tooltip(move |_, cx| {
                                     zeflux_tooltip(s.tt_fullscreen, Some("F"), pal, cx)
                                 })
-                                .on_click(|_, window, _| window.toggle_fullscreen())
+                                .on_click(cx.listener(move |shell, _, window, cx| {
+                                    if is_video {
+                                        shell.toggle_video_fullscreen(window, cx);
+                                    } else {
+                                        window.toggle_fullscreen();
+                                    }
+                                }))
                                 .child(render_icon(
                                     IconKind::Fullscreen,
                                     px(14.5),
@@ -611,12 +635,14 @@ fn render_stage_top_controls(
 ///   center frosted glass transport (`↺ 10s` · `Play/Pause` · `10s ↻`), optional synced `CC`
 ///   subtitle pill, and bottom-right Cinema Instrument Pill (`Speed`, `Quality`, `CC`, `Fit/Fill`,
 ///   `Loop`, `Fullscreen`).
+#[allow(clippy::too_many_arguments)]
 fn render_cinema_video_stage(
     shell: &ZefluxAppShell,
     item: &zeflux_core::MediaItem,
     top_controls: impl IntoElement,
     palette: &ZefluxPalette,
     window: &Window,
+    is_video_fs: bool,
     cx: &mut Context<ZefluxAppShell>,
 ) -> impl IntoElement {
     let s = shell.strings();
@@ -628,7 +654,8 @@ fn render_cinema_video_stage(
     let atmo_t = shell.atmosphere_t;
     let beat_pulse = shell.metrics.beat_pulse;
     let is_playing = shell.snapshot.is_playing;
-    let is_fullscreen = window.is_fullscreen();
+    let is_fullscreen = is_video_fs || shell.video_fullscreen;
+    let is_os_or_video_fs = is_fullscreen || window.is_fullscreen();
     let fill_mode = shell.video_fill_mode;
     let captions_on = shell.video_captions_enabled;
     let loop_on = shell.loop_current_track;
@@ -652,8 +679,16 @@ fn render_cinema_video_stage(
     };
 
     let morph = shell.stage_morph_spring.value.clamp(0.95, 1.0);
-    let morph_settle_y = (1.0 - morph) * 240.0;
-    let morph_alpha = (0.76 + (morph - 0.95) * 4.8).clamp(0.0, 1.0);
+    let morph_settle_y = if is_video_fs {
+        0.0
+    } else {
+        (1.0 - morph) * 240.0
+    };
+    let morph_alpha = if is_video_fs {
+        1.0
+    } else {
+        (0.76 + (morph - 0.95) * 4.8).clamp(0.0, 1.0)
+    };
     let marquee_animate = shell.should_animate_marquee(shell.stage_title_hovered);
     let marquee_elapsed = shell.marquee_elapsed_sec();
     let marquee_speed = shell.settings.marquee_speed_px_sec;
@@ -670,8 +705,10 @@ fn render_cinema_video_stage(
     });
 
     let active_surface_img = video_img.or(thumb);
-    let pad_x = if fill_mode {
-        if is_fullscreen {
+    let pad_x = if is_video_fs {
+        0.0
+    } else if fill_mode {
+        if is_os_or_video_fs {
             0.0
         } else {
             14.0
@@ -679,8 +716,10 @@ fn render_cinema_video_stage(
     } else {
         28.0
     };
-    let pad_y = if fill_mode {
-        if is_fullscreen {
+    let pad_y = if is_video_fs {
+        0.0
+    } else if fill_mode {
+        if is_os_or_video_fs {
             0.0
         } else {
             6.0
@@ -689,29 +728,59 @@ fn render_cinema_video_stage(
         10.0
     };
 
+    // Data for Fullscreen Video Bottom Glass Dock (timeline scrubber + elapsed/duration + mute)
+    let position_sec = shell.snapshot.position_sec.max(0.0);
+    let duration_sec = shell.effective_duration_sec();
+    let progress = if duration_sec > 0.0 {
+        (position_sec / duration_sec).clamp(0.0, 1.0) as f32
+    } else {
+        0.0
+    };
+    let hover_prog = shell.scrubber_hover_progress;
+    let peaks = shell.cached_peaks.clone();
+    let chapters = item.chapters.clone();
+    let sponsors = shell.sponsors.clone();
+    let metrics = shell.metrics;
+    let volume = shell.snapshot.volume;
+    let is_muted = volume <= 0.005;
+    let fs_scrubber_pal = ZefluxPalette::obsidian_cinema();
+    let scrub_bounds = Rc::new(Cell::new(Bounds::new(
+        point(px(0.0), px(0.0)),
+        size(px(1.0), px(1.0)),
+    )));
+    let scrub_bounds_paint = Rc::clone(&scrub_bounds);
+    let scrub_bounds_down = Rc::clone(&scrub_bounds);
+    let scrub_bounds_move = Rc::clone(&scrub_bounds);
+
     div()
         .size_full()
         .min_w_0()
         .min_h_0()
         .overflow_hidden()
-        .bg(transparent_black())
+        .bg(if is_video_fs {
+            rgb(0x000000).into()
+        } else {
+            transparent_black()
+        })
         .opacity(morph_alpha)
         .pt(px(morph_settle_y))
         .relative()
         .flex()
         .flex_col()
         .justify_between()
-        // 1. Top Minimal Pill Controls floating cleanly above the video
-        .child(
-            div()
-                .w_full()
-                .min_w_0()
-                .flex_none()
-                .px(px(28.0))
-                .pt(px(14.0))
-                .child(top_controls),
-        )
-        // 2. Interactive Frameless Cinema Video Surface + Apple TV+ / IINA Hover Glass HUD (#176)
+        // 1. Top Minimal Pill Controls floating cleanly above the video (hidden in Video-Only Fullscreen!)
+        .when(!is_video_fs, |stage| {
+            stage.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex_none()
+                    .px(px(28.0))
+                    .pt(px(14.0))
+                    .child(top_controls),
+            )
+        })
+        // 2. Interactive Frameless Cinema Video Surface + Apple TV+ / IINA Hover Glass HUD (#176, #217)
         .child(
             div()
                 .id("stage-cinema-video-surface")
@@ -721,15 +790,26 @@ fn render_cinema_video_stage(
                 .min_h_0()
                 .px(px(pad_x))
                 .py(px(pad_y))
-                .bg(transparent_black())
+                .bg(if is_video_fs {
+                    rgb(0x000000).into()
+                } else {
+                    transparent_black()
+                })
                 .relative()
                 .cursor_pointer()
                 .flex()
                 .items_center()
                 .justify_center()
+                .on_hover(cx.listener(|shell, over: &bool, _, cx| {
+                    shell.set_video_surface_hovered(*over, cx);
+                }))
+                .on_mouse_move(cx.listener(|shell, _, _, cx| {
+                    shell.note_video_pointer_activity(cx);
+                }))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|shell, ev: &MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
                         shell.handle_video_surface_click(ev.click_count, window, cx);
                     }),
                 )
@@ -740,25 +820,27 @@ fn render_cinema_video_stage(
                     let ih = img_sz.height.0 as f32;
                     div()
                         .size_full()
-                        .rounded(if is_fullscreen {
+                        .rounded(if is_os_or_video_fs {
                             px(0.0)
                         } else {
                             px(16.0)
                         })
-                        .when(fill_mode, |d| d.overflow_hidden())
+                        .when(fill_mode || is_video_fs, |d| d.overflow_hidden())
                         .child(
                             canvas(
                                 |_, _, _| {},
                                 move |bounds, _, window, _| {
-                                    let radius = if window.is_fullscreen() {
+                                    let radius = if is_video_fs || window.is_fullscreen() {
                                         px(0.0)
                                     } else {
                                         px(16.0)
                                     };
                                     if fill_mode {
-                                        paint_ambient_video_aura(
-                                            window, bounds, radius, aura_rgb, atmo_t,
-                                        );
+                                        if !is_video_fs {
+                                            paint_ambient_video_aura(
+                                                window, bounds, radius, aura_rgb, atmo_t,
+                                            );
+                                        }
                                         let cover = fill_aspect_bounds(bounds, iw, ih);
                                         window.with_content_mask(
                                             Some(ContentMask { bounds }),
@@ -771,7 +853,7 @@ fn render_cinema_video_stage(
                                                 );
                                             },
                                         );
-                                        if !window.is_fullscreen() {
+                                        if !is_video_fs && !window.is_fullscreen() {
                                             window.paint_quad(quad(
                                                 bounds,
                                                 Corners::all(radius),
@@ -783,9 +865,11 @@ fn render_cinema_video_stage(
                                         }
                                     } else {
                                         let fitted = fit_aspect_bounds(bounds, iw, ih);
-                                        paint_ambient_video_aura(
-                                            window, fitted, radius, aura_rgb, atmo_t,
-                                        );
+                                        if !is_video_fs {
+                                            paint_ambient_video_aura(
+                                                window, fitted, radius, aura_rgb, atmo_t,
+                                            );
+                                        }
                                         paint_shader_image(window, fitted, radius, &frame_img);
                                     }
                                 },
@@ -883,7 +967,7 @@ fn render_cinema_video_stage(
                                         if shell.video_hud_hovered != *over {
                                             shell.video_hud_hovered = *over;
                                             if *over {
-                                                shell.note_pointer_activity(cx);
+                                                shell.note_video_pointer_activity(cx);
                                             }
                                             cx.notify();
                                         }
@@ -1061,7 +1145,11 @@ fn render_cinema_video_stage(
                 })
                 // 2d. Sleek On-Video Synced Captions (`CC`) Dark Glass Subtitle Pill
                 .when_some(active_caption, |container, cap_text| {
-                    let lift_bottom = 18.0 + 44.0 * hud_opacity;
+                    let lift_bottom = if is_video_fs {
+                        22.0 + 104.0 * hud_opacity
+                    } else {
+                        18.0 + 44.0 * hud_opacity
+                    };
                     container.child(
                         div()
                             .absolute()
@@ -1120,8 +1208,13 @@ fn render_cinema_video_stage(
                         div()
                             .id("stage-hud-bottom-right")
                             .absolute()
-                            .bottom(px(14.0))
-                            .right(px(pad_x.max(16.0) + 10.0))
+                            .bottom(if is_video_fs { px(18.0) } else { px(14.0) })
+                            .right(if is_video_fs {
+                                px(24.0)
+                            } else {
+                                px(pad_x.max(16.0) + 10.0)
+                            })
+                            .when(is_video_fs, |d| d.left(px(24.0)))
                             .opacity(menu_opacity)
                             .flex()
                             .flex_col()
@@ -1131,7 +1224,7 @@ fn render_cinema_video_stage(
                                 if shell.video_hud_hovered != *over {
                                     shell.video_hud_hovered = *over;
                                     if *over {
-                                        shell.note_pointer_activity(cx);
+                                        shell.note_video_pointer_activity(cx);
                                     }
                                     cx.notify();
                                 }
@@ -1572,10 +1665,10 @@ fn render_cinema_video_stage(
                                             .tooltip(move |_, cx| {
                                                 zeflux_tooltip(fs_tip, Some("F"), pal, cx)
                                             })
-                                            .on_click(|_, window, cx| {
+                                            .on_click(cx.listener(|shell, _, window, cx| {
                                                 cx.stop_propagation();
-                                                window.toggle_fullscreen();
-                                            })
+                                                shell.toggle_video_fullscreen(window, cx);
+                                            }))
                                             .child(render_icon(
                                                 if is_fullscreen {
                                                     IconKind::ExitFullscreen
@@ -1586,7 +1679,310 @@ fn render_cinema_video_stage(
                                                 rgba(0xf7f5f2e6).into(),
                                             )),
                                     ),
-                            ),
+                            )
+                            // Built-in Fullscreen Video Timeline Scrubber + Mute + Transport Bar (#217)
+                            .when(is_video_fs, |col| {
+                                let play_tip = if is_playing { s.tt_pause } else { s.tt_play };
+                                let mute_tip = if is_muted { s.tt_unmute } else { s.tt_mute };
+                                let vol_icon = if is_muted {
+                                    IconKind::VolumeMuted
+                                } else if volume < 0.5 {
+                                    IconKind::VolumeLow
+                                } else {
+                                    IconKind::VolumeHigh
+                                };
+                                col.child(
+                                    div()
+                                        .id("stage-fs-timeline-dock")
+                                        .w_full()
+                                        .relative()
+                                        .px(px(14.0))
+                                        .py(px(8.0))
+                                        .rounded(px(18.0))
+                                        .bg(rgba(0x0d0c11cc))
+                                        .border_1()
+                                        .border_color(rgba(0xffffff28))
+                                        .shadow(vec![BoxShadow {
+                                            color: rgba(0x00000080).into(),
+                                            offset: point(px(0.0), px(12.0)),
+                                            blur_radius: px(28.0),
+                                            spread_radius: px(0.0),
+                                        }])
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(4.0))
+                                        .child(
+                                            div().absolute().inset_0().child(
+                                                canvas(
+                                                    |_, _, _| {},
+                                                    move |bounds, _, window, _| {
+                                                        paint_glass_panel_rim(
+                                                            window,
+                                                            bounds,
+                                                            px(18.0),
+                                                            aura_rgb,
+                                                            0.85,
+                                                            beat_pulse,
+                                                        );
+                                                    },
+                                                )
+                                                .size_full(),
+                                            ),
+                                        )
+                                        // Full-width Timeline Scrubber with Elapsed & Duration (`Geist Mono`)
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(10.0))
+                                                .child(
+                                                    div()
+                                                        .w(px(42.0))
+                                                        .flex_none()
+                                                        .text_size(px(11.0))
+                                                        .font_family("Geist Mono")
+                                                        .text_color(rgba(0xf7f5f2d8))
+                                                        .child(format_duration(position_sec)),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("stage-fs-scrubber-hit")
+                                                        .flex_1()
+                                                        .min_w(px(80.0))
+                                                        .h(px(30.0))
+                                                        .cursor_pointer()
+                                                        .flex()
+                                                        .items_center()
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(
+                                                                move |shell,
+                                                                      ev: &MouseDownEvent,
+                                                                      _,
+                                                                      cx| {
+                                                                    cx.stop_propagation();
+                                                                    shell.note_video_pointer_activity(
+                                                                        cx,
+                                                                    );
+                                                                    let b = scrub_bounds_down.get();
+                                                                    let w = f32::from(b.size.width);
+                                                                    if w > 4.0 {
+                                                                        let frac = ((f32::from(
+                                                                            ev.position.x,
+                                                                        ) - f32::from(b.origin.x))
+                                                                            / w)
+                                                                            .clamp(0.0, 1.0);
+                                                                        shell.scrubber_dragging =
+                                                                            true;
+                                                                        let dur = shell
+                                                                            .effective_duration_sec(
+                                                                            );
+                                                                        if dur > 0.0 {
+                                                                            shell.seek_to(
+                                                                                dur * frac as f64,
+                                                                                cx,
+                                                                            );
+                                                                        }
+                                                                    }
+                                                                },
+                                                            ),
+                                                        )
+                                                        .on_mouse_move(cx.listener(
+                                                            move |shell,
+                                                                  ev: &MouseMoveEvent,
+                                                                  _,
+                                                                  cx| {
+                                                                shell
+                                                                    .note_video_pointer_activity(cx);
+                                                                let b = scrub_bounds_move.get();
+                                                                let w = f32::from(b.size.width);
+                                                                if w > 4.0 {
+                                                                    let frac = ((f32::from(
+                                                                        ev.position.x,
+                                                                    ) - f32::from(b.origin.x))
+                                                                        / w)
+                                                                        .clamp(0.0, 1.0);
+                                                                    shell.scrubber_hover_progress =
+                                                                        Some(frac);
+                                                                    if shell.scrubber_dragging
+                                                                        && ev.dragging()
+                                                                    {
+                                                                        let dur = shell
+                                                                            .effective_duration_sec(
+                                                                            );
+                                                                        if dur > 0.0 {
+                                                                            shell.seek_to(
+                                                                                dur * frac as f64,
+                                                                                cx,
+                                                                            );
+                                                                        }
+                                                                    } else if shell
+                                                                        .scrubber_dragging
+                                                                    {
+                                                                        shell.scrubber_dragging =
+                                                                            false;
+                                                                    }
+                                                                    cx.notify();
+                                                                }
+                                                            },
+                                                        ))
+                                                        .on_hover(cx.listener(
+                                                            |shell, over: &bool, _, cx| {
+                                                                if !*over {
+                                                                    shell.scrubber_hover_progress =
+                                                                        None;
+                                                                    shell.scrubber_dragging = false;
+                                                                    cx.notify();
+                                                                }
+                                                            },
+                                                        ))
+                                                        .child(
+                                                            canvas(
+                                                                |_, _, _| {},
+                                                                move |bounds, _, window, _| {
+                                                                    scrub_bounds_paint.set(bounds);
+                                                                    let dur_opt = (duration_sec
+                                                                        > 0.0)
+                                                                        .then_some(duration_sec);
+                                                                    paint_waveform_scrubber_with_duration(
+                                                                        window,
+                                                                        bounds,
+                                                                        &peaks,
+                                                                        progress,
+                                                                        hover_prog,
+                                                                        &chapters,
+                                                                        &sponsors,
+                                                                        dur_opt,
+                                                                        &metrics,
+                                                                        &fs_scrubber_pal,
+                                                                    );
+                                                                },
+                                                            )
+                                                            .w_full()
+                                                            .h(px(26.0)),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .w(px(42.0))
+                                                        .flex_none()
+                                                        .text_right()
+                                                        .text_size(px(11.0))
+                                                        .font_family("Geist Mono")
+                                                        .text_color(rgba(0xf7f5f2a8))
+                                                        .child(format_duration(duration_sec)),
+                                                ),
+                                        )
+                                        // Compact Transport + Mute + Video Title Row
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap(px(12.0))
+                                                .child(
+                                                    div()
+                                                        .flex_none()
+                                                        .flex()
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .gap(px(4.0))
+                                                        .child(
+                                                            div()
+                                                                .id("stage-fs-play")
+                                                                .w(px(28.0))
+                                                                .h(px(28.0))
+                                                                .rounded_full()
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .cursor_pointer()
+                                                                .hover(|st| {
+                                                                    st.bg(rgba(0xffffff22))
+                                                                })
+                                                                .tooltip(move |_, cx| {
+                                                                    zeflux_tooltip(
+                                                                        play_tip,
+                                                                        Some("Space"),
+                                                                        pal,
+                                                                        cx,
+                                                                    )
+                                                                })
+                                                                .on_click(cx.listener(
+                                                                    |shell, _, _, cx| {
+                                                                        cx.stop_propagation();
+                                                                        shell.toggle_play_pause(cx);
+                                                                    },
+                                                                ))
+                                                                .child(render_icon(
+                                                                    if is_playing {
+                                                                        IconKind::Pause
+                                                                    } else {
+                                                                        IconKind::Play
+                                                                    },
+                                                                    px(14.0),
+                                                                    rgba(0xfdfcfcff).into(),
+                                                                )),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .id("stage-fs-mute")
+                                                                .w(px(28.0))
+                                                                .h(px(28.0))
+                                                                .rounded_full()
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .cursor_pointer()
+                                                                .hover(|st| {
+                                                                    st.bg(rgba(0xffffff22))
+                                                                })
+                                                                .tooltip(move |_, cx| {
+                                                                    zeflux_tooltip(
+                                                                        mute_tip,
+                                                                        Some("V"),
+                                                                        pal,
+                                                                        cx,
+                                                                    )
+                                                                })
+                                                                .on_click(cx.listener(
+                                                                    |shell, _, _, cx| {
+                                                                        cx.stop_propagation();
+                                                                        shell
+                                                                            .toggle_mute_volume(cx);
+                                                                    },
+                                                                ))
+                                                                .child(render_icon(
+                                                                    vol_icon,
+                                                                    px(14.5),
+                                                                    rgba(0xfdfcfce6).into(),
+                                                                )),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .line_clamp(1)
+                                                        .text_size(px(12.5))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(rgba(0xf7f5f2e6))
+                                                        .child(clean_clamp(&item.title, 72)),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_none()
+                                                        .text_size(px(11.5))
+                                                        .text_color(rgba(0xf7f5f299))
+                                                        .child(clean_clamp(&item.channel, 28)),
+                                                ),
+                                        ),
+                                )
+                            }),
                     )
                 }),
         )
@@ -1681,51 +2077,54 @@ fn render_cinema_video_stage(
             )
         })
         // 3. Bottom Video Title (Transparent Pause-Glide Marquee) & Channel clear of Dual-Island Playbar
-        .child(
-            div()
-                .w_full()
-                .min_w_0()
-                .flex_none()
-                .px(px(32.0))
-                .pb(px(98.0))
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(16.0))
-                .child(
-                    div()
-                        .id("stage-video-title-marquee")
-                        .flex_1()
-                        .min_w_0()
-                        .on_hover(cx.listener(|shell, over: &bool, _, cx| {
-                            if shell.stage_title_hovered != *over {
-                                shell.stage_title_hovered = *over;
-                                cx.notify();
-                            }
-                        }))
-                        .child(render_marquee(MarqueeConfig {
-                            text: item.title.clone(),
-                            font_size: px(20.0),
-                            line_height: px(26.0),
-                            font_weight: FontWeight::LIGHT,
-                            color: palette.text_primary,
-                            fade_bg: rgba(0x00000000).into(),
-                            centered_when_fits: false,
-                            animate: marquee_animate,
-                            elapsed_sec: marquee_elapsed,
-                            speed_px_sec: marquee_speed,
-                        })),
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .text_size(px(13.0))
-                        .line_height(px(20.0))
-                        .text_color(palette.text_muted)
-                        .child(clean_clamp(&item.channel, 32)),
-                ),
-        )
+        //    (Hidden in Video-Only Fullscreen where title & timeline live inside the auto-fading Glass Dock!)
+        .when(!is_video_fs, |stage| {
+            stage.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex_none()
+                    .px(px(32.0))
+                    .pb(px(98.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(16.0))
+                    .child(
+                        div()
+                            .id("stage-video-title-marquee")
+                            .flex_1()
+                            .min_w_0()
+                            .on_hover(cx.listener(|shell, over: &bool, _, cx| {
+                                if shell.stage_title_hovered != *over {
+                                    shell.stage_title_hovered = *over;
+                                    cx.notify();
+                                }
+                            }))
+                            .child(render_marquee(MarqueeConfig {
+                                text: item.title.clone(),
+                                font_size: px(20.0),
+                                line_height: px(26.0),
+                                font_weight: FontWeight::LIGHT,
+                                color: palette.text_primary,
+                                fade_bg: rgba(0x00000000).into(),
+                                centered_when_fits: false,
+                                animate: marquee_animate,
+                                elapsed_sec: marquee_elapsed,
+                                speed_px_sec: marquee_speed,
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(px(13.0))
+                            .line_height(px(20.0))
+                            .text_color(palette.text_muted)
+                            .child(clean_clamp(&item.channel, 32)),
+                    ),
+            )
+        })
 }
 
 /// 100% borderless, full-bleed Audio Studio Stage (#75, #158, #162):

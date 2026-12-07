@@ -21,35 +21,118 @@ where
     Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
-/// Locate the `yt-dlp` binary, preferring Homebrew on Apple Silicon, then Intel Homebrew,
-/// then falling back to `PATH`.
+fn find_platform_binary(name: &str) -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        for dir in ["/opt/homebrew/bin", "/usr/local/bin"] {
+            let candidate = Path::new(dir).join(name);
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            let local = PathBuf::from(home).join(".local").join("bin").join(name);
+            if local.is_file() {
+                return local;
+            }
+        }
+        PathBuf::from(name)
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        for dir in ["/usr/bin", "/usr/local/bin"] {
+            let candidate = Path::new(dir).join(name);
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            let local = PathBuf::from(home).join(".local").join("bin").join(name);
+            if local.is_file() {
+                return local;
+            }
+        }
+        PathBuf::from(name)
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let exe = format!("{name}.exe");
+        if let Ok(cur) = std::env::current_exe() {
+            if let Some(parent) = cur.parent() {
+                let sibling = parent.join(&exe);
+                if sibling.is_file() {
+                    return sibling;
+                }
+            }
+        }
+        if let Some(local_app) = std::env::var_os("LOCALAPPDATA") {
+            let winget = PathBuf::from(local_app)
+                .join("Microsoft")
+                .join("WinGet")
+                .join("Links")
+                .join(&exe);
+            if winget.is_file() {
+                return winget;
+            }
+        }
+        if let Some(profile) = std::env::var_os("USERPROFILE") {
+            let scoop = PathBuf::from(profile)
+                .join("scoop")
+                .join("shims")
+                .join(&exe);
+            if scoop.is_file() {
+                return scoop;
+            }
+        }
+        let choco = PathBuf::from(r"C:\ProgramData\chocolatey\bin").join(&exe);
+        if choco.is_file() {
+            return choco;
+        }
+        PathBuf::from(exe)
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        PathBuf::from(name)
+    }
+}
+
+/// Check whether a resolved tool binary path exists directly on disk or can be found on `PATH`
+/// (zero subprocess overhead — safe to invoke during startup health checks).
+pub fn is_tool_available(binary: &Path) -> bool {
+    if binary.is_file() {
+        return true;
+    }
+    if binary.is_absolute() {
+        return false;
+    }
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    for dir in std::env::split_paths(&path_var) {
+        if dir.join(binary).is_file() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Locate the `yt-dlp` binary across macOS (Homebrew/local), Linux (`/usr/bin`, `/usr/local/bin`,
+/// `~/.local/bin`), and Windows (`yt-dlp.exe` via portable dir, WinGet, Scoop, Chocolatey, `PATH`).
 pub fn find_ytdlp_binary() -> PathBuf {
-    for candidate in ["/opt/homebrew/bin/yt-dlp", "/usr/local/bin/yt-dlp"] {
-        if Path::new(candidate).is_file() {
-            return PathBuf::from(candidate);
-        }
-    }
-    PathBuf::from("yt-dlp")
+    find_platform_binary("yt-dlp")
 }
 
-/// Locate the `ffmpeg` binary, preferring Homebrew on macOS, then `PATH`.
+/// Locate the `ffmpeg` binary across macOS, Linux, and Windows (`ffmpeg.exe`).
 pub fn find_ffmpeg_binary() -> PathBuf {
-    for candidate in ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"] {
-        if Path::new(candidate).is_file() {
-            return PathBuf::from(candidate);
-        }
-    }
-    PathBuf::from("ffmpeg")
+    find_platform_binary("ffmpeg")
 }
 
-/// Locate the `ffprobe` binary, preferring Homebrew on macOS, then `PATH`.
+/// Locate the `ffprobe` binary across macOS, Linux, and Windows (`ffprobe.exe`).
 pub fn find_ffprobe_binary() -> PathBuf {
-    for candidate in ["/opt/homebrew/bin/ffprobe", "/usr/local/bin/ffprobe"] {
-        if Path::new(candidate).is_file() {
-            return PathBuf::from(candidate);
-        }
-    }
-    PathBuf::from("ffprobe")
+    find_platform_binary("ffprobe")
 }
 
 /// A timed subtitle or automatic caption track exposed by YouTube (`json3` or `vtt`).
@@ -1336,5 +1419,29 @@ mod tests {
         );
         assert!(!clean.contains("exit status"));
         assert!(clean.contains("temporarily rejected"));
+    }
+
+    #[test]
+    fn resolves_platform_tool_binaries_and_checks_availability() {
+        let yt = find_ytdlp_binary();
+        let ff = find_ffmpeg_binary();
+        let fp = find_ffprobe_binary();
+
+        #[cfg(target_os = "windows")]
+        {
+            assert!(yt.to_string_lossy().ends_with("yt-dlp.exe"));
+            assert!(ff.to_string_lossy().ends_with("ffmpeg.exe"));
+            assert!(fp.to_string_lossy().ends_with("ffprobe.exe"));
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            assert!(yt.to_string_lossy().ends_with("yt-dlp"));
+            assert!(ff.to_string_lossy().ends_with("ffmpeg"));
+            assert!(fp.to_string_lossy().ends_with("ffprobe"));
+        }
+
+        assert!(!is_tool_available(Path::new(
+            "zeflux-definitely-nonexistent-binary-99999"
+        )));
     }
 }
