@@ -6,15 +6,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.3.0] — 2026-12-07
+
 ### Added
 - **2-Section Queue & Smart Autoplay (`Up Next`):** Compact `Your Queue (N)` with a sleek 1-line Crossfade bar and `Autoplay` (`Auto-Mix` / `Related`) recommendations featuring ON/OFF toggle persistence, trailing `+` promote-to-queue, infinite scroll, and seamless automatic end-of-queue handoff.
-- **Cross-Platform CI/CD & Multi-OS Releases:** Native GitHub Actions CI (`macos-15`, `ubuntu-24.04`, `windows-latest`) and tagged Release workflow packaging macOS Apple Silicon & Intel `.dmg`, Windows x64 `.exe` & `.zip` (with native icon and version metadata), and Linux x64 `.deb` & `.tar.gz`.
+- **Cross-Platform CI/CD & Multi-OS Releases:** Native GitHub Actions CI (`macos-15`, `ubuntu-24.04`, `windows-latest`) and tagged Release workflow packaging macOS Apple Silicon & Intel `.dmg`, Windows x64 `.exe` & `.zip` (with native icon and version metadata), and Linux x64 `.deb` & `.tar.gz` with unified `SHA256SUMS.txt`.
 - **True Video Fullscreen (`F` / Double-Click):** Dedicated edge-to-edge video-only fullscreen mode hiding all app chrome with an auto-fading built-in timeline scrubber, mute toggle, and `Esc` / `F` / double-click exit.
 - **Startup Runtime Health Check:** Non-intrusive startup detection for `ffmpeg` and `yt-dlp` with exact per-OS install commands when missing.
 
 ### Improved
 - **Instant Video HUD Dismissal:** Clicking outside the video stage or hovering away cleanly hides the On-Video Hover Glass HUD and open Speed/Quality popovers.
-- **Inspector Stream Telemetry:** Refined Video telemetry tile spacing so frame rate badges never crowd the border.
+- **Queue & Telemetry Polish:** Fixed `Autoplay` and `Your Queue` header flex layout, prevented `1:01:01` duration wrapping in the Playbar, and refined `Geist Mono` Video telemetry tile spacing (`AVC1 · 1080p30`).
 
 ## [0.2.0] — 2026-12-07
 
