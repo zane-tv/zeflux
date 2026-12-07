@@ -6,8 +6,11 @@ use gpui::{RenderImage, Window};
 use image::{Frame, RgbaImage};
 use parking_lot::Mutex;
 use smallvec::smallvec;
-use std::sync::{Arc, OnceLock};
-use tracing::{info, warn};
+use std::sync::{
+    atomic::{AtomicBool, AtomicI8, AtomicU8, Ordering},
+    Arc, OnceLock,
+};
+use tracing::{error, info, warn};
 use zeflux_core::{AudioMetrics, EcoRenderPolicy, VisualizerMode};
 
 pub const COMMON_WGSL: &str = include_str!("shaders/common.wgsl");
@@ -16,11 +19,20 @@ pub const SILK_WGSL: &str = include_str!("shaders/silk.wgsl");
 pub const AURORA_WGSL: &str = include_str!("shaders/aurora.wgsl");
 pub const LYRICS_BG_WGSL: &str = include_str!("shaders/lyrics_bg.wgsl");
 
+const MAP_PENDING: i8 = 0;
+const MAP_OK: i8 = 1;
+const MAP_ERR: i8 = -1;
+
+const BACKEND_METAL_GPU: u8 = 0;
+const BACKEND_CPU_FALLBACK: u8 = 1;
+
 /// Crisp Retina-grade upper caps on offscreen visualizer texture size balancing razor-sharp
-/// liquid-crystal optics with bounded VRAM/RAM usage.
+/// liquid-crystal optics with bounded VRAM/RAM usage (<= 1.70M px, <= 13.6 MiB Metal backing
+/// even on 6K Pro Display XDR or 32:9 ultra-wide displays).
 const MAX_OFFSCREEN_WIDTH: u32 = 1600;
 const MAX_OFFSCREEN_HEIGHT: u32 = 1066;
 const MIN_OFFSCREEN_DIM: u32 = 64;
+const MAX_LOGICAL_DIM_INPUT: u32 = 16_384;
 
 /// Measured GPU/fallback shader frame timing result for `--bench` release benchmarks.
 #[derive(Clone, Debug)]
@@ -94,9 +106,16 @@ pub struct RenderedShaderFrame {
 
 impl RenderedShaderFrame {
     /// Convert directly into a GPUI `RenderImage` without any RGB/BGRA byte swap.
+    /// Never panics even if dimensions and buffer length ever mismatch (falls back to 1x1).
     pub fn into_render_image(self) -> Arc<RenderImage> {
-        let buffer = RgbaImage::from_raw(self.width, self.height, self.bgra)
-            .expect("RenderedShaderFrame dimensions match BGRA buffer length");
+        let buffer = RgbaImage::from_raw(self.width, self.height, self.bgra).unwrap_or_else(|| {
+            warn!(
+                width = self.width,
+                height = self.height,
+                "RenderedShaderFrame dimension mismatch; substituting 1x1 fallback frame"
+            );
+            RgbaImage::new(1, 1)
+        });
         Arc::new(RenderImage::new(smallvec![Frame::new(buffer)]))
     }
 
@@ -119,9 +138,10 @@ pub fn combined_wgsl_source(mode: VisualizerMode) -> String {
     format!("{COMMON_WGSL}\n{frag}")
 }
 
-/// Compute bounded dynamic-resolution offscreen dimensions according to `EcoRenderPolicy`.
-/// Uses crisp Retina scaling (`0.90x` Full up to `1600x1066`, `0.75x` Balanced, `0.60x` Eco).
-/// Returns `None` when `EcoRenderPolicy::Suspended0Fps` (0% GPU budget).
+/// Compute bounded, aspect-ratio-preserving offscreen dimensions according to `EcoRenderPolicy`.
+/// Uses crisp Retina scaling (`0.90x` Full, `0.75x` Balanced, `0.60x` Eco) uniformly fitted within
+/// `1600x1066` so 6K/ultra-wide external displays never bloat Metal VRAM or stretch geometry.
+/// Returns `None` when `EcoRenderPolicy::Suspended0Fps` (0% GPU budget) or dimensions are zero.
 pub fn resolve_target_extent(
     logical_width: u32,
     logical_height: u32,
@@ -142,11 +162,19 @@ pub fn resolve_target_extent(
     } else {
         1.0
     };
-    let raw_w = (logical_width as f32 * dpi * scale).round() as u32;
-    let raw_h = (logical_height as f32 * dpi * scale).round() as u32;
+    let clamped_lw = logical_width.min(MAX_LOGICAL_DIM_INPUT) as f32;
+    let clamped_lh = logical_height.min(MAX_LOGICAL_DIM_INPUT) as f32;
+    let raw_w = (clamped_lw * dpi * scale).max(1.0);
+    let raw_h = (clamped_lh * dpi * scale).max(1.0);
+    // Uniform aspect-preserving fit inside MAX_OFFSCREEN_WIDTH x MAX_OFFSCREEN_HEIGHT
+    let fit = (MAX_OFFSCREEN_WIDTH as f32 / raw_w)
+        .min(MAX_OFFSCREEN_HEIGHT as f32 / raw_h)
+        .min(1.0);
+    let fitted_w = (raw_w * fit).round() as u32;
+    let fitted_h = (raw_h * fit).round() as u32;
     // Clamp and round to even pixels for clean bilinear upscaling in Metal.
-    let w = (raw_w.clamp(MIN_OFFSCREEN_DIM, MAX_OFFSCREEN_WIDTH) & !1).max(MIN_OFFSCREEN_DIM);
-    let h = (raw_h.clamp(MIN_OFFSCREEN_DIM, MAX_OFFSCREEN_HEIGHT) & !1).max(MIN_OFFSCREEN_DIM);
+    let w = (fitted_w.clamp(MIN_OFFSCREEN_DIM, MAX_OFFSCREEN_WIDTH) & !1).max(MIN_OFFSCREEN_DIM);
+    let h = (fitted_h.clamp(MIN_OFFSCREEN_DIM, MAX_OFFSCREEN_HEIGHT) & !1).max(MIN_OFFSCREEN_DIM);
     Some((w, h))
 }
 
@@ -221,6 +249,11 @@ struct GpuState {
     aurora_pipeline: wgpu::RenderPipeline,
     lyrics_pipeline: wgpu::RenderPipeline,
     target: Option<OffscreenTarget>,
+    /// Reusable atomic completion flag avoiding per-frame `mpsc::channel()` heap allocations.
+    map_status: Arc<AtomicI8>,
+    /// Flipped to `false` by `on_uncaptured_error` / `set_device_lost_callback` so Metal
+    /// resets or sleep/wake GPU loss recover cleanly without ever panicking.
+    gpu_healthy: Arc<AtomicBool>,
 }
 
 impl GpuState {
@@ -262,6 +295,26 @@ impl GpuState {
             },
             None,
         ))?;
+
+        let gpu_healthy = Arc::new(AtomicBool::new(true));
+        {
+            let healthy = Arc::clone(&gpu_healthy);
+            device.on_uncaptured_error(Box::new(move |err| {
+                error!(error = %err, "wgpu uncaptured GPU error; marking Metal device for recovery");
+                healthy.store(false, Ordering::Release);
+            }));
+        }
+        {
+            let healthy = Arc::clone(&gpu_healthy);
+            device.set_device_lost_callback(move |reason, message| {
+                warn!(
+                    ?reason,
+                    message = %message,
+                    "wgpu Metal device lost; marking engine for recovery"
+                );
+                healthy.store(false, Ordering::Release);
+            });
+        }
 
         let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("zeflux-audio-frame-uniforms"),
@@ -325,6 +378,8 @@ impl GpuState {
                 aurora_pipeline,
                 lyrics_pipeline,
                 target: None,
+                map_status: Arc::new(AtomicI8::new(MAP_PENDING)),
+                gpu_healthy,
             },
             adapter_name,
         ))
@@ -378,22 +433,23 @@ impl GpuState {
         Ok(pipeline)
     }
 
-    fn pipeline_for(&self, mode: VisualizerMode) -> &wgpu::RenderPipeline {
-        match mode {
-            VisualizerMode::Orb => &self.orb_pipeline,
-            VisualizerMode::Silk => &self.silk_pipeline,
-            VisualizerMode::Aurora => &self.aurora_pipeline,
-            VisualizerMode::Lyrics | VisualizerMode::Pulse => &self.lyrics_pipeline,
-        }
+    #[inline]
+    fn is_healthy(&self) -> bool {
+        self.gpu_healthy.load(Ordering::Acquire)
     }
 
-    fn render_bgra(
+    fn render_bgra_into(
         &mut self,
         mode: VisualizerMode,
         uniforms: &AudioFrameUniforms,
         width: u32,
         height: u32,
-    ) -> anyhow::Result<Vec<u8>> {
+        out_bgra: &mut Vec<u8>,
+    ) -> anyhow::Result<()> {
+        if !self.is_healthy() {
+            return Err(anyhow::anyhow!("wgpu device is not healthy"));
+        }
+
         let needs_realloc = match &self.target {
             Some(t) => t.width != width || t.height != height,
             None => true,
@@ -405,8 +461,15 @@ impl GpuState {
         self.queue
             .write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(uniforms));
 
-        let pipeline = self.pipeline_for(mode);
-        let target = self.target.as_ref().expect("offscreen target allocated");
+        let pipeline = match mode {
+            VisualizerMode::Orb => &self.orb_pipeline,
+            VisualizerMode::Silk => &self.silk_pipeline,
+            VisualizerMode::Aurora => &self.aurora_pipeline,
+            VisualizerMode::Lyrics | VisualizerMode::Pulse => &self.lyrics_pipeline,
+        };
+        let target = self
+            .target
+            .get_or_insert_with(|| OffscreenTarget::new(&self.device, width, height));
 
         let mut encoder = self
             .device
@@ -458,32 +521,60 @@ impl GpuState {
 
         self.queue.submit(Some(encoder.finish()));
 
+        // Zero-allocation map synchronization via reusable atomic flag
+        self.map_status.store(MAP_PENDING, Ordering::Release);
+        let status_flag = Arc::clone(&self.map_status);
         let slice = target.staging_buffer.slice(..);
-        let (tx, rx) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |res| {
-            let _ = tx.send(res);
+            status_flag.store(
+                if res.is_ok() { MAP_OK } else { MAP_ERR },
+                Ordering::Release,
+            );
         });
         self.device.poll(wgpu::Maintain::Wait);
-        rx.recv()
-            .map_err(|e| anyhow::anyhow!("staging buffer map channel error: {e}"))?
-            .map_err(|e| anyhow::anyhow!("staging buffer map error: {e:?}"))?;
+        if self.map_status.load(Ordering::Acquire) != MAP_OK {
+            return Err(anyhow::anyhow!("staging buffer map failed or did not complete"));
+        }
+
+        let unpadded_row = (width as usize)
+            .checked_mul(4)
+            .ok_or_else(|| anyhow::anyhow!("offscreen width overflow"))?;
+        let height_usize = height as usize;
+        let total_bytes = unpadded_row
+            .checked_mul(height_usize)
+            .ok_or_else(|| anyhow::anyhow!("offscreen byte size overflow"))?;
+        let padded_row = target.padded_bytes_per_row as usize;
+        let required_mapped = padded_row
+            .checked_mul(height_usize)
+            .ok_or_else(|| anyhow::anyhow!("padded buffer size overflow"))?;
 
         let mapped = slice.get_mapped_range();
-        let unpadded_row = (width as usize) * 4;
-        let padded_row = target.padded_bytes_per_row as usize;
-        let mut bgra = Vec::with_capacity(unpadded_row * (height as usize));
+        let mapped_len = mapped.len();
+        if mapped_len < required_mapped {
+            drop(mapped);
+            target.staging_buffer.unmap();
+            return Err(anyhow::anyhow!(
+                "mapped staging buffer too small ({mapped_len} < {required_mapped})"
+            ));
+        }
+
+        // Reuse caller's buffer capacity across frames with zero memset(0) overhead
+        out_bgra.clear();
+        if out_bgra.capacity() < total_bytes {
+            out_bgra.reserve_exact(total_bytes);
+        }
         if padded_row == unpadded_row {
-            bgra.extend_from_slice(&mapped[..unpadded_row * (height as usize)]);
+            out_bgra.extend_from_slice(&mapped[..total_bytes]);
         } else {
-            for row in 0..(height as usize) {
-                let start = row * padded_row;
-                bgra.extend_from_slice(&mapped[start..start + unpadded_row]);
+            for row in 0..height_usize {
+                let src_start = row * padded_row;
+                out_bgra.extend_from_slice(&mapped[src_start..src_start + unpadded_row]);
             }
         }
         drop(mapped);
         target.staging_buffer.unmap();
 
-        Ok(bgra)
+        Ok(())
     }
 }
 
@@ -495,10 +586,11 @@ enum EngineInner {
 /// Zeflux's `wgpu`/Metal offscreen WGSL Shader Visualizer Engine.
 ///
 /// Prefers macOS hardware Metal GPU (`WGSL -> Naga -> MSL` at runtime, zero Xcode dependency)
-/// and degrades gracefully to a fast CPU rasterizer only if no GPU adapter is present.
+/// and degrades gracefully to a fast CPU rasterizer only if no GPU adapter is present or if
+/// Metal device recovery fails.
 pub struct ShaderEngine {
     inner: Mutex<EngineInner>,
-    backend: RenderBackend,
+    backend: AtomicU8,
     adapter_name: String,
 }
 
@@ -510,7 +602,7 @@ impl ShaderEngine {
                 info!(adapter = %adapter_name, "zeflux-gpu initialized Metal/wgpu shader engine");
                 Self {
                     inner: Mutex::new(EngineInner::Gpu(Box::new(gpu))),
-                    backend: RenderBackend::MetalGpu,
+                    backend: AtomicU8::new(BACKEND_METAL_GPU),
                     adapter_name,
                 }
             }
@@ -518,7 +610,7 @@ impl ShaderEngine {
                 warn!(error = %err, "wgpu GPU adapter unavailable; activating CPU fallback rasterizer");
                 Self {
                     inner: Mutex::new(EngineInner::CpuFallback),
-                    backend: RenderBackend::CpuFallback,
+                    backend: AtomicU8::new(BACKEND_CPU_FALLBACK),
                     adapter_name: "CPU Fallback".to_string(),
                 }
             }
@@ -527,7 +619,11 @@ impl ShaderEngine {
 
     /// Active rendering backend (`MetalGpu` on macOS hardware, `CpuFallback` in headless CI).
     pub fn backend(&self) -> RenderBackend {
-        self.backend
+        if self.backend.load(Ordering::Acquire) == BACKEND_METAL_GPU {
+            RenderBackend::MetalGpu
+        } else {
+            RenderBackend::CpuFallback
+        }
     }
 
     /// Human-readable GPU adapter name (or `"CPU Fallback"`).
@@ -546,10 +642,16 @@ impl ShaderEngine {
         }
     }
 
-    /// Render a single frame into a tightly packed BGRA `RenderedShaderFrame`.
-    /// Returns `None` when `req.eco_policy == EcoRenderPolicy::Suspended0Fps` (0% GPU work)
-    /// or when `req.mode` does not use a `wgpu` shader (e.g. pure-vector `VisualizerMode::Pulse`).
-    pub fn render_frame(&self, req: &ShaderRenderRequest) -> Option<RenderedShaderFrame> {
+    /// Zero-allocation steady-state render into a caller-reused BGRA `Vec<u8>` buffer.
+    ///
+    /// Reuses both the GPU offscreen texture/staging buffer AND `out_bgra`'s heap capacity across
+    /// frames as long as dimensions remain unchanged. Returns `None` when `req.eco_policy` is
+    /// `EcoRenderPolicy::Suspended0Fps`, viewport dimensions are zero, or `!req.mode.uses_wgpu_shader()`.
+    pub fn render_into(
+        &self,
+        req: &ShaderRenderRequest,
+        out_bgra: &mut Vec<u8>,
+    ) -> Option<(u32, u32, RenderBackend)> {
         if !req.mode.uses_wgpu_shader() {
             return None;
         }
@@ -560,57 +662,59 @@ impl ShaderEngine {
             req.eco_policy,
         )?;
 
-        let mut uniforms = AudioFrameUniforms {
-            time_sec: if req.time_sec.is_finite() {
-                req.time_sec
-            } else {
-                0.0
-            },
-            delta_time: if req.delta_time.is_finite() {
-                req.delta_time.clamp(0.001, 0.1)
-            } else {
-                1.0 / 60.0
-            },
-            morph_t: req.morph_t.clamp(0.0, 1.0),
-            resolution: [width as f32, height as f32],
-            dpi_scale: req.dpi_scale.clamp(1.0, 3.0),
-            is_playing: if req.is_playing { 1.0 } else { 0.0 },
-            playback_progress: req.playback_progress.clamp(0.0, 1.0),
-            scene_seed: req.scene_seed,
-            ..Default::default()
-        };
-        uniforms.set_atmosphere(req.atmosphere_t);
-        uniforms.set_visualizer_mode(req.mode);
-        uniforms.set_eco_policy(req.eco_policy);
-        uniforms.set_track_palette(req.track_palette);
-        uniforms.apply_metrics(&req.metrics);
+        let uniforms = build_sanitized_uniforms(req, width, height);
 
         let mut guard = self.inner.lock();
-        match &mut *guard {
-            EngineInner::Gpu(gpu) => match gpu.render_bgra(req.mode, &uniforms, width, height) {
-                Ok(bgra) => Some(RenderedShaderFrame {
-                    width,
-                    height,
-                    bgra,
-                    backend: RenderBackend::MetalGpu,
-                }),
-                Err(err) => {
-                    warn!(error = %err, "wgpu offscreen draw failed; rendering single CPU fallback frame");
-                    Some(RenderedShaderFrame {
-                        width,
-                        height,
-                        bgra: render_cpu_fallback_bgra(req.mode, &uniforms, width, height),
-                        backend: RenderBackend::CpuFallback,
-                    })
+
+        // Recover gracefully if Metal reported device-lost or an uncaptured GPU error
+        let needs_recovery = matches!(&*guard, EngineInner::Gpu(gpu) if !gpu.is_healthy());
+        if needs_recovery {
+            warn!("attempting one-shot Metal GPU device recovery after device-lost/error");
+            match GpuState::try_init() {
+                Ok((fresh_gpu, _)) => {
+                    info!("Metal GPU shader engine recovered cleanly");
+                    *guard = EngineInner::Gpu(Box::new(fresh_gpu));
+                    self.backend.store(BACKEND_METAL_GPU, Ordering::Release);
                 }
-            },
-            EngineInner::CpuFallback => Some(RenderedShaderFrame {
-                width,
-                height,
-                bgra: render_cpu_fallback_bgra(req.mode, &uniforms, width, height),
-                backend: RenderBackend::CpuFallback,
-            }),
+                Err(err) => {
+                    warn!(error = %err, "Metal GPU recovery failed; switching to CPU fallback");
+                    *guard = EngineInner::CpuFallback;
+                    self.backend.store(BACKEND_CPU_FALLBACK, Ordering::Release);
+                }
+            }
         }
+
+        match &mut *guard {
+            EngineInner::Gpu(gpu) => {
+                match gpu.render_bgra_into(req.mode, &uniforms, width, height, out_bgra) {
+                    Ok(()) => Some((width, height, RenderBackend::MetalGpu)),
+                    Err(err) => {
+                        warn!(error = %err, "wgpu offscreen draw failed; releasing target & rendering CPU fallback frame");
+                        gpu.target = None;
+                        render_cpu_fallback_bgra_into(req.mode, &uniforms, width, height, out_bgra);
+                        Some((width, height, RenderBackend::CpuFallback))
+                    }
+                }
+            }
+            EngineInner::CpuFallback => {
+                render_cpu_fallback_bgra_into(req.mode, &uniforms, width, height, out_bgra);
+                Some((width, height, RenderBackend::CpuFallback))
+            }
+        }
+    }
+
+    /// Render a single frame into an owned tightly packed BGRA `RenderedShaderFrame`.
+    /// Returns `None` when `req.eco_policy == EcoRenderPolicy::Suspended0Fps` (0% GPU work)
+    /// or when `req.mode` does not use a `wgpu` shader (e.g. pure-vector `VisualizerMode::Pulse`).
+    pub fn render_frame(&self, req: &ShaderRenderRequest) -> Option<RenderedShaderFrame> {
+        let mut bgra = Vec::new();
+        let (width, height, backend) = self.render_into(req, &mut bgra)?;
+        Some(RenderedShaderFrame {
+            width,
+            height,
+            bgra,
+            backend,
+        })
     }
 
     /// Convenience wrapper producing an `Arc<gpui::RenderImage>` directly ready for `paint_image`.
@@ -621,7 +725,7 @@ impl ShaderEngine {
     }
 
     /// Run a deterministic warm-up + timed render benchmark across all 4 WGSL shader modes
-    /// (`orb`, `silk`, `aurora`, `lyrics_bg`) for `zeflux --bench`.
+    /// (`orb`, `silk`, `aurora`, `lyrics_bg`) reusing a single BGRA readback buffer.
     pub fn benchmark_shaders(
         &self,
         logical_width: u32,
@@ -652,6 +756,7 @@ impl ShaderEngine {
         };
 
         let mut results = Vec::with_capacity(4);
+        let mut scratch_bgra = Vec::new();
         for mode in VisualizerMode::ALL {
             if !mode.uses_wgpu_shader() {
                 continue;
@@ -673,17 +778,17 @@ impl ShaderEngine {
                 metrics,
             };
 
-            // Warm-up frame so pipeline/texture allocation is excluded from steady-state timing
-            let warmup = self.render_frame(&req);
+            // Warm-up frame allocates Metal offscreen target + scratch_bgra once
+            let warmup = self.render_into(&req, &mut scratch_bgra);
             let (width, height, backend) = match warmup {
-                Some(f) => (f.width, f.height, f.backend),
+                Some(meta) => meta,
                 None => continue,
             };
 
             let start = std::time::Instant::now();
             for i in 0..iters {
                 req.time_sec = 1.0 + (i as f32) * (1.0 / 60.0);
-                let _ = self.render_frame(&req);
+                let _ = self.render_into(&req, &mut scratch_bgra);
             }
             let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
             let avg_frame_ms = elapsed_ms / (iters as f64);
@@ -763,6 +868,27 @@ impl LazyShaderEngine {
         }
     }
 
+    /// Zero-allocation steady-state render into a caller-reused BGRA `Vec<u8>` buffer.
+    ///
+    /// Returns `None` without initializing the GPU when `!req.mode.uses_wgpu_shader()`,
+    /// `req.eco_policy` is `EcoRenderPolicy::Suspended0Fps`, or viewport dimensions are zero.
+    pub fn render_into(
+        &self,
+        req: &ShaderRenderRequest,
+        out_bgra: &mut Vec<u8>,
+    ) -> Option<(u32, u32, RenderBackend)> {
+        if !req.mode.uses_wgpu_shader() {
+            return None;
+        }
+        resolve_target_extent(
+            req.logical_width,
+            req.logical_height,
+            req.dpi_scale,
+            req.eco_policy,
+        )?;
+        self.get_or_init().render_into(req, out_bgra)
+    }
+
     /// Render a single frame into a tightly packed BGRA [`RenderedShaderFrame`].
     ///
     /// Returns `None` without initializing the GPU when `req.mode` is pure-vector
@@ -819,17 +945,75 @@ impl Default for LazyShaderEngine {
     }
 }
 
-/// Clean deterministic CPU fallback rasterizer producing BGRA8 bytes matching the Dual-Atmosphere
-/// palette when no hardware GPU adapter exists.
-fn render_cpu_fallback_bgra(
+/// Build a fully finite, clamped 512-byte [`AudioFrameUniforms`] block so `NaN`/`Inf`
+/// or unbounded session timestamps can never corrupt Metal WGSL shaders.
+fn build_sanitized_uniforms(req: &ShaderRenderRequest, width: u32, height: u32) -> AudioFrameUniforms {
+    let time_sec = if req.time_sec.is_finite() {
+        req.time_sec.rem_euclid(86_400.0)
+    } else {
+        0.0
+    };
+    let delta_time = if req.delta_time.is_finite() {
+        req.delta_time.clamp(0.001, 0.1)
+    } else {
+        1.0 / 60.0
+    };
+    let morph_t = if req.morph_t.is_finite() {
+        req.morph_t.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let dpi_scale = if req.dpi_scale.is_finite() {
+        req.dpi_scale.clamp(1.0, 3.0)
+    } else {
+        1.0
+    };
+    let playback_progress = if req.playback_progress.is_finite() {
+        req.playback_progress.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let scene_seed = if req.scene_seed.is_finite() {
+        req.scene_seed.clamp(0.0, 100.0)
+    } else {
+        1.25
+    };
+
+    let mut uniforms = AudioFrameUniforms {
+        time_sec,
+        delta_time,
+        morph_t,
+        resolution: [width as f32, height as f32],
+        dpi_scale,
+        is_playing: if req.is_playing { 1.0 } else { 0.0 },
+        playback_progress,
+        scene_seed,
+        ..Default::default()
+    };
+    uniforms.set_atmosphere(req.atmosphere_t);
+    uniforms.set_visualizer_mode(req.mode);
+    uniforms.set_eco_policy(req.eco_policy);
+    uniforms.set_track_palette(req.track_palette);
+    uniforms.apply_metrics(&req.metrics);
+    uniforms
+}
+
+/// Clean deterministic CPU fallback rasterizer writing BGRA8 bytes into a caller-reused buffer
+/// matching the Dual-Atmosphere palette when no hardware GPU adapter exists.
+fn render_cpu_fallback_bgra_into(
     mode: VisualizerMode,
     u: &AudioFrameUniforms,
     width: u32,
     height: u32,
-) -> Vec<u8> {
+    out: &mut Vec<u8>,
+) {
     let w = width as usize;
     let h = height as usize;
-    let mut out = vec![0u8; w * h * 4];
+    let total = w.saturating_mul(h).saturating_mul(4);
+    out.resize(total, 0);
+    if total == 0 {
+        return;
+    }
     let atm = u.atmosphere_t.clamp(0.0, 1.0);
     let bg = lerp_rgb(EGGSHELL_RGB, OBSIDIAN_RGB, atm);
     let c_a = lerp_rgb(
@@ -966,7 +1150,6 @@ fn render_cpu_fallback_bgra(
             out[idx + 3] = 255; // A
         }
     }
-    out
 }
 
 #[inline]

@@ -1,6 +1,7 @@
 pub mod auth;
 pub mod brand;
 pub mod model;
+pub mod rich_text;
 pub mod store;
 pub mod theme;
 
@@ -12,12 +13,18 @@ pub use brand::{
 };
 pub use model::{
     AmbientSettings, AppLanguage, AppSettings, Atmosphere, AudioMetrics, ChannelSubscription,
-    Chapter, CustomEqPreset, DownloadKind, DownloadRecord, DownloadStatus, DspSettings,
-    EcoRenderPolicy, EqPreset, HistoryEntry, LyricLine, MediaItem, MediaSource, PlaybackMode,
-    Playlist, SponsorCategory, SponsorSegment, StreamFormat, UserPreferences, VideoQuality,
-    VisualizerMode, EQ_BAND_FREQUENCIES_HZ, EQ_BAND_LABELS,
+    Chapter, CommentSort, CustomEqPreset, DownloadKind, DownloadRecord, DownloadStatus,
+    DspSettings, EcoRenderPolicy, EqPreset, HistoryEntry, LyricLine, MediaItem, MediaSource,
+    PagedComments, PlaybackMode, Playlist, SponsorCategory, SponsorSegment, StreamFormat,
+    UserPreferences, VideoComment, VideoDetails, VideoQuality, VisualizerMode,
+    EQ_BAND_FREQUENCIES_HZ, EQ_BAND_LABELS,
 };
-pub use store::ZefluxStore;
+pub use rich_text::{parse_rich_text, RichTextSegment};
+pub use store::{
+    ensure_private_dir, harden_file_permissions, MaintenanceReport, WalCheckpointStats,
+    ZefluxStore, INBOX_SEEN_TTL_SECS, MAX_HISTORY_ROWS, MAX_INBOX_SEEN_ROWS,
+    MAX_WAVEFORM_CACHE_ROWS, WAVEFORM_CACHE_TTL_SECS,
+};
 pub use theme::{
     cubic_bezier_optics, hsla_to_rgb_f32, hsla_to_rgba_f32, lerp_palette, lerp_palette_between,
     resolve_palette, SpringParams, ZefluxPalette, OPTICS_ATMOSPHERE_MS, SPRING_MORPH,

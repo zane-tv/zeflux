@@ -1,4 +1,5 @@
 use crate::i18n::{strings, UiStrings};
+use crate::icons::IconKind;
 use crate::image_cache::{
     ThumbnailCache, CARD_THUMB_MAX_H, CARD_THUMB_MAX_W, HERO_THUMB_MAX_H, HERO_THUMB_MAX_W,
 };
@@ -11,7 +12,7 @@ use gpui::{
     WindowKind, WindowOptions, point, px, size,
 };
 use parking_lot::RwLock;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -19,11 +20,12 @@ use std::time::{Duration, Instant};
 use tokio::runtime::Runtime;
 use zeflux_core::{
     AccountProfile, AmbientSettings, AppLanguage, AppSettings, Atmosphere, AudioMetrics,
-    BrowserKind, ChannelSubscription, Chapter, CustomEqPreset, DownloadKind, DownloadRecord,
-    DspSettings, EcoRenderPolicy, EqPreset, HistoryEntry, KeychainStore, LyricLine, MediaItem,
-    PlaybackMode, Playlist, SponsorCategory, SponsorSegment, UserPreferences, VideoQuality,
-    VisualizerMode, ZefluxPalette, ZefluxStore, cubic_bezier_optics, resolve_palette,
-    OPTICS_ATMOSPHERE_MS, SPRING_MORPH, SPRING_SNAPPY,
+    BrowserKind, ChannelSubscription, Chapter, CommentSort, CustomEqPreset, DownloadKind,
+    DownloadRecord, DspSettings, EcoRenderPolicy, EqPreset, HistoryEntry, KeychainStore, LyricLine,
+    MediaItem, PagedComments, PlaybackMode, Playlist, SponsorCategory, SponsorSegment,
+    StreamFormat, UserPreferences, VideoComment, VideoDetails, VideoQuality, VisualizerMode,
+    ZefluxPalette, ZefluxStore, cubic_bezier_optics, resolve_palette, OPTICS_ATMOSPHERE_MS,
+    SPRING_MORPH, SPRING_SNAPPY,
 };
 use zeflux_gpu::{
     replace_render_image_slot, scene_seed_from_id, LazyShaderEngine, ShaderRenderRequest,
@@ -138,10 +140,83 @@ impl SettingsTab {
     }
 }
 
-/// Active tab inside the toggleable 340px Right Inspector.
+/// Strict LRU/FIFO caps for long-lived UI metadata caches (#206).
+pub const MAX_VIDEO_DETAILS_CACHE: usize = 32;
+pub const MAX_CHANNEL_PAGE_CACHE: usize = 16;
+
+/// Cached video details + paginated Top/Newest comments for a single YouTube `video_id`.
+#[derive(Clone, Debug, Default)]
+pub struct VideoInfoCacheEntry {
+    pub details: Option<VideoDetails>,
+    pub comments_top: Vec<VideoComment>,
+    pub comments_top_continuation: Option<String>,
+    pub comments_newest: Vec<VideoComment>,
+    pub comments_newest_continuation: Option<String>,
+    pub total_count_text: Option<String>,
+    pub sort_top_continuation: Option<String>,
+    pub sort_newest_continuation: Option<String>,
+    pub create_comment_params: Option<String>,
+}
+
+impl VideoInfoCacheEntry {
+    pub fn comments_for(&self, sort: CommentSort) -> &[VideoComment] {
+        match sort {
+            CommentSort::Top => &self.comments_top,
+            CommentSort::Newest => &self.comments_newest,
+        }
+    }
+
+    pub fn next_continuation_for(&self, sort: CommentSort) -> Option<&str> {
+        match sort {
+            CommentSort::Top => self.comments_top_continuation.as_deref(),
+            CommentSort::Newest => self.comments_newest_continuation.as_deref(),
+        }
+    }
+
+    pub fn initial_continuation_for(&self, sort: CommentSort) -> Option<String> {
+        match sort {
+            CommentSort::Top => self
+                .sort_top_continuation
+                .clone()
+                .or_else(|| {
+                    self.details
+                        .as_ref()
+                        .and_then(|d| d.top_comments_continuation.clone())
+                })
+                .or_else(|| {
+                    self.details
+                        .as_ref()
+                        .and_then(|d| d.comments_continuation.clone())
+                }),
+            CommentSort::Newest => self.sort_newest_continuation.clone().or_else(|| {
+                self.details
+                    .as_ref()
+                    .and_then(|d| d.newest_comments_continuation.clone())
+            }),
+        }
+    }
+
+    pub fn effective_create_comment_params(&self) -> Option<&str> {
+        self.create_comment_params.as_deref().or_else(|| {
+            self.details
+                .as_ref()
+                .and_then(|d| d.create_comment_params.as_deref())
+        })
+    }
+}
+
+/// Bounded cached first page for recently opened Editorial Channel pages (#206).
+#[derive(Clone, Debug)]
+pub struct CachedChannelPage {
+    pub items: Vec<MediaItem>,
+    pub continuation: Option<String>,
+}
+
+/// Active tab inside the toggleable 340px Right Inspector (6-Tab Expandable Vector Bar #199).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum InspectorTab {
     #[default]
+    Info,
     Queue,
     Lyrics,
     Chapters,
@@ -150,7 +225,8 @@ pub enum InspectorTab {
 }
 
 impl InspectorTab {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
+        Self::Info,
         Self::Queue,
         Self::Lyrics,
         Self::Chapters,
@@ -160,11 +236,34 @@ impl InspectorTab {
 
     pub fn label(self) -> &'static str {
         match self {
+            Self::Info => "Info",
             Self::Queue => "Queue",
             Self::Lyrics => "Lyrics",
             Self::Chapters => "Chapters",
             Self::Eq => "EQ",
             Self::Ambient => "Ambient",
+        }
+    }
+
+    pub fn label_i18n(self, s: &UiStrings) -> &'static str {
+        match self {
+            Self::Info => s.insp_info,
+            Self::Queue => s.insp_queue,
+            Self::Lyrics => s.insp_lyrics,
+            Self::Chapters => s.insp_chapters,
+            Self::Eq => s.insp_eq,
+            Self::Ambient => s.insp_ambient,
+        }
+    }
+
+    pub fn icon(self) -> IconKind {
+        match self {
+            Self::Info => IconKind::InfoCircle,
+            Self::Queue => IconKind::QueueList,
+            Self::Lyrics => IconKind::LyricsLines,
+            Self::Chapters => IconKind::ChaptersList,
+            Self::Eq => IconKind::Sliders,
+            Self::Ambient => IconKind::AmbientWave,
         }
     }
 }
@@ -299,6 +398,7 @@ pub struct ZefluxAppShell {
     pub focus_handle: FocusHandle,
     pub search_focus: FocusHandle,
     pub inline_input_focus: FocusHandle,
+    pub comment_input_focus: FocusHandle,
     pub input_marked_range: Option<Range<usize>>,
     pub input_select_all: bool,
 
@@ -364,6 +464,8 @@ pub struct ZefluxAppShell {
     pub channel_continuation: Option<String>,
     pub channel_loading_more: bool,
     pub channel_fetch_seq: u64,
+    pub channel_page_cache: HashMap<String, CachedChannelPage>,
+    pub channel_page_order: VecDeque<String>,
     pub rail_subs_expanded: bool,
 
     // Local SQLite data (`zeflux-core::store`)
@@ -379,6 +481,8 @@ pub struct ZefluxAppShell {
     // Active playback & zero-stale switching state
     pub play_generation: u64,
     pub current_item: Option<MediaItem>,
+    pub active_video_stream: Option<StreamFormat>,
+    pub active_audio_stream: Option<StreamFormat>,
     pub queue: Vec<MediaItem>,
     pub queue_index: Option<usize>,
     pub playback_mode: PlaybackMode,
@@ -411,9 +515,25 @@ pub struct ZefluxAppShell {
     pub last_history_persist: Instant,
     pub saved_peaks_for_id: Option<String>,
 
-    // Inspector (340px, 5 tabs)
+    // Inspector (340px, 6 tabs: Info · Queue · Lyrics · Chapters · EQ · Ambient #199)
     pub inspector_open: bool,
     pub inspector_tab: InspectorTab,
+    pub video_details_cache: HashMap<String, VideoInfoCacheEntry>,
+    pub video_details_order: VecDeque<String>,
+    pub video_info_loading_for: Option<String>,
+    pub video_info_error: Option<(String, String)>,
+    pub video_info_seq: u64,
+    pub description_expanded: bool,
+    pub comment_sort: CommentSort,
+    pub comments_loading: bool,
+    pub comments_loading_more: bool,
+    pub comments_error: Option<String>,
+    pub comments_seq: u64,
+    pub expanded_reply_ids: HashSet<String>,
+    pub loading_reply_ids: HashSet<String>,
+    pub comment_input_active: bool,
+    pub comment_input_text: String,
+    pub comment_posting: bool,
     pub active_eq_band: Option<usize>,
     pub eq_dragging: bool,
     pub eq_preset_input_open: bool,
@@ -527,6 +647,7 @@ impl ZefluxAppShell {
         let focus_handle = cx.focus_handle();
         let search_focus = cx.focus_handle();
         let inline_input_focus = cx.focus_handle();
+        let comment_input_focus = cx.focus_handle();
         focus_handle.focus(window);
 
         let initial_t = prefs.atmosphere.target_t();
@@ -548,6 +669,7 @@ impl ZefluxAppShell {
             focus_handle,
             search_focus,
             inline_input_focus,
+            comment_input_focus,
             input_marked_range: None,
             input_select_all: false,
             route: ActiveRoute::Watch,
@@ -605,6 +727,8 @@ impl ZefluxAppShell {
             channel_continuation: None,
             channel_loading_more: false,
             channel_fetch_seq: 0,
+            channel_page_cache: HashMap::new(),
+            channel_page_order: VecDeque::new(),
             rail_subs_expanded: false,
             subscriptions,
             playlists,
@@ -616,6 +740,8 @@ impl ZefluxAppShell {
             local_items: Vec::new(),
             play_generation: 0,
             current_item: None,
+            active_video_stream: None,
+            active_audio_stream: None,
             queue: Vec::new(),
             queue_index: None,
             playback_mode: PlaybackMode::CinemaVideo,
@@ -646,7 +772,23 @@ impl ZefluxAppShell {
             last_history_persist: now,
             saved_peaks_for_id: None,
             inspector_open: false,
-            inspector_tab: InspectorTab::Queue,
+            inspector_tab: InspectorTab::Info,
+            video_details_cache: HashMap::new(),
+            video_details_order: VecDeque::new(),
+            video_info_loading_for: None,
+            video_info_error: None,
+            video_info_seq: 0,
+            description_expanded: false,
+            comment_sort: CommentSort::Top,
+            comments_loading: false,
+            comments_loading_more: false,
+            comments_error: None,
+            comments_seq: 0,
+            expanded_reply_ids: HashSet::new(),
+            loading_reply_ids: HashSet::new(),
+            comment_input_active: false,
+            comment_input_text: String::new(),
+            comment_posting: false,
             active_eq_band: None,
             eq_dragging: false,
             eq_preset_input_open: false,
@@ -776,11 +918,12 @@ impl ZefluxAppShell {
 
     pub fn inspector_tab_slot(tab: InspectorTab) -> f32 {
         match tab {
-            InspectorTab::Queue => 0.0,
-            InspectorTab::Lyrics => 1.0,
-            InspectorTab::Chapters => 2.0,
-            InspectorTab::Eq => 3.0,
-            InspectorTab::Ambient => 4.0,
+            InspectorTab::Info => 0.0,
+            InspectorTab::Queue => 1.0,
+            InspectorTab::Lyrics => 2.0,
+            InspectorTab::Chapters => 3.0,
+            InspectorTab::Eq => 4.0,
+            InspectorTab::Ambient => 5.0,
         }
     }
 
@@ -796,8 +939,14 @@ impl ZefluxAppShell {
 
     pub fn select_inspector_tab(&mut self, tab: InspectorTab, cx: &mut Context<Self>) {
         self.inspector_tab = tab;
+        if tab != InspectorTab::Info {
+            self.comment_input_active = false;
+        }
         self.inspector_tab_spring
             .set_target(Self::inspector_tab_slot(tab));
+        if tab == InspectorTab::Info {
+            self.ensure_video_info_loaded(cx);
+        }
         self.ensure_tick_loop(cx);
         cx.notify();
     }
@@ -997,6 +1146,18 @@ impl ZefluxAppShell {
         }
         self.channel_scroll.set_offset(point(px(0.0), px(0.0)));
         self.navigate(ActiveRoute::Channel(channel.clone()), cx);
+        let cache_key = if !channel.channel_id.is_empty() {
+            channel.channel_id.clone()
+        } else {
+            channel.name.to_lowercase()
+        };
+        if let Some(cached) = self.channel_page_cache.get(&cache_key).cloned() {
+            self.channel_feed = FeedState::Loaded(cached.items);
+            self.channel_continuation = cached.continuation;
+            self.channel_loading_more = false;
+            cx.notify();
+            return;
+        }
         self.refresh_channel_feed(channel, cx);
     }
 
@@ -1040,6 +1201,11 @@ impl ZefluxAppShell {
         let yt = self.services.yt.clone();
         let cid = channel.channel_id.clone();
         let cname = channel.name.clone();
+        let cache_key = if !cid.is_empty() {
+            cid.clone()
+        } else {
+            cname.to_lowercase()
+        };
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.services.runtime.spawn(async move {
             let res = yt.fetch_channel_videos_paged(&cid, &cname, None).await;
@@ -1060,6 +1226,13 @@ impl ZefluxAppShell {
                                 .filter_map(Self::effective_thumbnail_url)
                                 .take(16)
                                 .collect();
+                            shell.cache_channel_page(
+                                cache_key,
+                                CachedChannelPage {
+                                    items: items.clone(),
+                                    continuation: page.continuation.clone(),
+                                },
+                            );
                             shell.channel_feed = FeedState::Loaded(items);
                             shell.channel_continuation = page.continuation;
                             for url in urls {
@@ -1075,6 +1248,23 @@ impl ZefluxAppShell {
             }
         })
         .detach();
+    }
+
+    /// Insert a channel page into the strictly bounded (`<= 16`) FIFO cache (#206).
+    fn cache_channel_page(&mut self, key: String, page: CachedChannelPage) {
+        if key.is_empty() {
+            return;
+        }
+        if !self.channel_page_cache.contains_key(&key) {
+            while self.channel_page_cache.len() >= MAX_CHANNEL_PAGE_CACHE {
+                let Some(oldest) = self.channel_page_order.pop_front() else {
+                    break;
+                };
+                self.channel_page_cache.remove(&oldest);
+            }
+            self.channel_page_order.push_back(key.clone());
+        }
+        self.channel_page_cache.insert(key, page);
     }
 
     /// Infinite Scroll continuation for the active Editorial Channel Page.
@@ -1277,13 +1467,17 @@ impl ZefluxAppShell {
     }
 
     pub fn is_text_input_active(&self) -> bool {
-        self.command_palette_open || self.eq_preset_input_open || self.new_playlist_input_open
+        self.command_palette_open
+            || self.eq_preset_input_open
+            || self.new_playlist_input_open
+            || self.comment_input_active
     }
 
     pub fn is_any_text_focused(&self, window: &Window) -> bool {
         self.is_text_input_active()
             || self.search_focus.is_focused(window)
             || self.inline_input_focus.is_focused(window)
+            || self.comment_input_focus.is_focused(window)
     }
 
     pub fn active_downloads_count(&self) -> usize {
@@ -1464,8 +1658,15 @@ impl ZefluxAppShell {
 
     pub fn toggle_inspector(&mut self, cx: &mut Context<Self>) {
         self.inspector_open = !self.inspector_open;
+        if !self.inspector_open {
+            self.comment_input_active = false;
+        }
         self.inspector_width_spring
             .set_target(if self.inspector_open { 340.0 } else { 0.0 });
+        if self.inspector_open && self.inspector_tab == InspectorTab::Info {
+            self.ensure_video_info_loaded(cx);
+        }
+        self.ensure_tick_loop(cx);
         cx.notify();
     }
 
@@ -1598,6 +1799,10 @@ impl ZefluxAppShell {
 
     pub fn clear_local_cache(&mut self, cx: &mut Context<Self>) {
         self.services.thumbnails.clear();
+        self.video_details_cache.clear();
+        self.video_details_order.clear();
+        self.channel_page_cache.clear();
+        self.channel_page_order.clear();
         self.db_size_bytes = self.services.store.db_size_bytes();
         self.set_notice("Cache cleared", cx);
     }
@@ -1808,6 +2013,7 @@ impl ZefluxAppShell {
         self.inbox_continuation = None;
         self.watch_later_items.clear();
         self.liked_music_items.clear();
+        self.invalidate_auth_scoped_caches(cx);
         if !self.incognito_mode {
             self.refresh_watch_feed(cx);
             self.refresh_listen_feed(cx);
@@ -1854,6 +2060,7 @@ impl ZefluxAppShell {
         self.watch_later_items.clear();
         self.liked_music_items.clear();
         self.remote_playlists.clear();
+        self.invalidate_auth_scoped_caches(cx);
         self.prefetch_pinned_thumbnails(cx);
         self.set_notice("Signed out", cx);
         self.refresh_watch_feed(cx);
@@ -1871,6 +2078,7 @@ impl ZefluxAppShell {
         self.listen_continuation = None;
         self.inbox_items.clear();
         self.inbox_continuation = None;
+        self.invalidate_auth_scoped_caches(cx);
         self.set_notice(
             if next {
                 "Incognito enabled"
@@ -2508,6 +2716,19 @@ impl ZefluxAppShell {
         }
 
         self.current_item = Some(item.clone());
+        self.active_video_stream = None;
+        self.active_audio_stream = None;
+        self.description_expanded = false;
+        self.comment_sort = CommentSort::Top;
+        self.comments_loading = false;
+        self.comments_loading_more = false;
+        self.comments_error = None;
+        self.video_info_error = None;
+        self.expanded_reply_ids.clear();
+        self.loading_reply_ids.clear();
+        self.comment_input_text.clear();
+        self.comment_input_active = false;
+        self.comment_posting = false;
         self.playback_mode = preferred_mode;
         self.video_hud_menu = None;
         self.video_quality_override = None;
@@ -2543,6 +2764,9 @@ impl ZefluxAppShell {
         // Record history in SQLite
         let _ = self.services.store.record_history(&item, 0.0);
         self.history = self.services.store.list_history(50).unwrap_or_default();
+        if self.inspector_open && self.inspector_tab == InspectorTab::Info {
+            self.ensure_video_info_loaded(cx);
+        }
 
         if open_stage {
             if self.route != ActiveRoute::Stage {
@@ -2654,6 +2878,8 @@ impl ZefluxAppShell {
                                 PlaybackMode::AudioStudio
                             };
                             shell.playback_mode = effective_mode;
+                            shell.active_video_stream = resolved.video_stream.clone();
+                            shell.active_audio_stream = resolved.audio_stream.clone();
                             shell.current_item = Some(updated.clone());
                             if let Some(ref thumb) = updated.thumbnail_url {
                                 shell.ensure_thumbnail(thumb, cx);
@@ -3007,10 +3233,680 @@ impl ZefluxAppShell {
 
     pub fn open_in_browser(&self, item: &MediaItem) {
         if let Some(url) = Self::youtube_watch_url(item, None) {
-            let _ = std::process::Command::new("/usr/bin/open")
-                .arg(url)
-                .spawn();
+            let _ = self.open_external_url(&url);
         }
+    }
+
+    /// Safely open an external `http://` or `https://` URL in the default browser using `--` (#206).
+    pub fn open_external_url(&self, raw_url: &str) -> bool {
+        let Some(url) = validate_external_http_url(raw_url) else {
+            return false;
+        };
+        std::process::Command::new("/usr/bin/open")
+            .arg("--")
+            .arg(url)
+            .spawn()
+            .is_ok()
+    }
+
+    /// Copy compact `https://youtu.be/{id}` or `https://youtu.be/{id}?t={sec}` share link (#199).
+    pub fn copy_short_youtube_link(&mut self, at_sec: Option<f64>, cx: &mut Context<Self>) {
+        let Some(vid) = self
+            .current_item
+            .as_ref()
+            .and_then(|i| i.source.youtube_id())
+            .map(ToString::to_string)
+        else {
+            return;
+        };
+        let s = self.strings();
+        let (url, msg) = if let Some(sec) = at_sec {
+            let t = sec.max(0.0).floor() as u64;
+            (format!("https://youtu.be/{vid}?t={t}"), s.copied_link_at)
+        } else {
+            (format!("https://youtu.be/{vid}"), s.copied_link)
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(url));
+        self.set_notice(msg, cx);
+    }
+
+    /// Clickable tag pill action: opens Zeflux search pre-filled with the tag (#199).
+    pub fn search_tag(&mut self, tag: String, window: &mut Window, cx: &mut Context<Self>) {
+        let cleaned = tag.trim().to_string();
+        if cleaned.is_empty() {
+            return;
+        }
+        self.open_command_palette(Some(cleaned), window, cx);
+    }
+
+    /// Open the channel page from active `VideoDetails` or current `MediaItem` (#199).
+    pub fn open_channel_from_active_info(&mut self, cx: &mut Context<Self>) {
+        let active_vid = self
+            .current_item
+            .as_ref()
+            .and_then(|i| i.source.youtube_id())
+            .map(ToString::to_string);
+        if let Some(vid) = active_vid {
+            if let Some(details) = self
+                .video_details_cache
+                .get(&vid)
+                .and_then(|e| e.details.clone())
+            {
+                let sub = ChannelSubscription {
+                    channel_id: details.channel_id.unwrap_or_default(),
+                    name: details.channel,
+                    handle: None,
+                    avatar_url: Self::normalize_https_url(details.channel_avatar_url.as_deref()),
+                    subscribed_at: 0,
+                    unread: false,
+                };
+                self.open_channel(sub, cx);
+                return;
+            }
+        }
+        if let Some(item) = self.current_item.clone() {
+            self.open_channel_for_item(&item, cx);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Inspector `Info` Tab: Bounded Details Cache, Rich Comments & HD Thumbnail (#199)
+    // -------------------------------------------------------------------------
+
+    fn invalidate_auth_scoped_caches(&mut self, cx: &mut Context<Self>) {
+        self.video_details_cache.clear();
+        self.video_details_order.clear();
+        self.channel_page_cache.clear();
+        self.channel_page_order.clear();
+        self.comment_input_active = false;
+        self.comment_input_text.clear();
+        self.comment_posting = false;
+        if self.inspector_open && self.inspector_tab == InspectorTab::Info {
+            self.ensure_video_info_loaded(cx);
+        }
+    }
+
+    /// Insert/get a strictly bounded (`<= 32`) `VideoInfoCacheEntry` for `video_id`.
+    fn ensure_video_cache_slot(&mut self, video_id: &str) -> &mut VideoInfoCacheEntry {
+        if !self.video_details_cache.contains_key(video_id) {
+            while self.video_details_cache.len() >= MAX_VIDEO_DETAILS_CACHE {
+                let Some(oldest) = self.video_details_order.pop_front() else {
+                    break;
+                };
+                self.video_details_cache.remove(&oldest);
+            }
+            self.video_details_order.push_back(video_id.to_string());
+            self.video_details_cache
+                .insert(video_id.to_string(), VideoInfoCacheEntry::default());
+        }
+        self.video_details_cache
+            .entry(video_id.to_string())
+            .or_default()
+    }
+
+    /// Active cached `VideoInfoCacheEntry` for the currently playing YouTube video, if any.
+    pub fn active_video_info(&self) -> Option<&VideoInfoCacheEntry> {
+        let vid = self.current_item.as_ref()?.source.youtube_id()?;
+        self.video_details_cache.get(vid)
+    }
+
+    /// Lazily load `VideoDetails` + initial `Top` comments for the active YouTube track,
+    /// reusing the bounded `32`-entry cache across tab switches & guarding against stale responses.
+    pub fn ensure_video_info_loaded(&mut self, cx: &mut Context<Self>) {
+        let Some(vid) = self
+            .current_item
+            .as_ref()
+            .and_then(|i| i.source.youtube_id())
+            .map(ToString::to_string)
+        else {
+            self.video_info_loading_for = None;
+            self.comments_loading = false;
+            return;
+        };
+
+        if let Some(cached) = self.video_details_cache.get(&vid) {
+            if cached.details.is_some() {
+                self.video_info_loading_for = None;
+                let sort = self.comment_sort;
+                if cached.comments_for(sort).is_empty() && !self.comments_loading {
+                    if let Some(token) = cached.initial_continuation_for(sort) {
+                        self.fetch_comments_for_video(vid, sort, token, false, cx);
+                    }
+                }
+                return;
+            }
+        }
+
+        if self.video_info_loading_for.as_deref() == Some(vid.as_str()) {
+            return;
+        }
+
+        self.video_info_seq = self.video_info_seq.wrapping_add(1);
+        let seq = self.video_info_seq;
+        self.video_info_loading_for = Some(vid.clone());
+        self.video_info_error = None;
+        cx.notify();
+
+        let yt = self.services.yt.clone();
+        let vid_req = vid.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.services.runtime.spawn(async move {
+            let res = yt.fetch_video_details(&vid_req).await;
+            let _ = tx.send(res);
+        });
+
+        cx.spawn(async move |this, cx| {
+            if let Ok(result) = rx.await {
+                let _ = this.update(cx, |shell, cx| {
+                    if shell.video_info_seq != seq {
+                        return;
+                    }
+                    if shell.video_info_loading_for.as_deref() == Some(vid.as_str()) {
+                        shell.video_info_loading_for = None;
+                    }
+                    match result {
+                        Ok(details) => {
+                            if let Some(ref av) = details.channel_avatar_url {
+                                shell.services.thumbnails.request_avatar_load(av);
+                            }
+                            if let Some(ref hd) = details.thumbnail_hd_url {
+                                shell.ensure_thumbnail(hd, cx);
+                            }
+                            let initial_sort = shell.comment_sort;
+                            let next_token = {
+                                let entry = shell.ensure_video_cache_slot(&vid);
+                                if entry.total_count_text.is_none() {
+                                    entry.total_count_text = details.comment_count_text.clone();
+                                }
+                                if entry.sort_top_continuation.is_none() {
+                                    entry.sort_top_continuation =
+                                        details.top_comments_continuation.clone();
+                                }
+                                if entry.sort_newest_continuation.is_none() {
+                                    entry.sort_newest_continuation =
+                                        details.newest_comments_continuation.clone();
+                                }
+                                if entry.create_comment_params.is_none() {
+                                    entry.create_comment_params =
+                                        details.create_comment_params.clone();
+                                }
+                                entry.details = Some(details);
+                                entry.initial_continuation_for(initial_sort)
+                            };
+                            let still_active = shell
+                                .current_item
+                                .as_ref()
+                                .and_then(|i| i.source.youtube_id())
+                                == Some(vid.as_str());
+                            if still_active {
+                                if let Some(token) = next_token {
+                                    shell.fetch_comments_for_video(
+                                        vid,
+                                        initial_sort,
+                                        token,
+                                        false,
+                                        cx,
+                                    );
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            shell.video_info_error = Some((vid, err.to_string()));
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Force-refresh active `VideoDetails` + comments (used by Retry button).
+    pub fn retry_video_info(&mut self, cx: &mut Context<Self>) {
+        if let Some(vid) = self
+            .current_item
+            .as_ref()
+            .and_then(|i| i.source.youtube_id())
+            .map(ToString::to_string)
+        {
+            self.video_details_cache.remove(&vid);
+            self.video_details_order.retain(|id| id != &vid);
+            self.video_info_loading_for = None;
+            self.video_info_error = None;
+            self.comments_error = None;
+            self.ensure_video_info_loaded(cx);
+        }
+    }
+
+    fn fetch_comments_for_video(
+        &mut self,
+        video_id: String,
+        sort: CommentSort,
+        continuation: String,
+        append: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if append {
+            if self.comments_loading_more {
+                return;
+            }
+            self.comments_loading_more = true;
+        } else {
+            self.comments_loading = true;
+            self.comments_loading_more = false;
+        }
+        self.comments_error = None;
+        self.comments_seq = self.comments_seq.wrapping_add(1);
+        let seq = self.comments_seq;
+        cx.notify();
+
+        let yt = self.services.yt.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.services.runtime.spawn(async move {
+            let res = yt.fetch_comments_paged(&continuation).await;
+            let _ = tx.send(res);
+        });
+
+        cx.spawn(async move |this, cx| {
+            if let Ok(result) = rx.await {
+                let _ = this.update(cx, |shell, cx| {
+                    if shell.comments_seq != seq {
+                        return;
+                    }
+                    shell.comments_loading = false;
+                    shell.comments_loading_more = false;
+                    match result {
+                        Ok(page) => {
+                            let avatar_urls: Vec<String> = page
+                                .items
+                                .iter()
+                                .filter_map(|c| {
+                                    Self::normalize_https_url(c.author_avatar_url.as_deref())
+                                })
+                                .take(24)
+                                .collect();
+                            shell.apply_comments_page(&video_id, sort, page, append);
+                            for av in avatar_urls {
+                                shell.services.thumbnails.request_avatar_load(&av);
+                            }
+                        }
+                        Err(err) => {
+                            shell.comments_error = Some(err.to_string());
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn apply_comments_page(
+        &mut self,
+        video_id: &str,
+        sort: CommentSort,
+        page: PagedComments,
+        append: bool,
+    ) {
+        let entry = self.ensure_video_cache_slot(video_id);
+        if page.total_count_text.is_some() {
+            entry.total_count_text = page.total_count_text;
+        }
+        if page.sort_top_continuation.is_some() {
+            entry.sort_top_continuation = page.sort_top_continuation;
+        }
+        if page.sort_newest_continuation.is_some() {
+            entry.sort_newest_continuation = page.sort_newest_continuation;
+        }
+        if page.create_comment_params.is_some() {
+            entry.create_comment_params = page.create_comment_params;
+        }
+        let (target_vec, target_cont) = match sort {
+            CommentSort::Top => (&mut entry.comments_top, &mut entry.comments_top_continuation),
+            CommentSort::Newest => (
+                &mut entry.comments_newest,
+                &mut entry.comments_newest_continuation,
+            ),
+        };
+        if append {
+            let mut seen: HashSet<String> = target_vec.iter().map(|c| c.id.clone()).collect();
+            for item in page.items {
+                if seen.insert(item.id.clone()) {
+                    target_vec.push(item);
+                }
+            }
+        } else {
+            *target_vec = page.items;
+        }
+        *target_cont = page.continuation;
+    }
+
+    /// Switch between `Top` and `Newest` YouTube comment sort orders (#199).
+    pub fn set_comment_sort(&mut self, sort: CommentSort, cx: &mut Context<Self>) {
+        if self.comment_sort == sort {
+            return;
+        }
+        self.comment_sort = sort;
+        self.comments_error = None;
+        let Some(vid) = self
+            .current_item
+            .as_ref()
+            .and_then(|i| i.source.youtube_id())
+            .map(ToString::to_string)
+        else {
+            cx.notify();
+            return;
+        };
+        let needs_fetch = self.video_details_cache.get(&vid).and_then(|entry| {
+            if entry.comments_for(sort).is_empty() {
+                entry.initial_continuation_for(sort)
+            } else {
+                None
+            }
+        });
+        if let Some(token) = needs_fetch {
+            self.fetch_comments_for_video(vid, sort, token, false, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    /// Fetch the next page of comments for the active video & active sort order (#199).
+    pub fn load_more_comments(&mut self, cx: &mut Context<Self>) {
+        if self.comments_loading || self.comments_loading_more {
+            return;
+        }
+        let Some(vid) = self
+            .current_item
+            .as_ref()
+            .and_then(|i| i.source.youtube_id())
+            .map(ToString::to_string)
+        else {
+            return;
+        };
+        let sort = self.comment_sort;
+        let token = self
+            .video_details_cache
+            .get(&vid)
+            .and_then(|e| e.next_continuation_for(sort))
+            .map(ToString::to_string);
+        if let Some(tok) = token {
+            self.fetch_comments_for_video(vid, sort, tok, true, cx);
+        }
+    }
+
+    /// Expand/collapse replies on a comment, lazily fetching via `fetch_comment_replies` on first open (#199).
+    pub fn toggle_comment_replies(&mut self, comment_id: String, cx: &mut Context<Self>) {
+        if self.expanded_reply_ids.remove(&comment_id) {
+            cx.notify();
+            return;
+        }
+        self.expanded_reply_ids.insert(comment_id.clone());
+        let Some(vid) = self
+            .current_item
+            .as_ref()
+            .and_then(|i| i.source.youtube_id())
+            .map(ToString::to_string)
+        else {
+            cx.notify();
+            return;
+        };
+        let sort = self.comment_sort;
+        let fetch_tok = self.video_details_cache.get(&vid).and_then(|entry| {
+            entry
+                .comments_for(sort)
+                .iter()
+                .find(|c| c.id == comment_id)
+                .and_then(|c| {
+                    if c.replies.is_empty() {
+                        c.replies_continuation.clone()
+                    } else {
+                        None
+                    }
+                })
+        });
+        if let Some(token) = fetch_tok {
+            self.spawn_fetch_replies(vid, sort, comment_id, token, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    /// Fetch additional replies when a reply thread has a remaining `replies_continuation`.
+    pub fn load_more_comment_replies(&mut self, comment_id: String, cx: &mut Context<Self>) {
+        let Some(vid) = self
+            .current_item
+            .as_ref()
+            .and_then(|i| i.source.youtube_id())
+            .map(ToString::to_string)
+        else {
+            return;
+        };
+        let sort = self.comment_sort;
+        let fetch_tok = self.video_details_cache.get(&vid).and_then(|entry| {
+            entry
+                .comments_for(sort)
+                .iter()
+                .find(|c| c.id == comment_id)
+                .and_then(|c| c.replies_continuation.clone())
+        });
+        if let Some(token) = fetch_tok {
+            self.spawn_fetch_replies(vid, sort, comment_id, token, cx);
+        }
+    }
+
+    fn spawn_fetch_replies(
+        &mut self,
+        video_id: String,
+        sort: CommentSort,
+        comment_id: String,
+        continuation: String,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.loading_reply_ids.insert(comment_id.clone()) {
+            return;
+        }
+        cx.notify();
+
+        let yt = self.services.yt.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.services.runtime.spawn(async move {
+            let res = yt.fetch_comment_replies(&continuation).await;
+            let _ = tx.send(res);
+        });
+
+        cx.spawn(async move |this, cx| {
+            if let Ok(result) = rx.await {
+                let _ = this.update(cx, |shell, cx| {
+                    shell.loading_reply_ids.remove(&comment_id);
+                    if let Ok(page) = result {
+                        let avatar_urls: Vec<String> = page
+                            .items
+                            .iter()
+                            .filter_map(|c| {
+                                Self::normalize_https_url(c.author_avatar_url.as_deref())
+                            })
+                            .take(16)
+                            .collect();
+                        if let Some(entry) = shell.video_details_cache.get_mut(&video_id) {
+                            let list = match sort {
+                                CommentSort::Top => &mut entry.comments_top,
+                                CommentSort::Newest => &mut entry.comments_newest,
+                            };
+                            if let Some(parent) = list.iter_mut().find(|c| c.id == comment_id) {
+                                let mut seen: HashSet<String> =
+                                    parent.replies.iter().map(|r| r.id.clone()).collect();
+                                for r in page.items {
+                                    if seen.insert(r.id.clone()) {
+                                        parent.replies.push(r);
+                                    }
+                                }
+                                parent.replies_continuation = page.continuation;
+                            }
+                        }
+                        for av in avatar_urls {
+                            shell.services.thumbnails.request_avatar_load(&av);
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Focus inline comment composer with native Vietnamese Telex/VNI IME & suppress global hotkeys.
+    pub fn focus_comment_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.comment_input_active = true;
+        self.eq_preset_input_open = false;
+        self.new_playlist_input_open = false;
+        self.input_marked_range = None;
+        self.input_select_all = false;
+        window.focus(&self.comment_input_focus);
+        self.ensure_tick_loop(cx);
+        cx.notify();
+    }
+
+    pub fn blur_comment_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.comment_input_active {
+            self.comment_input_active = false;
+            self.input_marked_range = None;
+            self.input_select_all = false;
+            window.focus(&self.focus_handle);
+            cx.notify();
+        }
+    }
+
+    /// Post an authenticated comment via `yt.post_comment(...)` (strictly blocked when signed out/Incognito).
+    pub fn submit_comment(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.comment_posting || self.active_account.is_none() || self.incognito_mode {
+            return;
+        }
+        let text = self.comment_input_text.trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        let Some(vid) = self
+            .current_item
+            .as_ref()
+            .and_then(|i| i.source.youtube_id())
+            .map(ToString::to_string)
+        else {
+            return;
+        };
+        let Some(params) = self
+            .video_details_cache
+            .get(&vid)
+            .and_then(|e| e.effective_create_comment_params())
+            .map(ToString::to_string)
+        else {
+            return;
+        };
+
+        self.comment_posting = true;
+        self.input_marked_range = None;
+        self.input_select_all = false;
+        cx.notify();
+
+        let yt = self.services.yt.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.services.runtime.spawn(async move {
+            let res = yt.post_comment(&params, &text).await;
+            let _ = tx.send(res);
+        });
+
+        let focus_main = self.focus_handle.clone();
+        cx.spawn(async move |this, cx| {
+            if let Ok(result) = rx.await {
+                let _ = this.update(cx, |shell, cx| {
+                    shell.comment_posting = false;
+                    match result {
+                        Ok(comment) => {
+                            if let Some(av) =
+                                Self::normalize_https_url(comment.author_avatar_url.as_deref())
+                            {
+                                shell.services.thumbnails.request_avatar_load(&av);
+                            }
+                            if let Some(entry) = shell.video_details_cache.get_mut(&vid) {
+                                let top_pos = entry
+                                    .comments_top
+                                    .iter()
+                                    .take_while(|c| c.is_pinned)
+                                    .count();
+                                entry.comments_top.insert(top_pos, comment.clone());
+                                entry.comments_newest.insert(0, comment);
+                            }
+                            shell.comment_input_text.clear();
+                            shell.comment_input_active = false;
+                            shell.set_notice(shell.strings().comment_posted, cx);
+                        }
+                        Err(err) => {
+                            shell.set_notice(err.to_string(), cx);
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+        window.focus(&focus_main);
+    }
+
+    /// Save the active video's highest-resolution thumbnail via macOS Save panel (`cx.prompt_for_new_path`)
+    /// with graceful fallback to `~/Downloads/{safe_title}-thumbnail.jpg` (#199).
+    pub fn save_hd_thumbnail(&mut self, cx: &mut Context<Self>) {
+        let Some(item) = self.current_item.clone() else {
+            return;
+        };
+        let Some(vid) = item.source.youtube_id().map(ToString::to_string) else {
+            return;
+        };
+        let fallback_url = Self::effective_thumbnail_url(&item);
+        let safe_stem = sanitize_filename_stem(&item.title, &vid);
+        let suggested = format!("{safe_stem}-thumbnail.jpg");
+        let default_dir = default_downloads_dir();
+        let prompt_rx = cx.prompt_for_new_path(&default_dir, Some(&suggested));
+        let fallback_dest = default_dir.join(&suggested);
+        let yt = self.services.yt.clone();
+
+        cx.spawn(async move |this, cx| {
+            let chosen = match prompt_rx.await {
+                Ok(Ok(Some(path))) => path,
+                Ok(Ok(None)) => return,
+                _ => fallback_dest,
+            };
+
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let spawn_ok = this
+                .update(cx, |shell, _| {
+                    let yt_clone = yt.clone();
+                    let vid_clone = vid.clone();
+                    let fb_clone = fallback_url.clone();
+                    let dest_clone = chosen.clone();
+                    shell.services.runtime.spawn(async move {
+                        let res = yt_clone
+                            .download_thumbnail_hd(&vid_clone, fb_clone.as_deref(), &dest_clone)
+                            .await;
+                        let _ = tx.send(res);
+                    });
+                })
+                .is_ok();
+            if !spawn_ok {
+                return;
+            }
+
+            if let Ok(result) = rx.await {
+                let _ = this.update(cx, |shell, cx| match result {
+                    Ok(_) => {
+                        shell.set_notice(shell.strings().thumbnail_saved, cx);
+                    }
+                    Err(err) => {
+                        shell.set_notice(err.to_string(), cx);
+                    }
+                });
+            }
+        })
+        .detach();
     }
 
     pub fn save_to_watch_later(&mut self, item: &MediaItem, cx: &mut Context<Self>) {
@@ -3416,6 +4312,8 @@ impl ZefluxAppShell {
                             if let Some(a_url) = audio_url {
                                 shell.clear_video_slot_pending = true;
                                 shell.video_frame_gen = 0;
+                                shell.active_video_stream = resolved.video_stream.clone();
+                                shell.active_audio_stream = resolved.audio_stream.clone();
                                 shell.current_item = Some(updated);
                                 shell.services.media.play_media_from(
                                     a_url,
@@ -4055,6 +4953,7 @@ impl ZefluxAppShell {
         self.playlist_picker_item = None;
         self.eq_preset_input_open = false;
         self.new_playlist_input_open = false;
+        self.comment_input_active = false;
         self.input_marked_range = None;
         self.input_select_all = false;
         self.cmd_selected = 0;
@@ -4074,6 +4973,7 @@ impl ZefluxAppShell {
         self.input_select_all = false;
         if self.eq_preset_input_open {
             self.new_playlist_input_open = false;
+            self.comment_input_active = false;
             window.focus(&self.inline_input_focus);
         } else {
             window.focus(&self.focus_handle);
@@ -4087,6 +4987,7 @@ impl ZefluxAppShell {
         self.input_select_all = false;
         if self.new_playlist_input_open {
             self.eq_preset_input_open = false;
+            self.comment_input_active = false;
             window.focus(&self.inline_input_focus);
         } else {
             window.focus(&self.focus_handle);
@@ -4227,6 +5128,7 @@ impl ZefluxAppShell {
         self.playlist_picker_item = None;
         self.eq_preset_input_open = false;
         self.new_playlist_input_open = false;
+        self.comment_input_active = false;
         self.input_marked_range = None;
         self.input_select_all = false;
         self.cmd_palette_spring.set_target(0.0);
@@ -4242,6 +5144,8 @@ impl ZefluxAppShell {
             Some(self.eq_preset_name_input.as_str())
         } else if self.new_playlist_input_open {
             Some(self.new_playlist_name_input.as_str())
+        } else if self.comment_input_active {
+            Some(self.comment_input_text.as_str())
         } else {
             None
         }
@@ -4254,6 +5158,8 @@ impl ZefluxAppShell {
             Some((&mut self.eq_preset_name_input, 32, false))
         } else if self.new_playlist_input_open {
             Some((&mut self.new_playlist_name_input, 40, false))
+        } else if self.comment_input_active {
+            Some((&mut self.comment_input_text, 1000, false))
         } else {
             None
         }
@@ -4435,6 +5341,8 @@ impl ZefluxAppShell {
                     self.save_current_custom_eq_preset(window, cx);
                 } else if self.new_playlist_input_open {
                     self.create_playlist_from_input(window, cx);
+                } else if self.comment_input_active {
+                    self.submit_comment(window, cx);
                 }
                 cx.stop_propagation();
             }
@@ -4443,7 +5351,8 @@ impl ZefluxAppShell {
                 // (`replace_text_in_range` / `replace_and_mark_text_in_range`) for full IME support.
                 // Fallback only if neither focus handle is currently focused on non-IME paths.
                 let ime_focused = self.search_focus.is_focused(window)
-                    || self.inline_input_focus.is_focused(window);
+                    || self.inline_input_focus.is_focused(window)
+                    || self.comment_input_focus.is_focused(window);
                 if !ime_focused && !ks.modifiers.platform && !ks.modifiers.control {
                     if let Some(ref ch) = ks.key_char {
                         if !ch.chars().all(|c| c.is_control()) {
@@ -5501,5 +6410,92 @@ pub fn format_views(views: u64) -> String {
         format!("{:.1}K", views as f64 / 1_000.0)
     } else {
         views.to_string()
+    }
+}
+
+/// Validate that an external URL uses strict `http://` or `https://` scheme with no control chars
+/// or whitespace, preventing macOS `open` flag injection or `file://`/`javascript:` abuse (#206).
+pub fn validate_external_http_url(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 2048 || trimmed.starts_with('-') {
+        return None;
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let rest = lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("http://"))?;
+    let host = rest.split('/').next().unwrap_or("");
+    if host.is_empty() || host.starts_with('.') {
+        return None;
+    }
+    Some(trimmed)
+}
+
+/// Produce a clean, filesystem-safe filename stem for saving HD thumbnails (#199).
+pub fn sanitize_filename_stem(title: &str, fallback_id: &str) -> String {
+    let mut out = String::new();
+    let mut last_dash = false;
+    for ch in title.trim().chars() {
+        if ch.is_alphanumeric() {
+            out.push(ch);
+            last_dash = false;
+        } else if (ch.is_whitespace() || ch == '-' || ch == '_') && !last_dash && !out.is_empty() {
+            out.push('-');
+            last_dash = true;
+        }
+        if out.chars().count() >= 56 {
+            break;
+        }
+    }
+    let trimmed = out.trim_matches('-').to_string();
+    if trimmed.is_empty() {
+        fallback_id.to_string()
+    } else {
+        trimmed
+    }
+}
+
+fn default_downloads_dir() -> PathBuf {
+    if let Some(home) = std::env::var_os("HOME") {
+        let dl = PathBuf::from(&home).join("Downloads");
+        if dl.is_dir() {
+            return dl;
+        }
+        return PathBuf::from(home);
+    }
+    PathBuf::from("/tmp")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn external_url_validation_allows_http_https_and_rejects_unsafe_schemes() {
+        assert_eq!(
+            validate_external_http_url("https://youtu.be/dQw4w9WgXcQ?t=42"),
+            Some("https://youtu.be/dQw4w9WgXcQ?t=42")
+        );
+        assert_eq!(
+            validate_external_http_url("http://example.com/path"),
+            Some("http://example.com/path")
+        );
+        assert!(validate_external_http_url("file:///etc/passwd").is_none());
+        assert!(validate_external_http_url("javascript:alert(1)").is_none());
+        assert!(validate_external_http_url("-a Calculator").is_none());
+        assert!(validate_external_http_url("https://example.com/foo bar").is_none());
+        assert!(validate_external_http_url("https://").is_none());
+    }
+
+    #[test]
+    fn sanitize_filename_stem_produces_clean_unicode_safe_names() {
+        assert_eq!(
+            sanitize_filename_stem("Rick Astley: Never Gonna Give You Up / 4K!", "dQw4w9WgXcQ"),
+            "Rick-Astley-Never-Gonna-Give-You-Up-4K"
+        );
+        assert_eq!(sanitize_filename_stem("///...", "abc123"), "abc123");
     }
 }

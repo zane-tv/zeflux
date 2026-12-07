@@ -1,3 +1,4 @@
+use crate::http::{build_http_client, read_bounded_json, read_bounded_text, MAX_RESPONSE_BYTES};
 use crate::text::sanitize_display_text;
 use crate::ytdlp::CaptionTrack;
 use reqwest::Client;
@@ -288,12 +289,9 @@ impl Default for LyricsClient {
 
 impl LyricsClient {
     pub fn new() -> Self {
-        let http = Client::builder()
-            .user_agent("Zeflux/0.1.0 (https://zeflux.app)")
-            .timeout(Duration::from_secs(7))
-            .build()
-            .unwrap_or_else(|_| Client::new());
-        Self { http }
+        Self {
+            http: build_http_client(),
+        }
     }
 
     pub fn with_client(http: Client) -> Self {
@@ -357,7 +355,7 @@ impl LyricsClient {
             return None;
         }
 
-        let data: LrcLibResponse = resp.json().await.ok()?;
+        let data: LrcLibResponse = read_bounded_json(resp, MAX_RESPONSE_BYTES).await.ok()?;
         if data.instrumental {
             return Some(Vec::new());
         }
@@ -402,7 +400,8 @@ impl LyricsClient {
             return None;
         }
 
-        let candidates: Vec<LrcLibResponse> = resp.json().await.ok()?;
+        let candidates: Vec<LrcLibResponse> =
+            read_bounded_json(resp, MAX_RESPONSE_BYTES).await.ok()?;
         pick_best_candidate(&candidates, duration_sec)
     }
 
@@ -438,7 +437,7 @@ impl LyricsClient {
                 }
             };
 
-            let Ok(body) = resp.text().await else {
+            let Ok(body) = read_bounded_text(resp, MAX_RESPONSE_BYTES).await else {
                 continue;
             };
             let parsed = if track.ext == "json3" {

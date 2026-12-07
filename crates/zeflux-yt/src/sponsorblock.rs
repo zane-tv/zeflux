@@ -1,3 +1,4 @@
+use crate::http::{build_http_client, read_bounded_text, MAX_RESPONSE_BYTES};
 use reqwest::Client;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -97,12 +98,9 @@ impl Default for SponsorBlockClient {
 
 impl SponsorBlockClient {
     pub fn new() -> Self {
-        let http = Client::builder()
-            .user_agent("Zeflux/0.1.0")
-            .timeout(Duration::from_secs(5))
-            .build()
-            .unwrap_or_else(|_| Client::new());
-        Self { http }
+        Self {
+            http: build_http_client(),
+        }
     }
 
     pub fn with_client(http: Client) -> Self {
@@ -134,7 +132,7 @@ impl SponsorBlockClient {
             return Vec::new();
         }
 
-        match resp.text().await {
+        match read_bounded_text(resp, MAX_RESPONSE_BYTES).await {
             Ok(body) => parse_sponsorblock_response(trimmed, &body),
             Err(err) => {
                 debug!("SponsorBlock body read failed for {trimmed}: {err}");

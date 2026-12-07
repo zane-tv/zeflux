@@ -10,7 +10,7 @@
 
 use crate::audio::{AudioSharedState, TaggedStereoFrame};
 use crate::video::HTTP_USER_AGENT;
-use crate::waveform::{resolve_ffmpeg_bin, resolve_ffprobe_bin};
+use crate::waveform::{resolve_ffmpeg_bin, resolve_ffprobe_bin, run_command_with_timeout};
 use parking_lot::{Mutex, RwLock};
 use ringbuf::traits::{Observer, Producer};
 use ringbuf::HeapProd;
@@ -30,7 +30,7 @@ use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
 use symphonia::core::units::Time;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 use zeflux_core::{AmbientSettings, DspSettings, PlaybackMode};
 
 /// High-level transport state of the media engine.
@@ -148,7 +148,11 @@ impl AudioDecoderController {
                     pcm_prod, audio_ref, status_ref, cmd_ref, seq_ref, child_ref, stop_ref,
                 );
             })
-            .expect("failed to spawn zeflux-audio-dec thread");
+            .map_err(|e| {
+                error!(error = %e, "failed to spawn zeflux-audio-dec thread");
+                e
+            })
+            .ok();
 
         Self {
             audio_state,
@@ -157,13 +161,28 @@ impl AudioDecoderController {
             command_seq,
             active_child,
             stop_flag,
-            handle: Mutex::new(Some(handle)),
+            handle: Mutex::new(handle),
         }
     }
 
     fn kill_active_child_now(&self) {
         if let Some(child) = self.active_child.lock().as_mut() {
             let _ = child.kill();
+        }
+    }
+
+    /// Gracefully stop the decoder thread and kill/reap any active `ffmpeg` child (idempotent).
+    pub fn shutdown(&self) {
+        self.stop_flag.store(true, Ordering::Release);
+        self.audio_state.is_playing.store(false, Ordering::Release);
+        self.command_seq.fetch_add(1, Ordering::AcqRel);
+        self.kill_active_child_now();
+        if let Some(h) = self.handle.lock().take() {
+            let _ = h.join();
+        }
+        if let Some(mut c) = self.active_child.lock().take() {
+            let _ = c.kill();
+            let _ = c.wait();
         }
     }
 
@@ -330,12 +349,7 @@ impl AudioDecoderController {
 
 impl Drop for AudioDecoderController {
     fn drop(&mut self) {
-        self.stop_flag.store(true, Ordering::Release);
-        self.command_seq.fetch_add(1, Ordering::AcqRel);
-        self.kill_active_child_now();
-        if let Some(h) = self.handle.get_mut().take() {
-            let _ = h.join();
-        }
+        self.shutdown();
     }
 }
 
@@ -638,19 +652,35 @@ fn decode_local_symphonia(
         buf.copy_interleaved_ref(decoded);
         let src = buf.samples();
 
+        let sanitize_pcm = |s: f32| -> f32 {
+            if s.is_finite() {
+                s.clamp(-4.0, 4.0)
+            } else {
+                0.0
+            }
+        };
+
         frame_out.clear();
         if source_sr == target_sr {
             for f in 0..frames {
                 let base = f * channels;
-                let l = src[base];
-                let r = if channels >= 2 { src[base + 1] } else { l };
+                let l = sanitize_pcm(src[base]);
+                let r = if channels >= 2 {
+                    sanitize_pcm(src[base + 1])
+                } else {
+                    l
+                };
                 frame_out.push(TaggedStereoFrame { l, r, epoch });
             }
         } else {
             let sample_lr = |idx: usize| -> (f32, f32) {
                 let base = idx * channels;
-                let l = src[base];
-                let r = if channels >= 2 { src[base + 1] } else { l };
+                let l = sanitize_pcm(src[base]);
+                let r = if channels >= 2 {
+                    sanitize_pcm(src[base + 1])
+                } else {
+                    l
+                };
                 (l, r)
             };
 
@@ -696,20 +726,19 @@ fn decode_local_symphonia(
 }
 
 fn probe_audio_duration(source: &str) -> Option<f64> {
-    let out = Command::new(resolve_ffprobe_bin())
-        .args([
-            "-v",
-            "error",
-            "-show_entries",
-            "format=duration",
-            "-of",
-            "default=noprint_wrappers=1:nokey=1",
-            source,
-        ])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
+    let mut cmd = Command::new(resolve_ffprobe_bin());
+    cmd.args(["-v", "error"]);
+    if source.starts_with("http://") || source.starts_with("https://") {
+        cmd.args(["-rw_timeout", "5000000", "-user_agent", HTTP_USER_AGENT]);
+    }
+    cmd.args([
+        "-show_entries",
+        "format=duration",
+        "-of",
+        "default=noprint_wrappers=1:nokey=1",
+        source,
+    ]);
+    let out = run_command_with_timeout(&mut cmd, Duration::from_secs(5))?;
     if !out.status.success() {
         return None;
     }
@@ -739,7 +768,9 @@ pub(crate) fn build_audio_ffmpeg_args(
             "-reconnect_streamed".to_string(),
             "1".to_string(),
             "-reconnect_delay_max".to_string(),
-            "3".to_string(),
+            "5".to_string(),
+            "-rw_timeout".to_string(),
+            "15000000".to_string(),
             "-user_agent".to_string(),
             HTTP_USER_AGENT.to_string(),
         ]);
@@ -815,11 +846,38 @@ fn decode_via_ffmpeg(
     let mut child = spawn_audio_ffmpeg(source, start_sec, target_sr, speed)
         .map_err(|e| format!("failed to spawn ffmpeg audio decoder: {e}"))?;
 
-    let mut stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "ffmpeg audio stdout pipe unavailable".to_string())?;
-    *active_child.lock() = Some(child);
+    let mut stdout = match child.stdout.take() {
+        Some(pipe) => pipe,
+        None => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("ffmpeg audio stdout pipe unavailable".to_string());
+        }
+    };
+    if let Some(mut stale) = active_child.lock().replace(child) {
+        let _ = stale.kill();
+        let _ = stale.wait();
+    }
+
+    // RAII guard ensures active_child is deterministically killed & reaped on ANY exit path
+    struct SharedChildReaper<'a> {
+        slot: &'a Mutex<Option<Child>>,
+        clean_eof: bool,
+    }
+    impl Drop for SharedChildReaper<'_> {
+        fn drop(&mut self) {
+            if let Some(mut c) = self.slot.lock().take() {
+                if !self.clean_eof {
+                    let _ = c.kill();
+                }
+                let _ = c.wait();
+            }
+        }
+    }
+    let mut child_guard = SharedChildReaper {
+        slot: active_child,
+        clean_eof: false,
+    };
 
     info!(
         start_sec,
@@ -845,10 +903,6 @@ fn decode_via_ffmpeg(
             Ok(n) => n,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(e) => {
-                if let Some(mut c) = active_child.lock().take() {
-                    let _ = c.kill();
-                    let _ = c.wait();
-                }
                 return Err(format!("ffmpeg pipe read error: {e}"));
             }
         };
@@ -924,11 +978,8 @@ fn decode_via_ffmpeg(
         }
     };
 
-    if let Some(mut c) = active_child.lock().take() {
-        if !completed {
-            let _ = c.kill();
-        }
-        let _ = c.wait();
-    }
+    child_guard.clean_eof = completed;
+    drop(stdout);
+    drop(child_guard);
     Ok(completed)
 }

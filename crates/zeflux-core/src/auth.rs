@@ -346,6 +346,9 @@ fn validate_account_key(key: &str) -> Result<()> {
     if key.trim().is_empty() {
         bail!("keychain account key cannot be empty");
     }
+    if key.chars().any(char::is_control) {
+        bail!("keychain account key cannot contain control characters");
+    }
     Ok(())
 }
 
@@ -355,10 +358,12 @@ fn is_keychain_not_found(exit_code: Option<i32>, stderr: &str) -> bool {
 
 fn hex_encode(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
+    let mut out = String::with_capacity(bytes.len().saturating_mul(2));
     for &b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
+        if let (Some(&hi), Some(&lo)) = (HEX.get((b >> 4) as usize), HEX.get((b & 0x0f) as usize)) {
+            out.push(hi as char);
+            out.push(lo as char);
+        }
     }
     out
 }
@@ -371,8 +376,11 @@ fn hex_decode(hex: &str) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(hex.len() / 2);
     let bytes = hex.as_bytes();
     for pair in bytes.chunks_exact(2) {
-        let hi = decode_nibble(pair[0])?;
-        let lo = decode_nibble(pair[1])?;
+        let [hi_b, lo_b] = *pair else {
+            bail!("unexpected hex chunk length");
+        };
+        let hi = decode_nibble(hi_b)?;
+        let lo = decode_nibble(lo_b)?;
         out.push((hi << 4) | lo);
     }
     Ok(out)

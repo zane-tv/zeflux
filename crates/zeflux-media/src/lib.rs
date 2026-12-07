@@ -374,6 +374,23 @@ impl MediaEngine {
         self.meta.write().has_video = false;
     }
 
+    /// Gracefully shut down the entire media engine on application quit (idempotent).
+    ///
+    /// Synchronously stops live microphone capture, cancels any background waveform scan,
+    /// kills & reaps all active audio/video `ffmpeg` subprocesses, joins background worker
+    /// threads, clears triple-buffered video frame RAM, and closes the `cpal` audio stream
+    /// — guaranteeing zero orphan `ffmpeg` processes even if an `Arc<MediaEngine>` is still held.
+    pub fn shutdown(&self) {
+        self.mic.stop();
+        self.cancel_waveform_task();
+        self.waveform_peaks.write().clear();
+        self.decoder.shutdown();
+        self.video.shutdown();
+        self.fft.shutdown();
+        self.audio.shutdown();
+        self.meta.write().has_video = false;
+    }
+
     /// Seek sample-accurately to `sec` seconds (both audio & active Cinema Video stay locked).
     pub fn seek(&self, sec: f64) {
         let target = sec.max(0.0);
@@ -564,6 +581,12 @@ impl MediaEngine {
                     debug!(path = %path.display(), error = %err, "background waveform scan skipped");
                 }
             });
+    }
+}
+
+impl Drop for MediaEngine {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }
 
@@ -758,6 +781,75 @@ mod tests {
 
         engine.stop();
         let _ = std::fs::remove_file(&mp4_path);
+    }
+
+    #[test]
+    fn http_ffmpeg_args_include_resilience_and_rw_timeout_only_for_remote_urls() {
+        let http_audio = crate::player::build_audio_ffmpeg_args(
+            "https://rr1.googlevideo.com/videoplayback?itag=251",
+            0.0,
+            48_000,
+            1.0,
+        );
+        assert!(http_audio.windows(2).any(|w| w == ["-reconnect", "1"]));
+        assert!(http_audio.windows(2).any(|w| w == ["-reconnect_streamed", "1"]));
+        assert!(http_audio.windows(2).any(|w| w == ["-reconnect_delay_max", "5"]));
+        assert!(http_audio.windows(2).any(|w| w == ["-rw_timeout", "15000000"]));
+
+        let local_audio = crate::player::build_audio_ffmpeg_args(
+            "/Users/demo/track.flac",
+            0.0,
+            48_000,
+            1.0,
+        );
+        assert!(!local_audio.iter().any(|a| a == "-reconnect"));
+        assert!(!local_audio.iter().any(|a| a == "-rw_timeout"));
+
+        let remote_meta = crate::video::ProbedVideoMeta {
+            out_width: 1280,
+            out_height: 720,
+            fps: 30.0,
+            exact_scale_filter: false,
+            force_fps_filter: true,
+            use_videotoolbox: true,
+        };
+        let http_video = crate::video::build_video_ffmpeg_args(
+            "https://rr1.googlevideo.com/videoplayback?itag=137",
+            0.0,
+            &remote_meta,
+            1.0,
+            true,
+        );
+        assert!(http_video.windows(2).any(|w| w == ["-reconnect", "1"]));
+        assert!(http_video.windows(2).any(|w| w == ["-reconnect_streamed", "1"]));
+        assert!(http_video.windows(2).any(|w| w == ["-reconnect_delay_max", "5"]));
+        assert!(http_video.windows(2).any(|w| w == ["-rw_timeout", "15000000"]));
+
+        let local_video = crate::video::build_video_ffmpeg_args(
+            "/Users/demo/movie.mp4",
+            0.0,
+            &remote_meta,
+            1.0,
+            true,
+        );
+        assert!(!local_video.iter().any(|a| a == "-reconnect"));
+        assert!(!local_video.iter().any(|a| a == "-rw_timeout"));
+    }
+
+    #[test]
+    fn media_engine_shutdown_is_idempotent_and_releases_resources() {
+        let engine = MediaEngine::new();
+        engine.set_speaker_mute(true);
+        engine.set_waveform_peaks(vec![0.4; 140]);
+
+        engine.shutdown();
+        // Calling shutdown a second time (and then dropping) must be a clean no-op
+        engine.shutdown();
+
+        assert!(engine.latest_video_frame().is_none());
+        assert!(engine.waveform_peaks().is_empty());
+        assert!(!engine.snapshot().is_playing);
+        assert!(!engine.snapshot().video_active);
     }
 
     #[test]

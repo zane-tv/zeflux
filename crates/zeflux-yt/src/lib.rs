@@ -1,5 +1,7 @@
 pub mod auth;
+pub mod details;
 pub mod download;
+pub mod http;
 pub mod innertube;
 pub mod local;
 pub mod lyrics;
@@ -11,12 +13,14 @@ pub mod ytdlp;
 use anyhow::Result;
 use parking_lot::RwLock;
 use reqwest::header::HeaderMap;
-use reqwest::Client;
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use zeflux_core::{ChannelSubscription, LyricLine, MediaItem, MediaSource, SponsorSegment, VideoQuality};
+use zeflux_core::{
+    ChannelSubscription, LyricLine, MediaItem, MediaSource, PagedComments, SponsorSegment,
+    VideoComment, VideoDetails, VideoQuality,
+};
 
 pub use auth::{
     build_full_sapisid_authorization, build_innertube_auth_headers, build_sapisidhash,
@@ -25,9 +29,19 @@ pub use auth::{
     DeviceCodePollStatus, DeviceCodeSession, OAuthClientConfig, ParsedNetscapeCookies,
     TempCookieFile, YOUTUBE_MUSIC_ORIGIN, YOUTUBE_ORIGIN,
 };
+pub use details::{
+    build_thumbnail_hd_candidates, is_valid_image_bytes, merge_player_details_json,
+    parse_comments_page_json, parse_compact_count_u32, parse_create_comment_response_json,
+    parse_player_tags_json, parse_video_details_json, VideoDetailsClient,
+};
 pub use download::{
     build_ytdlp_download_args, parse_ytdlp_progress_line, reveal_in_finder, DownloadManager,
     DownloadProgressUpdate,
+};
+pub use http::{
+    build_http_client, is_valid_channel_id, is_valid_playlist_id, sanitize_ytdlp_search_query,
+    validate_ytdlp_playlist_url, validate_ytdlp_target, HTTP_CONNECT_TIMEOUT,
+    HTTP_REQUEST_TIMEOUT, MAX_RESPONSE_BYTES,
 };
 pub use innertube::{
     canonical_16_9_thumbnail, extract_continuation_token, is_letterboxed_4_3_thumbnail,
@@ -52,7 +66,7 @@ pub use sync::{
     parse_account_subscriptions_json, parse_guide_subscriptions_json, parse_radio_next_json,
     parse_remote_playlists_json, AccountSyncClient, InboxItem, RemotePlaylist,
 };
-pub use text::{decode_html_entities, sanitize_display_text};
+pub use text::{decode_html_entities, sanitize_display_text, sanitize_multiline_text};
 pub use ytdlp::{
     build_resolve_attempt_plan, find_ffmpeg_binary, find_ffprobe_binary, find_ytdlp_binary,
     format_ytdlp_error, parse_ytdlp_info_json, parse_ytdlp_info_json_with_max_height,
@@ -76,6 +90,7 @@ pub struct ZefluxYt {
     sponsorblock: SponsorBlockClient,
     lyrics: LyricsClient,
     sync: AccountSyncClient,
+    details: VideoDetailsClient,
     auth: Arc<RwLock<Option<AuthManager>>>,
     stream_cache: Arc<RwLock<HashMap<String, CachedStream>>>,
 }
@@ -88,13 +103,7 @@ impl Default for ZefluxYt {
 
 impl ZefluxYt {
     pub fn new() -> Self {
-        let shared_http = Client::builder()
-            .user_agent(
-                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-            )
-            .timeout(Duration::from_secs(12))
-            .build()
-            .unwrap_or_else(|_| Client::new());
+        let shared_http = build_http_client();
 
         let ytdlp = YtDlpResolver::new();
         Self {
@@ -102,7 +111,8 @@ impl ZefluxYt {
             ytdlp,
             sponsorblock: SponsorBlockClient::with_client(shared_http.clone()),
             lyrics: LyricsClient::with_client(shared_http.clone()),
-            sync: AccountSyncClient::new(shared_http),
+            sync: AccountSyncClient::new(shared_http.clone()),
+            details: VideoDetailsClient::new(shared_http),
             auth: Arc::new(RwLock::new(None)),
             stream_cache: Arc::new(RwLock::new(HashMap::new())),
         }
@@ -145,6 +155,10 @@ impl ZefluxYt {
 
     pub fn sync_client(&self) -> &AccountSyncClient {
         &self.sync
+    }
+
+    pub fn details_client(&self) -> &VideoDetailsClient {
+        &self.details
     }
 
     fn auth_headers(&self, origin: &str) -> HeaderMap {
@@ -485,6 +499,61 @@ impl ZefluxYt {
     /// Fetch privacy-preserving SponsorBlock skip segments (empty Vec on 404/offline).
     pub async fn fetch_sponsor_segments(&self, video_id: &str) -> Vec<SponsorSegment> {
         self.sponsorblock.fetch_segments(video_id).await
+    }
+
+    /// Fetch full video details (views, likes, publish date, channel avatar & subscriber count,
+    /// multiline description, tags/keywords, HD thumbnail URL, and comments continuation + sort tokens).
+    pub async fn fetch_video_details(&self, video_id: &str) -> Result<VideoDetails> {
+        let auth_mgr = self.auth.read().clone();
+        self.details
+            .fetch_video_details(video_id, auth_mgr.as_ref())
+            .await
+    }
+
+    /// Fetch a page of YouTube comments using a continuation token (initial load, `Top` / `Newest`
+    /// sort token, or next-page pagination token).
+    pub async fn fetch_comments_paged(&self, continuation: &str) -> Result<PagedComments> {
+        let auth_mgr = self.auth.read().clone();
+        self.details
+            .fetch_comments_paged(continuation, auth_mgr.as_ref())
+            .await
+    }
+
+    /// Fetch replies for a comment thread using its `replies_continuation` token.
+    pub async fn fetch_comment_replies(
+        &self,
+        replies_continuation: &str,
+    ) -> Result<PagedComments> {
+        let auth_mgr = self.auth.read().clone();
+        self.details
+            .fetch_comment_replies(replies_continuation, auth_mgr.as_ref())
+            .await
+    }
+
+    /// Post a new top-level comment on a video via authenticated InnerTube
+    /// `/youtubei/v1/comment/create_comment`. Strictly refuses when signed out or in Incognito mode.
+    pub async fn post_comment(
+        &self,
+        create_comment_params: &str,
+        text: &str,
+    ) -> Result<VideoComment> {
+        let auth_mgr = self.auth.read().clone();
+        self.details
+            .post_comment(auth_mgr.as_ref(), create_comment_params, text)
+            .await
+    }
+
+    /// Download the highest-resolution available thumbnail (`maxresdefault` -> `sddefault` ->
+    /// `hq720` -> `fallback_url` -> `hqdefault`) and save it to `dest`.
+    pub async fn download_thumbnail_hd(
+        &self,
+        video_id: &str,
+        fallback_url: Option<&str>,
+        dest: &Path,
+    ) -> Result<PathBuf> {
+        self.details
+            .download_thumbnail_hd(video_id, fallback_url, dest)
+            .await
     }
 
     /// Fetch synced LRC lyrics from LRCLIB (empty Vec if unavailable/offline).
@@ -929,5 +998,141 @@ mod tests {
         assert!(resolved_cookies_first.audio_stream.is_some());
         assert!(resolved_cookies_first.video_stream.is_some());
         println!("jPjQJYKhhk4 cookies-first fallback recovery OK");
+    }
+
+    #[tokio::test]
+    #[ignore = "live read-only video details, comments, replies & HD thumbnail check (no posting)"]
+    async fn live_details_and_comments_readonly() {
+        let yt = ZefluxYt::new();
+        let details = yt
+            .fetch_video_details("dQw4w9WgXcQ")
+            .await
+            .expect("fetch_video_details");
+
+        assert_eq!(details.video_id, "dQw4w9WgXcQ");
+        assert!(!details.title.is_empty(), "expected video title");
+        assert!(!details.channel.is_empty(), "expected channel name");
+        assert!(details.channel_id.is_some(), "expected channel_id");
+        assert!(
+            details
+                .channel_avatar_url
+                .as_deref()
+                .is_some_and(|u| u.starts_with("https://")),
+            "expected https channel avatar"
+        );
+        assert!(details.view_count_text.is_some(), "expected view_count_text");
+        assert!(details.like_count_text.is_some(), "expected like_count_text");
+        assert!(
+            details.publish_date_text.is_some(),
+            "expected publish_date_text"
+        );
+        assert!(
+            details.description.contains('\n'),
+            "expected multiline description preserving newlines"
+        );
+        assert!(
+            details.comments_continuation.is_some(),
+            "expected initial comments continuation token"
+        );
+        assert!(
+            details.top_comments_continuation.is_some(),
+            "expected Top comments sort continuation token"
+        );
+        assert!(
+            details.newest_comments_continuation.is_some(),
+            "expected Newest comments sort continuation token"
+        );
+        println!(
+            "Details OK: title='{}', ch='{}', subs={:?}, views={:?}, likes={:?}, date={:?}, desc_len={}, tags={}, comment_count={:?}",
+            details.title,
+            details.channel,
+            details.subscriber_count_text,
+            details.view_count_text,
+            details.like_count_text,
+            details.publish_date_text,
+            details.description.len(),
+            details.tags.len(),
+            details.comment_count_text
+        );
+
+        let page1 = yt
+            .fetch_comments_paged(details.comments_continuation.as_deref().unwrap())
+            .await
+            .expect("fetch_comments_paged page 1");
+        assert!(!page1.items.is_empty(), "expected real top-level comments");
+        assert!(
+            page1.continuation.is_some(),
+            "expected next-page comments continuation"
+        );
+        assert!(
+            page1.total_count_text.is_some(),
+            "expected total comment count from commentsHeaderRenderer"
+        );
+        assert!(
+            page1.sort_top_continuation.is_some() && page1.sort_newest_continuation.is_some(),
+            "expected Top and Newest sort continuations from commentsHeaderRenderer"
+        );
+        println!(
+            "Comments p1 OK: items={}, total={:?}, has_next={}, has_top_sort={}, has_newest_sort={}",
+            page1.items.len(),
+            page1.total_count_text,
+            page1.continuation.is_some(),
+            page1.sort_top_continuation.is_some(),
+            page1.sort_newest_continuation.is_some()
+        );
+
+        let page2 = yt
+            .fetch_comments_paged(page1.continuation.as_deref().unwrap())
+            .await
+            .expect("fetch_comments_paged page 2");
+        assert!(!page2.items.is_empty(), "expected page 2 comments");
+        assert_ne!(
+            page1.items[0].id, page2.items[0].id,
+            "page 2 must advance past page 1"
+        );
+        println!("Comments p2 OK: items={}", page2.items.len());
+
+        // Test Newest sort token
+        let newest = yt
+            .fetch_comments_paged(details.newest_comments_continuation.as_deref().unwrap())
+            .await
+            .expect("fetch_comments_paged newest");
+        assert!(!newest.items.is_empty(), "expected newest comments");
+        println!("Newest sort OK: items={}", newest.items.len());
+
+        // Test replies continuation on the first comment that has replies
+        let with_replies = page1
+            .items
+            .iter()
+            .find(|c| c.replies_continuation.is_some())
+            .expect("expected at least one top comment with replies_continuation");
+        let replies = yt
+            .fetch_comment_replies(with_replies.replies_continuation.as_deref().unwrap())
+            .await
+            .expect("fetch_comment_replies");
+        assert!(!replies.items.is_empty(), "expected parsed reply comments");
+        println!(
+            "Replies OK: parent='{}' (reply_count={}) -> loaded {} replies, has_more={}",
+            with_replies.author,
+            with_replies.reply_count,
+            replies.items.len(),
+            replies.continuation.is_some()
+        );
+
+        // Test HD thumbnail download into a temp file and clean up immediately
+        let tmp_thumb = std::env::temp_dir().join(format!(
+            "zeflux-thumb-test-{}.jpg",
+            uuid::Uuid::new_v4()
+        ));
+        let saved = yt
+            .download_thumbnail_hd("dQw4w9WgXcQ", None, &tmp_thumb)
+            .await
+            .expect("download_thumbnail_hd");
+        let meta = std::fs::metadata(&saved).expect("saved thumbnail metadata");
+        assert!(meta.len() > 5_000, "expected real HD thumbnail > 5KB");
+        let bytes = std::fs::read(&saved).unwrap();
+        assert!(is_valid_image_bytes(&bytes), "expected valid JPEG/PNG/WebP");
+        let _ = std::fs::remove_file(&saved);
+        println!("HD Thumbnail OK: {} bytes downloaded & verified", meta.len());
     }
 }

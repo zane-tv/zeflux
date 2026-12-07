@@ -1,9 +1,9 @@
 use crate::icons::{render_icon, IconKind};
-use crate::state::{ContextMenuOrigin, InspectorTab, ZefluxAppShell};
+use crate::state::{format_views, ContextMenuOrigin, InspectorTab, ZefluxAppShell};
 use crate::text::clean_clamp;
 use crate::tooltip::zeflux_tooltip;
 use gpui::{
-    canvas, div, img, point, prelude::*, px, quad, rgba, size, BorderStyle, Bounds, BoxShadow,
+    canvas, div, img, point, prelude::*, px, quad, rgb, rgba, size, BorderStyle, Bounds, BoxShadow,
     Context, Corners, Edges, ElementInputHandler, FontWeight, Hsla, MouseButton, MouseDownEvent,
     MouseMoveEvent, ObjectFit, Pixels, Render, RenderImage, Rgba, SharedString, Window,
 };
@@ -11,8 +11,8 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
 use zeflux_core::{
-    lerp_palette, model::format_duration, theme::lerp_hsla_via_rgba, EqPreset, PlaybackMode,
-    ZefluxPalette, EQ_BAND_LABELS,
+    lerp_palette, model::format_duration, parse_rich_text, theme::lerp_hsla_via_rgba, CommentSort,
+    EqPreset, PlaybackMode, RichTextSegment, VideoComment, ZefluxPalette, EQ_BAND_LABELS,
 };
 use zeflux_gpu::{
     eq_curve_hit_test, paint_eq_curve_pro, paint_glass_panel_rim, paint_mini_orb_with_phase,
@@ -82,16 +82,19 @@ impl Render for QueueDragGhost {
     }
 }
 
-/// Render the Toggleable 340px Right Inspector with 5 tabs (`Queue`, `Lyrics`, `Chapters`, `EQ`, `Ambient`).
+/// Render the Toggleable 340px Right Inspector with 6-Tab Expandable Vector Bar
+/// (`Info · Queue · Lyrics · Chapters · EQ · Ambient`, #199).
 pub fn render_inspector(
     shell: &ZefluxAppShell,
     palette: &ZefluxPalette,
     cx: &mut Context<ZefluxAppShell>,
 ) -> impl IntoElement {
+    let s = shell.strings();
+    let pal = *palette;
     let active_tab = shell.inspector_tab;
     let anim_w = shell.inspector_width_spring.value.clamp(0.0, 340.0);
     let opacity = (anim_w / 340.0).clamp(0.0, 1.0);
-    let tab_spring = shell.inspector_tab_spring.value.clamp(0.0, 4.0);
+    let tab_spring = shell.inspector_tab_spring.value.clamp(0.0, 5.0);
     let glass_t = shell.glass_t;
     let lighting_aura = shell.active_lighting_aura_rgb();
     let beat_pulse = shell.metrics.beat_pulse;
@@ -147,11 +150,11 @@ pub fn render_inspector(
                 ),
             )
         })
-        // Top Segmented 5-Tab Pill Switcher with 120Hz Liquid Spring Sliding Thumb (#158)
+        // Top 6-Tab Expandable Vector Icon Bar with 120Hz Liquid Spring Sliding Pill (#199)
         .child(
             div()
                 .h(px(52.0))
-                .px(px(12.0))
+                .px(px(10.0))
                 .border_b_1()
                 .border_color(palette.border_hairline)
                 .flex()
@@ -160,35 +163,37 @@ pub fn render_inspector(
                     div()
                         .relative()
                         .w_full()
-                        .h(px(32.0))
-                        .p(px(2.0))
+                        .h(px(34.0))
+                        .p(px(3.0))
                         .rounded_full()
                         .bg(palette.plate)
                         .flex()
                         .flex_row()
                         .items_center()
-                        .gap(px(2.0))
+                        .gap(px(3.0))
                         .child(
                             div().absolute().inset_0().child(
                                 canvas(
                                     |_, _, _| {},
                                     move |bounds, _, window, _| {
-                                        let pad = 2.0_f32;
-                                        let gap = 2.0_f32;
+                                        let pad = 3.0_f32;
+                                        let gap = 3.0_f32;
+                                        let inactive_w = 34.0_f32;
                                         let inner_w =
-                                            (f32::from(bounds.size.width) - pad * 2.0).max(20.0);
-                                        let slot_w = (inner_w - gap * 4.0) / 5.0;
+                                            (f32::from(bounds.size.width) - pad * 2.0).max(60.0);
+                                        let active_w =
+                                            (inner_w - 5.0 * inactive_w - 5.0 * gap).max(56.0);
                                         let thumb_x = f32::from(bounds.origin.x)
                                             + pad
-                                            + tab_spring * (slot_w + gap);
+                                            + tab_spring * (inactive_w + gap);
                                         let thumb_y = f32::from(bounds.origin.y) + 3.0;
                                         let pill = Bounds::new(
                                             point(px(thumb_x), px(thumb_y)),
-                                            size(px(slot_w), px(26.0)),
+                                            size(px(active_w), px(28.0)),
                                         );
                                         window.paint_quad(quad(
                                             pill,
-                                            Corners::all(px(13.0)),
+                                            Corners::all(px(14.0)),
                                             thumb_fill,
                                             Edges::all(px(0.0)),
                                             thumb_fill,
@@ -201,26 +206,49 @@ pub fn render_inspector(
                         )
                         .children(InspectorTab::ALL.into_iter().map(|tab| {
                             let active = tab == active_tab;
-                            div()
+                            let tip_label = tab.label_i18n(&s);
+                            let icon_col = if active {
+                                palette.cta_text
+                            } else {
+                                palette.text_secondary
+                            };
+                            let mut pill = div()
                                 .id(SharedString::from(format!("insp-tab-{}", tab.label())))
-                                .flex_1()
-                                .h(px(26.0))
+                                .h(px(28.0))
                                 .rounded_full()
                                 .flex()
+                                .flex_row()
                                 .items_center()
                                 .justify_center()
                                 .cursor_pointer()
-                                .text_color(if active {
-                                    palette.cta_text
-                                } else {
-                                    palette.text_secondary
-                                })
-                                .text_size(px(11.0))
-                                .font_weight(FontWeight::MEDIUM)
+                                .tooltip(move |_, cx| zeflux_tooltip(tip_label, None, pal, cx))
                                 .on_click(cx.listener(move |shell, _, _, cx| {
                                     shell.select_inspector_tab(tab, cx);
-                                }))
-                                .child(tab.label())
+                                }));
+                            if active {
+                                pill = pill
+                                    .flex_1()
+                                    .min_w_0()
+                                    .px(px(8.0))
+                                    .gap(px(5.0))
+                                    .text_color(palette.cta_text)
+                                    .child(render_icon(tab.icon(), px(14.0), icon_col))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .whitespace_nowrap()
+                                            .overflow_hidden()
+                                            .child(tip_label),
+                                    );
+                            } else {
+                                pill = pill
+                                    .w(px(34.0))
+                                    .flex_none()
+                                    .hover(|st| st.bg(rgba(0xffffff10)))
+                                    .child(render_icon(tab.icon(), px(15.0), icon_col));
+                            }
+                            pill
                         })),
                 ),
         )
@@ -232,6 +260,15 @@ pub fn render_inspector(
                 .flex_1()
                 .min_w_0()
                 .overflow_y_scroll()
+                .on_scroll_wheel(cx.listener(|shell, _, _, cx| {
+                    if shell.inspector_tab == InspectorTab::Info {
+                        let max_y = f32::from(shell.inspector_scroll.max_offset().height);
+                        let scrolled = -f32::from(shell.inspector_scroll.offset().y);
+                        if max_y > 40.0 && scrolled >= max_y - 220.0 {
+                            shell.load_more_comments(cx);
+                        }
+                    }
+                }))
                 .child(
                     div()
                         .w_full()
@@ -242,6 +279,9 @@ pub fn render_inspector(
                         .flex_col()
                         .gap(px(14.0))
                         .child(match active_tab {
+                            InspectorTab::Info => {
+                                render_info_tab(shell, palette, cx).into_any_element()
+                            }
                             InspectorTab::Queue => {
                                 render_queue_tab(shell, palette, cx).into_any_element()
                             }
@@ -260,6 +300,1592 @@ pub fn render_inspector(
                         }),
                 ),
         )
+}
+
+/// Inspector `Info` Tab (#199): 4 editorial blocks (HD Thumbnail & Channel Header,
+/// Smart Description with clickable timestamps/URLs, Stream Telemetry & Tags, Real YouTube Comments).
+fn render_info_tab(
+    shell: &ZefluxAppShell,
+    palette: &ZefluxPalette,
+    cx: &mut Context<ZefluxAppShell>,
+) -> impl IntoElement {
+    let s = shell.strings();
+    let pal = *palette;
+
+    let Some(item) = shell.current_item.clone() else {
+        return div()
+            .w_full()
+            .py(px(36.0))
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(6.0))
+            .child(render_icon(IconKind::InfoCircle, px(22.0), palette.text_tertiary))
+            .child(
+                div()
+                    .text_size(px(13.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(palette.text_secondary)
+                    .child(s.nothing_playing),
+            )
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(palette.text_muted)
+                    .child(s.press_cmd_k),
+            )
+            .into_any_element();
+    };
+
+    let youtube_id = item.source.youtube_id().map(ToString::to_string);
+    let cached_entry = shell.active_video_info().cloned();
+    let details = cached_entry.as_ref().and_then(|e| e.details.clone());
+    let is_loading_details = youtube_id.is_some()
+        && shell.video_info_loading_for.as_deref() == youtube_id.as_deref();
+    let info_err = shell
+        .video_info_error
+        .as_ref()
+        .filter(|(vid, _)| Some(vid.as_str()) == youtube_id.as_deref())
+        .map(|(_, msg)| msg.clone());
+
+    // Block A data: HD thumbnail, full title, stats, clickable channel avatar & subscribe pill
+    let thumb_url = details
+        .as_ref()
+        .and_then(|d| d.thumbnail_hd_url.clone())
+        .or_else(|| ZefluxAppShell::effective_thumbnail_url(&item));
+    let thumb_img = shell
+        .thumbnail_image(thumb_url.as_deref())
+        .or_else(|| {
+            let fallback = ZefluxAppShell::effective_thumbnail_url(&item);
+            shell.thumbnail_image(fallback.as_deref())
+        });
+
+    let full_title = details
+        .as_ref()
+        .map(|d| d.title.clone())
+        .filter(|t| !t.trim().is_empty())
+        .unwrap_or_else(|| item.title.clone());
+
+    let mut stat_parts: Vec<String> = Vec::new();
+    if let Some(ref v) = details
+        .as_ref()
+        .and_then(|d| d.view_count_text.clone())
+        .filter(|t| !t.trim().is_empty())
+    {
+        stat_parts.push(v.clone());
+    } else if let Some(v) = item.view_count {
+        stat_parts.push(format!("{} views", format_views(v)));
+    }
+    if let Some(ref pub_d) = details
+        .as_ref()
+        .and_then(|d| d.publish_date_text.clone())
+        .or_else(|| item.published_text.clone())
+        .filter(|t| !t.trim().is_empty())
+    {
+        stat_parts.push(pub_d.clone());
+    }
+    if let Some(ref likes) = details
+        .as_ref()
+        .and_then(|d| d.like_count_text.clone())
+        .filter(|t| !t.trim().is_empty())
+    {
+        stat_parts.push(format!("♥ {likes}"));
+    }
+    let stats_line = stat_parts.join(" · ");
+
+    let ch_name = details
+        .as_ref()
+        .map(|d| d.channel.clone())
+        .filter(|c| !c.trim().is_empty())
+        .unwrap_or_else(|| item.channel.clone());
+    let ch_subs = details
+        .as_ref()
+        .and_then(|d| d.subscriber_count_text.clone())
+        .filter(|t| !t.trim().is_empty());
+    let ch_avatar_url = details
+        .as_ref()
+        .and_then(|d| ZefluxAppShell::normalize_https_url(d.channel_avatar_url.as_deref()))
+        .or_else(|| shell.channel_avatar_for_item(&item));
+    let ch_avatar_img = shell.thumbnail_avatar(ch_avatar_url.as_deref());
+    let ch_initial = ch_name
+        .chars()
+        .next()
+        .unwrap_or('·')
+        .to_uppercase()
+        .to_string();
+    let is_subbed = shell.is_item_channel_subscribed(&item);
+    let item_for_sub = item.clone();
+
+    // Block B data: Smart Description
+    let desc_text = details
+        .as_ref()
+        .map(|d| d.description.clone())
+        .unwrap_or_default();
+    let desc_is_long = desc_text.lines().count() > 4 || desc_text.chars().count() > 220;
+    let desc_display = if !shell.description_expanded && desc_is_long {
+        truncate_description_preview(&desc_text, 4, 220)
+    } else {
+        desc_text.clone()
+    };
+
+    // Block C data: Real Active Stream Telemetry + Share Actions + Clickable Tags
+    let video_telemetry = if let Some(ref vs) = shell.active_video_stream {
+        let codec = vs
+            .codec
+            .split('.')
+            .next()
+            .unwrap_or(&vs.codec)
+            .to_ascii_uppercase();
+        let res = match (vs.width, vs.height) {
+            (Some(w), Some(h)) => format!("{w}×{h}"),
+            (_, Some(h)) => format!("{h}p"),
+            _ => vs.badge_label(),
+        };
+        let fps = vs
+            .fps
+            .filter(|&f| f > 1.0)
+            .map(|f| format!(" · {}fps", f.round() as u32))
+            .unwrap_or_default();
+        if codec.is_empty() {
+            format!("{res}{fps}")
+        } else {
+            format!("{codec} · {res}{fps}")
+        }
+    } else if shell.playing_offline_file {
+        if shell.snapshot.has_video {
+            "Local Video".to_string()
+        } else {
+            "Local Audio".to_string()
+        }
+    } else if shell.playback_mode == PlaybackMode::AudioStudio {
+        "Audio Studio".to_string()
+    } else {
+        "—".to_string()
+    };
+
+    let audio_telemetry = if let Some(ref a) = shell.active_audio_stream {
+        let codec = a
+            .codec
+            .split('.')
+            .next()
+            .unwrap_or(&a.codec)
+            .to_ascii_uppercase();
+        let kbps = a
+            .bitrate_kbps
+            .filter(|&k| k > 0)
+            .map(|k| format!(" · {k} kbps"))
+            .unwrap_or_default();
+        if codec.is_empty() {
+            a.badge_label()
+        } else {
+            format!("{codec}{kbps}")
+        }
+    } else if shell.playing_offline_file {
+        item.source
+            .local_path()
+            .and_then(|p| p.extension().and_then(|e| e.to_str()))
+            .map(|e| e.to_ascii_uppercase())
+            .unwrap_or_else(|| "PCM".to_string())
+    } else {
+        "—".to_string()
+    };
+
+    let dev_sr_khz = shell.services.media.sample_rate() as f32 / 1000.0;
+    let output_telemetry = format!("{dev_sr_khz:.1} kHz · 1:1");
+    let loudness_telemetry = if shell.snapshot.dsp.lufs_normalize {
+        format!("{:.1} LUFS", shell.snapshot.dsp.target_lufs)
+    } else if shell.metrics.rms > 0.0005 {
+        let dbfs = 20.0 * shell.metrics.rms.log10();
+        format!("{dbfs:.1} dBFS")
+    } else {
+        "Direct".to_string()
+    };
+
+    let cur_pos_sec = shell.snapshot.position_sec.max(0.0);
+    let cur_pos_label = format!("{} {}", s.copy_at, format_duration(cur_pos_sec));
+    let tags: Vec<String> = details
+        .as_ref()
+        .map(|d| d.tags.iter().take(12).cloned().collect())
+        .unwrap_or_default();
+
+    // Block D data: Real YouTube Comments
+    let active_sort = shell.comment_sort;
+    let total_comments_header = cached_entry
+        .as_ref()
+        .and_then(|e| e.total_count_text.clone())
+        .or_else(|| details.as_ref().and_then(|d| d.comment_count_text.clone()))
+        .unwrap_or_else(|| s.comments_label.to_string());
+    let comments: Vec<VideoComment> = cached_entry
+        .as_ref()
+        .map(|e| e.comments_for(active_sort).to_vec())
+        .unwrap_or_default();
+    let has_more_comments = cached_entry
+        .as_ref()
+        .and_then(|e| e.next_continuation_for(active_sort))
+        .is_some();
+    let can_post_comment = youtube_id.is_some()
+        && shell.active_account.is_some()
+        && !shell.incognito_mode
+        && cached_entry
+            .as_ref()
+            .and_then(|e| e.effective_create_comment_params())
+            .is_some();
+
+    let focus_ime = shell.comment_input_focus.clone();
+    let entity = cx.entity();
+    let caret_alpha = shell.caret_opacity();
+    let comment_text_empty = shell.comment_input_text.is_empty();
+    let comment_text_trimmed_empty = shell.comment_input_text.trim().is_empty();
+    let comment_input_display = if comment_text_empty {
+        s.comment_placeholder.to_string()
+    } else {
+        shell.comment_input_text.clone()
+    };
+    let comment_posting = shell.comment_posting;
+    let comment_active = shell.comment_input_active;
+
+    div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(px(14.0))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|shell, _, window, cx| {
+                if shell.comment_input_active {
+                    shell.blur_comment_input(window, cx);
+                }
+            }),
+        )
+        // =====================================================================
+        // BLOCK A — Full-Bleed 16:9 HD Thumbnail + Title, Stats & Channel Header
+        // =====================================================================
+        .child(
+            div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                // 16:9 HD Thumbnail Card with floating glass Save Thumbnail HD button
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(174.0))
+                        .rounded(px(14.0))
+                        .overflow_hidden()
+                        .bg(palette.plate)
+                        .border_1()
+                        .border_color(palette.border_hairline)
+                        .relative()
+                        .when_some(thumb_img, |box_el, image| {
+                            box_el.child(
+                                img(image)
+                                    .absolute()
+                                    .inset_0()
+                                    .size_full()
+                                    .rounded(px(14.0))
+                                    .object_fit(ObjectFit::Cover),
+                            )
+                        })
+                        .when(youtube_id.is_some(), |box_el| {
+                            box_el.child(
+                                div()
+                                    .id("info-save-thumb-hd")
+                                    .absolute()
+                                    .bottom(px(8.0))
+                                    .right(px(8.0))
+                                    .w(px(30.0))
+                                    .h(px(30.0))
+                                    .rounded_full()
+                                    .bg(rgba(0x0b0a09cc))
+                                    .border_1()
+                                    .border_color(rgba(0xffffff38))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(|st| st.bg(rgba(0x0b0a09ee)))
+                                    .tooltip(move |_, cx| {
+                                        zeflux_tooltip(s.save_thumbnail_hd, None, pal, cx)
+                                    })
+                                    .on_click(cx.listener(|shell, _, _, cx| {
+                                        cx.stop_propagation();
+                                        shell.save_hd_thumbnail(cx);
+                                    }))
+                                    .child(render_icon(
+                                        IconKind::Download,
+                                        px(14.0),
+                                        rgba(0xfdfcfcff).into(),
+                                    )),
+                            )
+                        }),
+                )
+                // Full Video Title
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .text_size(px(14.5))
+                        .line_height(px(20.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette.text_primary)
+                        .child(full_title),
+                )
+                // Quiet Stats Line (`views · date · ♥ likes`)
+                .when(!stats_line.is_empty(), |col| {
+                    col.child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .text_size(px(11.5))
+                            .text_color(palette.text_muted)
+                            .child(stats_line),
+                    )
+                })
+                // Channel Row: Clickable 32×32 Circular Avatar + Name/Subs + Subscribe Toggle
+                .when(!ch_name.trim().is_empty(), |col| {
+                    let sub_label = if is_subbed { s.subscribed } else { s.subscribe };
+                    col.child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .pt(px(2.0))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .id("info-channel-link")
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(9.0))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|shell, _, _, cx| {
+                                        shell.open_channel_from_active_info(cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .w(px(32.0))
+                                            .h(px(32.0))
+                                            .flex_none()
+                                            .rounded_full()
+                                            .overflow_hidden()
+                                            .bg(palette.plate)
+                                            .border_1()
+                                            .border_color(palette.border_hairline)
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(if let Some(av) = ch_avatar_img {
+                                                img(av)
+                                                    .size_full()
+                                                    .rounded_full()
+                                                    .object_fit(ObjectFit::Contain)
+                                                    .into_any_element()
+                                            } else {
+                                                div()
+                                                    .text_size(px(12.0))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(palette.text_secondary)
+                                                    .child(ch_initial)
+                                                    .into_any_element()
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(1.0))
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .min_w_0()
+                                                    .line_clamp(1)
+                                                    .text_size(px(12.5))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(palette.text_primary)
+                                                    .child(clean_clamp(&ch_name, 30)),
+                                            )
+                                            .when_some(ch_subs, |c, subs| {
+                                                c.child(
+                                                    div()
+                                                        .w_full()
+                                                        .min_w_0()
+                                                        .line_clamp(1)
+                                                        .text_size(px(10.5))
+                                                        .text_color(palette.text_muted)
+                                                        .child(subs),
+                                                )
+                                            }),
+                                    ),
+                            )
+                            .when(youtube_id.is_some(), |row| {
+                                row.child(
+                                    div()
+                                        .id("info-sub-toggle")
+                                        .h(px(28.0))
+                                        .px(px(11.0))
+                                        .flex_none()
+                                        .rounded_full()
+                                        .bg(if is_subbed {
+                                            palette.plate
+                                        } else {
+                                            palette.cta_fill
+                                        })
+                                        .border_1()
+                                        .border_color(if is_subbed {
+                                            palette.border_strong
+                                        } else {
+                                            palette.cta_fill
+                                        })
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(if is_subbed {
+                                            palette.text_primary
+                                        } else {
+                                            palette.cta_text
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .whitespace_nowrap()
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |shell, _, _, cx| {
+                                            shell.toggle_subscription_for_item(&item_for_sub, cx);
+                                        }))
+                                        .child(sub_label),
+                                )
+                            }),
+                    )
+                }),
+        )
+        // Error banner with Retry (only if YouTube details fetch failed)
+        .when_some(info_err, |col, err| {
+            col.child(
+                div()
+                    .w_full()
+                    .p(px(10.0))
+                    .rounded(px(12.0))
+                    .bg(palette.plate)
+                    .border_1()
+                    .border_color(palette.border_hairline)
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(11.0))
+                            .text_color(palette.text_muted)
+                            .child(clean_clamp(&err, 80)),
+                    )
+                    .child(
+                        div()
+                            .id("info-retry-btn")
+                            .px(px(9.0))
+                            .py(px(3.0))
+                            .rounded_full()
+                            .bg(palette.cta_fill)
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(palette.cta_text)
+                            .cursor_pointer()
+                            .on_click(cx.listener(|shell, _, _, cx| {
+                                shell.retry_video_info(cx);
+                            }))
+                            .child(s.retry),
+                    ),
+            )
+        })
+        // =====================================================================
+        // BLOCK B — Smart Collapsible Description (Timestamps + Clickable URLs)
+        // =====================================================================
+        .when(youtube_id.is_some(), |col| {
+            col.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .p(px(11.0))
+                    .rounded(px(14.0))
+                    .bg(palette.plate)
+                    .border_1()
+                    .border_color(palette.border_hairline)
+                    .flex()
+                    .flex_col()
+                    .gap(px(7.0))
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(palette.text_tertiary)
+                            .child(s.description_label.to_uppercase()),
+                    )
+                    .child(if is_loading_details && desc_text.is_empty() {
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(palette.text_muted)
+                            .child(s.loading_details)
+                            .into_any_element()
+                    } else if desc_text.trim().is_empty() {
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(palette.text_muted)
+                            .child(s.no_description)
+                            .into_any_element()
+                    } else {
+                        render_rich_text_body(&desc_display, "desc", palette, cx).into_any_element()
+                    })
+                    .when(desc_is_long, |card| {
+                        let expanded = shell.description_expanded;
+                        card.child(
+                            div()
+                                .id("info-desc-toggle")
+                                .pt(px(2.0))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(4.0))
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(palette.text_primary)
+                                .cursor_pointer()
+                                .on_click(cx.listener(|shell, _, _, cx| {
+                                    shell.description_expanded = !shell.description_expanded;
+                                    cx.notify();
+                                }))
+                                .child(if expanded { s.show_less } else { s.show_more })
+                                .child(render_icon(
+                                    if expanded {
+                                        IconKind::ChevronUp
+                                    } else {
+                                        IconKind::ChevronDown
+                                    },
+                                    px(12.0),
+                                    palette.text_secondary,
+                                )),
+                        )
+                    }),
+            )
+        })
+        // =====================================================================
+        // BLOCK C — Compact Stream Telemetry (Geist Mono), Share Links & Tags
+        // =====================================================================
+        .child(
+            div()
+                .w_full()
+                .min_w_0()
+                .p(px(11.0))
+                .rounded(px(14.0))
+                .bg(palette.plate)
+                .border_1()
+                .border_color(palette.border_hairline)
+                .flex()
+                .flex_col()
+                .gap(px(9.0))
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(palette.text_tertiary)
+                        .child(s.telemetry_label.to_uppercase()),
+                )
+                // 2×2 Monospace Telemetry Grid
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_row()
+                                .gap(px(6.0))
+                                .child(render_telemetry_cell(s.video, &video_telemetry, palette))
+                                .child(render_telemetry_cell(s.audio, &audio_telemetry, palette)),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_row()
+                                .gap(px(6.0))
+                                .child(render_telemetry_cell(
+                                    s.output_rate,
+                                    &output_telemetry,
+                                    palette,
+                                ))
+                                .child(render_telemetry_cell(
+                                    s.loudness_label,
+                                    &loudness_telemetry,
+                                    palette,
+                                )),
+                        ),
+                )
+                // Copy Link & Copy at MM:SS Quick Pills
+                .when(youtube_id.is_some(), |card| {
+                    card.child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .id("info-copy-link")
+                                    .h(px(26.0))
+                                    .px(px(10.0))
+                                    .rounded_full()
+                                    .bg(palette.canvas)
+                                    .border_1()
+                                    .border_color(palette.border_hairline)
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(palette.text_primary)
+                                    .cursor_pointer()
+                                    .hover(|st| st.border_color(palette.border_strong))
+                                    .on_click(cx.listener(|shell, _, _, cx| {
+                                        shell.copy_short_youtube_link(None, cx);
+                                    }))
+                                    .child(render_icon(
+                                        IconKind::Link,
+                                        px(12.0),
+                                        palette.text_secondary,
+                                    ))
+                                    .child(s.copy_link),
+                            )
+                            .child(
+                                div()
+                                    .id("info-copy-link-ts")
+                                    .h(px(26.0))
+                                    .px(px(10.0))
+                                    .rounded_full()
+                                    .bg(palette.canvas)
+                                    .border_1()
+                                    .border_color(palette.border_hairline)
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .text_size(px(11.0))
+                                    .font_family("Geist Mono")
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(palette.text_primary)
+                                    .cursor_pointer()
+                                    .hover(|st| st.border_color(palette.border_strong))
+                                    .on_click(cx.listener(move |shell, _, _, cx| {
+                                        shell.copy_short_youtube_link(Some(cur_pos_sec), cx);
+                                    }))
+                                    .child(render_icon(
+                                        IconKind::Timestamp,
+                                        px(12.0),
+                                        rgb(0xff4704).into(),
+                                    ))
+                                    .child(cur_pos_label),
+                            ),
+                    )
+                })
+                // Clickable Tag Pills (clicking searches that tag inside Zeflux)
+                .when(!tags.is_empty(), |card| {
+                    card.child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .gap(px(5.0))
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(palette.text_tertiary)
+                                    .child(s.tags_label.to_uppercase()),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .gap(px(5.0))
+                                    .children(tags.into_iter().enumerate().map(|(ti, tag)| {
+                                        let label = format!("#{}", clean_clamp(&tag, 22));
+                                        div()
+                                            .id(SharedString::from(format!("info-tag-{ti}")))
+                                            .px(px(8.0))
+                                            .py(px(3.0))
+                                            .rounded_full()
+                                            .bg(palette.canvas)
+                                            .border_1()
+                                            .border_color(palette.border_hairline)
+                                            .text_size(px(10.5))
+                                            .text_color(palette.text_secondary)
+                                            .cursor_pointer()
+                                            .hover(|st| {
+                                                st.border_color(palette.border_strong)
+                                                    .text_color(palette.text_primary)
+                                            })
+                                            .on_click(cx.listener(
+                                                move |shell, _, window, cx| {
+                                                    shell.search_tag(tag.clone(), window, cx);
+                                                },
+                                            ))
+                                            .child(label)
+                                    })),
+                            ),
+                    )
+                }),
+        )
+        // =====================================================================
+        // BLOCK D — Real YouTube Comments (Sort, Inline IME Composer, Replies)
+        // =====================================================================
+        .child(
+            div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                // Comments Header + Top/Newest Switch
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .line_clamp(1)
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(palette.text_primary)
+                                .child(total_comments_header),
+                        )
+                        .when(youtube_id.is_some(), |hdr| {
+                            hdr.child(
+                                div()
+                                    .flex_none()
+                                    .p(px(2.0))
+                                    .rounded_full()
+                                    .bg(palette.plate)
+                                    .border_1()
+                                    .border_color(palette.border_hairline)
+                                    .flex()
+                                    .flex_row()
+                                    .gap(px(2.0))
+                                    .children([
+                                        (CommentSort::Top, s.sort_top),
+                                        (CommentSort::Newest, s.sort_newest),
+                                    ]
+                                    .into_iter()
+                                    .map(|(sort, lbl)| {
+                                        let active = active_sort == sort;
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "info-sort-{}",
+                                                sort.label()
+                                            )))
+                                            .h(px(22.0))
+                                            .px(px(8.0))
+                                            .rounded_full()
+                                            .bg(if active {
+                                                palette.cta_fill
+                                            } else {
+                                                rgba(0x00000000).into()
+                                            })
+                                            .text_size(px(10.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(if active {
+                                                palette.cta_text
+                                            } else {
+                                                palette.text_secondary
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .whitespace_nowrap()
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |shell, _, _, cx| {
+                                                shell.set_comment_sort(sort, cx);
+                                            }))
+                                            .child(lbl)
+                                    })),
+                            )
+                        }),
+                )
+                // Inline Authenticated Comment Composer (Vietnamese Telex/VNI IME) OR Subtle Hint
+                .child(if youtube_id.is_none() {
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(palette.text_muted)
+                        .child(s.local_file_no_comments)
+                        .into_any_element()
+                } else if can_post_comment {
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .id("info-comment-composer")
+                                .track_focus(&shell.comment_input_focus)
+                                .flex_1()
+                                .min_w_0()
+                                .min_h(px(32.0))
+                                .px(px(11.0))
+                                .py(px(6.0))
+                                .rounded(px(16.0))
+                                .bg(palette.canvas)
+                                .border_1()
+                                .border_color(if comment_active {
+                                    palette.text_primary
+                                } else {
+                                    palette.border_hairline
+                                })
+                                .relative()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .cursor_text()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|shell, _, window, cx| {
+                                        cx.stop_propagation();
+                                        shell.focus_comment_input(window, cx);
+                                    }),
+                                )
+                                .child(
+                                    div().absolute().inset_0().child(
+                                        canvas(
+                                            |_, _, _| {},
+                                            move |bounds, _, window, cx| {
+                                                window.handle_input(
+                                                    &focus_ime,
+                                                    ElementInputHandler::new(
+                                                        bounds,
+                                                        entity.clone(),
+                                                    ),
+                                                    cx,
+                                                );
+                                            },
+                                        )
+                                        .size_full(),
+                                    ),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(px(11.5))
+                                        .line_height(px(16.0))
+                                        .text_color(if comment_text_empty {
+                                            palette.text_muted
+                                        } else {
+                                            palette.text_primary
+                                        })
+                                        .child(comment_input_display),
+                                )
+                                .when(comment_active, |input| {
+                                    input.child(
+                                        div()
+                                            .w(px(1.5))
+                                            .h(px(13.0))
+                                            .ml(px(1.0))
+                                            .flex_none()
+                                            .bg(palette.text_primary)
+                                            .opacity(caret_alpha),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .id("info-comment-post")
+                                .h(px(32.0))
+                                .px(px(11.0))
+                                .flex_none()
+                                .rounded_full()
+                                .bg(if comment_text_trimmed_empty || comment_posting {
+                                    palette.plate
+                                } else {
+                                    palette.cta_fill
+                                })
+                                .text_color(if comment_text_trimmed_empty || comment_posting {
+                                    palette.text_muted
+                                } else {
+                                    palette.cta_text
+                                })
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(4.0))
+                                .when(!comment_text_trimmed_empty && !comment_posting, |btn| {
+                                    btn.cursor_pointer().on_click(cx.listener(
+                                        |shell, _, window, cx| {
+                                            cx.stop_propagation();
+                                            shell.submit_comment(window, cx);
+                                        },
+                                    ))
+                                })
+                                .child(render_icon(
+                                    IconKind::Send,
+                                    px(11.5),
+                                    if comment_text_trimmed_empty || comment_posting {
+                                        palette.text_muted
+                                    } else {
+                                        palette.cta_text
+                                    },
+                                ))
+                                .child(if comment_posting {
+                                    s.posting_comment
+                                } else {
+                                    s.post_comment
+                                }),
+                        )
+                        .into_any_element()
+                } else if shell.incognito_mode {
+                    div()
+                        .px(px(10.0))
+                        .py(px(7.0))
+                        .rounded(px(10.0))
+                        .bg(palette.plate)
+                        .text_size(px(11.0))
+                        .text_color(palette.text_muted)
+                        .child(s.incognito_comment_disabled)
+                        .into_any_element()
+                } else if shell.active_account.is_none() {
+                    div()
+                        .id("info-signin-comment-hint")
+                        .px(px(10.0))
+                        .py(px(7.0))
+                        .rounded(px(10.0))
+                        .bg(palette.plate)
+                        .text_size(px(11.0))
+                        .text_color(palette.text_muted)
+                        .cursor_pointer()
+                        .hover(|st| st.text_color(palette.text_primary))
+                        .on_click(cx.listener(|shell, _, _, cx| {
+                            shell.open_sign_in_modal(cx);
+                        }))
+                        .child(s.sign_in_to_comment)
+                        .into_any_element()
+                } else {
+                    div().into_any_element()
+                })
+                // Comments Loading / Error / Empty / List
+                .when(youtube_id.is_some(), |col| {
+                    if shell.comments_loading && comments.is_empty() {
+                        col.child(
+                            div()
+                                .py(px(12.0))
+                                .text_size(px(11.5))
+                                .text_color(palette.text_muted)
+                                .child(s.loading_comments),
+                        )
+                    } else if let Some(ref cerr) = shell.comments_error {
+                        col.child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(palette.text_muted)
+                                .child(clean_clamp(cerr, 90)),
+                        )
+                    } else if comments.is_empty() && !is_loading_details {
+                        col.child(
+                            div()
+                                .py(px(10.0))
+                                .text_size(px(11.5))
+                                .text_color(palette.text_muted)
+                                .child(s.no_comments_yet),
+                        )
+                    } else {
+                        col.children(comments.into_iter().enumerate().map(|(idx, comment)| {
+                            render_comment_card(shell, &comment, idx, palette, cx)
+                        }))
+                        .when(has_more_comments || shell.comments_loading_more, |c| {
+                            let loading_more = shell.comments_loading_more;
+                            c.child(
+                                div()
+                                    .w_full()
+                                    .pt(px(4.0))
+                                    .flex()
+                                    .justify_center()
+                                    .child(
+                                        div()
+                                            .id("info-comments-load-more")
+                                            .h(px(28.0))
+                                            .px(px(14.0))
+                                            .rounded_full()
+                                            .bg(palette.plate)
+                                            .border_1()
+                                            .border_color(palette.border_hairline)
+                                            .text_size(px(11.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(palette.text_secondary)
+                                            .flex()
+                                            .items_center()
+                                            .when(!loading_more, |b| {
+                                                b.cursor_pointer()
+                                                    .hover(|st| {
+                                                        st.border_color(palette.border_strong)
+                                                            .text_color(palette.text_primary)
+                                                    })
+                                                    .on_click(cx.listener(|shell, _, _, cx| {
+                                                        shell.load_more_comments(cx);
+                                                    }))
+                                            })
+                                            .child(if loading_more {
+                                                s.loading_more
+                                            } else {
+                                                s.load_more
+                                            }),
+                                    ),
+                            )
+                        })
+                    }
+                }),
+        )
+        .into_any_element()
+}
+
+fn render_telemetry_cell(label: &str, value: &str, palette: &ZefluxPalette) -> impl IntoElement {
+    div()
+        .flex_1()
+        .min_w_0()
+        .px(px(8.0))
+        .py(px(6.0))
+        .rounded(px(9.0))
+        .bg(palette.canvas)
+        .border_1()
+        .border_color(palette.border_hairline)
+        .flex()
+        .flex_col()
+        .gap(px(2.0))
+        .child(
+            div()
+                .text_size(px(9.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(palette.text_tertiary)
+                .child(label.to_string()),
+        )
+        .child(
+            div()
+                .w_full()
+                .min_w_0()
+                .line_clamp(1)
+                .text_size(px(11.0))
+                .font_family("Geist Mono")
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(palette.text_primary)
+                .child(value.to_string()),
+        )
+}
+
+fn truncate_description_preview(text: &str, max_lines: usize, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut chars_used = 0usize;
+    for (idx, line) in text.lines().enumerate() {
+        if idx >= max_lines {
+            break;
+        }
+        if idx > 0 {
+            out.push('\n');
+            chars_used += 1;
+        }
+        for ch in line.chars() {
+            if chars_used >= max_chars {
+                out.push('…');
+                return out;
+            }
+            out.push(ch);
+            chars_used += 1;
+        }
+    }
+    if text.len() > out.len() && !out.ends_with('…') {
+        out.push('…');
+    }
+    out
+}
+
+/// Render parsed rich text (`zeflux_core::parse_rich_text`) with clickable Ember `#ff4704`
+/// `Geist Mono` timestamps (seek active track) and safe clickable `http(s)://` URLs (#199).
+fn render_rich_text_body(
+    input: &str,
+    id_prefix: &str,
+    palette: &ZefluxPalette,
+    cx: &mut Context<ZefluxAppShell>,
+) -> impl IntoElement {
+    let pal = *palette;
+    let lines: Vec<&str> = input.split('\n').collect();
+    div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(px(3.0))
+        .children(lines.into_iter().enumerate().map(|(li, line)| {
+            if line.trim().is_empty() {
+                return div().h(px(4.0)).into_any_element();
+            }
+            let segments = parse_rich_text(line);
+            let has_interactive = segments
+                .iter()
+                .any(|seg| !matches!(seg, RichTextSegment::Text(_)));
+            if !has_interactive {
+                return div()
+                    .w_full()
+                    .min_w_0()
+                    .text_size(px(12.0))
+                    .line_height(px(17.5))
+                    .text_color(palette.text_secondary)
+                    .child(line.to_string())
+                    .into_any_element();
+            }
+            div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap_x(px(3.0))
+                .gap_y(px(2.0))
+                .children(segments.into_iter().enumerate().flat_map(|(si, seg)| {
+                    match seg {
+                        RichTextSegment::Text(txt) => {
+                            let mut chunks: Vec<gpui::AnyElement> = Vec::new();
+                            for word in txt.split_whitespace() {
+                                chunks.push(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .line_height(px(17.5))
+                                        .text_color(palette.text_secondary)
+                                        .child(word.to_string())
+                                        .into_any_element(),
+                                );
+                            }
+                            chunks
+                        }
+                        RichTextSegment::Timestamp { label, seconds } => {
+                            vec![div()
+                                .id(SharedString::from(format!("{id_prefix}-ts-{li}-{si}")))
+                                .px(px(4.0))
+                                .py(px(1.0))
+                                .rounded(px(5.0))
+                                .bg(rgba(0xff47041a))
+                                .hover(|st| st.bg(rgba(0xff470430)))
+                                .text_size(px(11.0))
+                                .font_family("Geist Mono")
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(0xff4704))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |shell, _, _, cx| {
+                                    cx.stop_propagation();
+                                    shell.seek_to(seconds, cx);
+                                }))
+                                .child(label)
+                                .into_any_element()]
+                        }
+                        RichTextSegment::Url(url) => {
+                            let display = url
+                                .strip_prefix("https://")
+                                .or_else(|| url.strip_prefix("http://"))
+                                .unwrap_or(&url);
+                            let short = clean_clamp(display, 34);
+                            let tip_url = clean_clamp(&url, 72);
+                            vec![div()
+                                .id(SharedString::from(format!("{id_prefix}-url-{li}-{si}")))
+                                .text_size(px(11.5))
+                                .line_height(px(17.0))
+                                .text_color(palette.text_primary)
+                                .underline()
+                                .cursor_pointer()
+                                .tooltip(move |_, cx| {
+                                    zeflux_tooltip(tip_url.clone(), None, pal, cx)
+                                })
+                                .on_click(cx.listener(move |shell, _, _, cx| {
+                                    cx.stop_propagation();
+                                    let _ = shell.open_external_url(&url);
+                                }))
+                                .child(short)
+                                .into_any_element()]
+                        }
+                    }
+                }))
+                .into_any_element()
+        }))
+}
+
+fn render_comment_card(
+    shell: &ZefluxAppShell,
+    comment: &VideoComment,
+    idx: usize,
+    palette: &ZefluxPalette,
+    cx: &mut Context<ZefluxAppShell>,
+) -> impl IntoElement {
+    let s = shell.strings();
+    let av_url = ZefluxAppShell::normalize_https_url(comment.author_avatar_url.as_deref());
+    let av_img = shell.thumbnail_avatar(av_url.as_deref());
+    let initial = comment
+        .author
+        .trim_start_matches('@')
+        .chars()
+        .next()
+        .unwrap_or('·')
+        .to_uppercase()
+        .to_string();
+    let comment_id = comment.id.clone();
+    let expanded = shell.expanded_reply_ids.contains(&comment.id);
+    let loading_replies = shell.loading_reply_ids.contains(&comment.id);
+    let has_replies_control = comment.reply_count > 0
+        || !comment.replies.is_empty()
+        || comment.replies_continuation.is_some();
+    let reply_toggle_label = if expanded {
+        s.hide_replies.to_string()
+    } else if comment.reply_count > 0 {
+        format!("{} {}", comment.reply_count, s.view_replies)
+    } else {
+        s.view_replies.to_string()
+    };
+    let cid_toggle = comment_id.clone();
+    let cid_more = comment_id.clone();
+    let replies = comment.replies.clone();
+    let has_more_replies = comment.replies_continuation.is_some();
+
+    div()
+        .w_full()
+        .min_w_0()
+        .p(px(10.0))
+        .rounded(px(12.0))
+        .bg(palette.plate)
+        .border_1()
+        .border_color(palette.border_hairline)
+        .flex()
+        .flex_col()
+        .gap(px(6.0))
+        // Author Row + Badges + Body
+        .child(
+            div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_row()
+                .items_start()
+                .gap(px(9.0))
+                // 28×28 Circular Author Avatar
+                .child(
+                    div()
+                        .w(px(28.0))
+                        .h(px(28.0))
+                        .flex_none()
+                        .rounded_full()
+                        .overflow_hidden()
+                        .bg(palette.canvas)
+                        .border_1()
+                        .border_color(palette.border_hairline)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(if let Some(img_h) = av_img {
+                            img(img_h)
+                                .size_full()
+                                .rounded_full()
+                                .object_fit(ObjectFit::Contain)
+                                .into_any_element()
+                        } else {
+                            div()
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(palette.text_secondary)
+                                .child(initial)
+                                .into_any_element()
+                        }),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        // Author + Creator/Pinned Badges + Published Time
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .flex()
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(5.0))
+                                .child(
+                                    div()
+                                        .px(if comment.is_channel_owner {
+                                            px(6.0)
+                                        } else {
+                                            px(0.0)
+                                        })
+                                        .py(if comment.is_channel_owner {
+                                            px(1.0)
+                                        } else {
+                                            px(0.0)
+                                        })
+                                        .rounded_full()
+                                        .bg(if comment.is_channel_owner {
+                                            palette.cta_fill
+                                        } else {
+                                            rgba(0x00000000).into()
+                                        })
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(if comment.is_channel_owner {
+                                            palette.cta_text
+                                        } else {
+                                            palette.text_primary
+                                        })
+                                        .child(clean_clamp(&comment.author, 24)),
+                                )
+                                .when(comment.is_pinned, |row| {
+                                    row.child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(2.0))
+                                            .text_size(px(10.0))
+                                            .text_color(palette.text_tertiary)
+                                            .child(render_icon(
+                                                IconKind::Pin,
+                                                px(10.0),
+                                                palette.text_tertiary,
+                                            ))
+                                            .child(s.pinned_badge),
+                                    )
+                                })
+                                .when(!comment.published_text.is_empty(), |row| {
+                                    row.child(
+                                        div()
+                                            .text_size(px(10.0))
+                                            .text_color(palette.text_tertiary)
+                                            .child(comment.published_text.clone()),
+                                    )
+                                }),
+                        )
+                        // Rich Comment Body (clickable timestamps seek active track!)
+                        .child(render_rich_text_body(
+                            &comment.text,
+                            &format!("c{idx}"),
+                            palette,
+                            cx,
+                        ))
+                        // Footer: Likes + Hearted + Expandable Replies Toggle
+                        .child(
+                            div()
+                                .pt(px(2.0))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(10.0))
+                                .when(!comment.like_count_text.is_empty(), |row| {
+                                    row.child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(3.0))
+                                            .text_size(px(10.5))
+                                            .text_color(palette.text_tertiary)
+                                            .child(render_icon(
+                                                IconKind::ThumbUp,
+                                                px(11.0),
+                                                palette.text_tertiary,
+                                            ))
+                                            .child(comment.like_count_text.clone()),
+                                    )
+                                })
+                                .when(comment.is_hearted, |row| {
+                                    row.child(render_icon(
+                                        IconKind::HeartFilled,
+                                        px(11.0),
+                                        rgb(0xff4704).into(),
+                                    ))
+                                })
+                                .when(has_replies_control, |row| {
+                                    row.child(
+                                        div()
+                                            .id(SharedString::from(format!("c-rep-btn-{idx}")))
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(3.0))
+                                            .text_size(px(10.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(palette.text_primary)
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |shell, _, _, cx| {
+                                                cx.stop_propagation();
+                                                shell.toggle_comment_replies(
+                                                    cid_toggle.clone(),
+                                                    cx,
+                                                );
+                                            }))
+                                            .child(reply_toggle_label)
+                                            .child(render_icon(
+                                                if expanded {
+                                                    IconKind::ChevronUp
+                                                } else {
+                                                    IconKind::ChevronDown
+                                                },
+                                                px(11.0),
+                                                palette.text_secondary,
+                                            )),
+                                    )
+                                }),
+                        ),
+                ),
+        )
+        // Expanded Nested Replies
+        .when(expanded, |card| {
+            card.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .pl(px(28.0))
+                    .pt(px(4.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .children(replies.into_iter().enumerate().map(|(ri, rep)| {
+                        let r_av =
+                            ZefluxAppShell::normalize_https_url(rep.author_avatar_url.as_deref());
+                        let r_img = shell.thumbnail_avatar(r_av.as_deref());
+                        let r_init = rep
+                            .author
+                            .trim_start_matches('@')
+                            .chars()
+                            .next()
+                            .unwrap_or('·')
+                            .to_uppercase()
+                            .to_string();
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .pl(px(8.0))
+                            .border_l_1()
+                            .border_color(palette.border_strong)
+                            .flex()
+                            .flex_row()
+                            .items_start()
+                            .gap(px(7.0))
+                            .child(
+                                div()
+                                    .w(px(22.0))
+                                    .h(px(22.0))
+                                    .flex_none()
+                                    .rounded_full()
+                                    .overflow_hidden()
+                                    .bg(palette.canvas)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(if let Some(ih) = r_img {
+                                        img(ih)
+                                            .size_full()
+                                            .rounded_full()
+                                            .object_fit(ObjectFit::Contain)
+                                            .into_any_element()
+                                    } else {
+                                        div()
+                                            .text_size(px(9.5))
+                                            .text_color(palette.text_secondary)
+                                            .child(r_init)
+                                            .into_any_element()
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(5.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.5))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(palette.text_primary)
+                                                    .child(clean_clamp(&rep.author, 22)),
+                                            )
+                                            .when(!rep.published_text.is_empty(), |r| {
+                                                r.child(
+                                                    div()
+                                                        .text_size(px(9.5))
+                                                        .text_color(palette.text_tertiary)
+                                                        .child(rep.published_text.clone()),
+                                                )
+                                            }),
+                                    )
+                                    .child(render_rich_text_body(
+                                        &rep.text,
+                                        &format!("c{idx}r{ri}"),
+                                        palette,
+                                        cx,
+                                    )),
+                            )
+                    }))
+                    .when(loading_replies, |rcol| {
+                        rcol.child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(palette.text_muted)
+                                .child(s.loading_replies),
+                        )
+                    })
+                    .when(!loading_replies && has_more_replies, |rcol| {
+                        rcol.child(
+                            div()
+                                .id(SharedString::from(format!("c-rep-more-{idx}")))
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(palette.text_primary)
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |shell, _, _, cx| {
+                                    cx.stop_propagation();
+                                    shell.load_more_comment_replies(cid_more.clone(), cx);
+                                }))
+                                .child(s.load_more),
+                        )
+                    }),
+            )
+        })
 }
 
 fn render_queue_tab(

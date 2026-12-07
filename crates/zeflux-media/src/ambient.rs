@@ -91,7 +91,12 @@ impl OnePole {
 
     #[inline]
     fn lowpass(&mut self, x: f32, alpha: f32) -> f32 {
-        self.y += alpha * (x - self.y);
+        let next = self.y + alpha * (x - self.y);
+        self.y = if !next.is_finite() || next.abs() < 1e-20 {
+            0.0
+        } else {
+            next
+        };
         self.y
     }
 
@@ -216,9 +221,21 @@ impl AmbientSynth {
     /// Strictly bounded inside `[-1.0, 1.0]` with zero heap allocations.
     #[inline]
     pub fn next_stereo(&mut self, vinyl_target: f32, rain_target: f32, brown_target: f32) -> (f32, f32) {
-        let vt = vinyl_target.clamp(0.0, 1.0);
-        let rt = rain_target.clamp(0.0, 1.0);
-        let bt = brown_target.clamp(0.0, 1.0);
+        let vt = if vinyl_target.is_finite() {
+            vinyl_target.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let rt = if rain_target.is_finite() {
+            rain_target.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let bt = if brown_target.is_finite() {
+            brown_target.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
 
         self.vinyl_level += self.level_alpha * (vt - self.vinyl_level);
         self.rain_level += self.level_alpha * (rt - self.rain_level);
@@ -278,6 +295,12 @@ impl AmbientSynth {
 
         self.vinyl_pop_l *= self.vinyl_pop_decay_l;
         self.vinyl_pop_r *= self.vinyl_pop_decay_r;
+        if self.vinyl_pop_l.abs() < 1e-20 {
+            self.vinyl_pop_l = 0.0;
+        }
+        if self.vinyl_pop_r.abs() < 1e-20 {
+            self.vinyl_pop_r = 0.0;
+        }
 
         // 2. Band-limited surface grain (1.2 - 6 kHz)
         let wl = self.rng_l.next_bipolar();

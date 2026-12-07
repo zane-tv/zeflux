@@ -1,3 +1,7 @@
+use crate::http::{
+    build_http_client, read_bounded_json, read_bounded_text, run_command_with_timeout,
+    MAX_RESPONSE_BYTES, MAX_SUBPROCESS_STDERR_BYTES, MAX_SUBPROCESS_STDOUT_BYTES,
+};
 use crate::text::sanitize_display_text;
 use crate::ytdlp::find_ytdlp_binary;
 use anyhow::{anyhow, bail, Context, Result};
@@ -24,8 +28,6 @@ const ACCOUNT_MENU_URL: &str =
 const OAUTH_DEVICE_CODE_URL: &str = "https://oauth2.googleapis.com/device/code";
 const OAUTH_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 const DEFAULT_OAUTH_SCOPE: &str = "https://www.googleapis.com/auth/youtube";
-const USER_AGENT: &str =
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 /// Pure-Rust FIPS 180-4 / RFC 3174 SHA-1 returning 40 lowercase hex characters.
 /// Used solely for YouTube InnerTube `SAPISIDHASH` authorization headers.
@@ -654,11 +656,7 @@ impl AuthManager {
             .load_app_settings()
             .map(|s| s.incognito_mode)
             .unwrap_or(false);
-        let http = Client::builder()
-            .user_agent(USER_AGENT)
-            .timeout(Duration::from_secs(15))
-            .build()
-            .unwrap_or_else(|_| Client::new());
+        let http = build_http_client();
 
         Self {
             inner: Arc::new(AuthManagerInner {
@@ -863,8 +861,7 @@ impl AuthManager {
             bail!("InnerTube account_menu returned status {}", resp.status());
         }
 
-        let val: Value = resp
-            .json()
+        let val: Value = read_bounded_json(resp, MAX_RESPONSE_BYTES)
             .await
             .context("InnerTube account_menu JSON decode failed")?;
 
@@ -895,12 +892,11 @@ impl AuthManager {
 
         if !resp.status().is_success() {
             let status = resp.status();
-            let text = resp.text().await.unwrap_or_default();
+            let text = read_bounded_text(resp, 16 * 1024).await.unwrap_or_default();
             bail!("Google device code endpoint returned {status}: {text}");
         }
 
-        let parsed: GoogleDeviceCodeResponse = resp
-            .json()
+        let parsed: GoogleDeviceCodeResponse = read_bounded_json(resp, MAX_RESPONSE_BYTES)
             .await
             .context("failed to parse Google device code response")?;
 
@@ -941,8 +937,7 @@ impl AuthManager {
             .await
             .context("failed to poll Google OAuth token endpoint")?;
 
-        let parsed: GoogleTokenResponse = resp
-            .json()
+        let parsed: GoogleTokenResponse = read_bounded_json(resp, MAX_RESPONSE_BYTES)
             .await
             .context("failed to parse Google OAuth token response")?;
 
@@ -1177,17 +1172,19 @@ async fn extract_browser_cookies_netscape(browser: BrowserKind) -> Result<String
             python_bin
         );
 
-        let py_res = tokio::time::timeout(
+        let mut py_cmd = Command::new(&python_bin);
+        py_cmd.args([
+            "-c",
+            PY_BROWSER_COOKIE_EXPORTER,
+            browser_name,
+            profile.unwrap_or(""),
+            &temp_path_str,
+        ]);
+        let py_res = run_command_with_timeout(
+            py_cmd,
             Duration::from_secs(20),
-            Command::new(&python_bin)
-                .args([
-                    "-c",
-                    PY_BROWSER_COOKIE_EXPORTER,
-                    browser_name,
-                    profile.unwrap_or(""),
-                    &temp_path_str,
-                ])
-                .output(),
+            MAX_SUBPROCESS_STDOUT_BYTES,
+            MAX_SUBPROCESS_STDERR_BYTES,
         )
         .await;
 
@@ -1195,10 +1192,10 @@ async fn extract_browser_cookies_netscape(browser: BrowserKind) -> Result<String
         drop(temp_file);
 
         match py_res {
-            Ok(Ok(output)) if output.status.success() && has_cookie_entries(&raw_cookies) => {
+            Ok(output) if output.status.success() && has_cookie_entries(&raw_cookies) => {
                 return Ok(raw_cookies);
             }
-            Ok(Ok(output)) => {
+            Ok(output) => {
                 last_stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
                 let lower = last_stderr.to_ascii_lowercase();
                 // User/OS-level errors (missing browser profile, permission denied, Keychain cancel)
@@ -1217,14 +1214,14 @@ async fn extract_browser_cookies_netscape(browser: BrowserKind) -> Result<String
                     last_stderr
                 );
             }
-            Ok(Err(err)) => {
+            Err(err) => {
+                if err.to_string().contains("timed out") {
+                    bail!(
+                        "Timed out reading cookies from {}. Check if macOS is showing a Keychain permission prompt.",
+                        browser.label()
+                    );
+                }
                 debug!("Failed to spawn {:?} for cookie fast path: {err}", python_bin);
-            }
-            Err(_) => {
-                bail!(
-                    "Timed out reading cookies from {}. Check if macOS is showing a Keychain permission prompt.",
-                    browser.label()
-                );
             }
         }
     }
@@ -1240,31 +1237,37 @@ async fn extract_browser_cookies_netscape(browser: BrowserKind) -> Result<String
         ytdlp
     );
 
-    let output = tokio::time::timeout(
+    let mut cli_cmd = Command::new(&ytdlp);
+    cli_cmd.args([
+        "--cookies-from-browser",
+        &browser_spec,
+        "--cookies",
+        &temp_path_str,
+        "--skip-download",
+        "--flat-playlist",
+        "--playlist-items",
+        "0",
+        "--no-warnings",
+        "--",
+        "https://www.youtube.com/",
+    ]);
+    let output = run_command_with_timeout(
+        cli_cmd,
         Duration::from_secs(25),
-        Command::new(&ytdlp)
-            .args([
-                "--cookies-from-browser",
-                &browser_spec,
-                "--cookies",
-                &temp_path_str,
-                "--skip-download",
-                "--flat-playlist",
-                "--playlist-items",
-                "0",
-                "--no-warnings",
-                "https://www.youtube.com/",
-            ])
-            .output(),
+        MAX_SUBPROCESS_STDOUT_BYTES,
+        MAX_SUBPROCESS_STDERR_BYTES,
     )
     .await
-    .map_err(|_| {
-        anyhow!(
-            "Timed out reading cookies from {}. Check if macOS is showing a Keychain permission prompt.",
-            browser.label()
-        )
-    })?
-    .with_context(|| format!("failed to spawn {:?}", ytdlp))?;
+    .map_err(|err| {
+        if err.to_string().contains("timed out") {
+            anyhow!(
+                "Timed out reading cookies from {}. Check if macOS is showing a Keychain permission prompt.",
+                browser.label()
+            )
+        } else {
+            anyhow!("failed to run {:?}: {err}", ytdlp)
+        }
+    })?;
 
     let raw_cookies = std::fs::read_to_string(temp_file.path()).unwrap_or_default();
     drop(temp_file);

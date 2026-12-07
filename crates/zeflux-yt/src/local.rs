@@ -1,3 +1,6 @@
+use crate::http::{
+    run_command_with_timeout, MAX_SUBPROCESS_STDERR_BYTES, MAX_SUBPROCESS_STDOUT_BYTES,
+};
 use crate::text::sanitize_display_text;
 use crate::ytdlp::find_ffprobe_binary;
 use anyhow::{anyhow, Context, Result};
@@ -376,25 +379,30 @@ pub async fn probe_local_file(path: impl AsRef<Path>) -> Result<MediaItem> {
     }
 
     let ffprobe = find_ffprobe_binary();
-    let probe_res = tokio::time::timeout(
+    let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let mut cmd = Command::new(&ffprobe);
+    cmd.args([
+        "-v",
+        "quiet",
+        "-print_format",
+        "json",
+        "-show_format",
+        "-show_streams",
+        "-show_chapters",
+        "-i",
+    ])
+    .arg(&canonical);
+
+    let probe_res = run_command_with_timeout(
+        cmd,
         Duration::from_secs(6),
-        Command::new(&ffprobe)
-            .args([
-                "-v",
-                "quiet",
-                "-print_format",
-                "json",
-                "-show_format",
-                "-show_streams",
-                "-show_chapters",
-            ])
-            .arg(path)
-            .output(),
+        MAX_SUBPROCESS_STDOUT_BYTES,
+        MAX_SUBPROCESS_STDERR_BYTES,
     )
     .await;
 
     match probe_res {
-        Ok(Ok(output)) if output.status.success() => {
+        Ok(output) if output.status.success() => {
             if let Ok(json_str) = String::from_utf8(output.stdout) {
                 match parse_ffprobe_json(path, &json_str) {
                     Ok(item) => return Ok(item),
@@ -404,18 +412,18 @@ pub async fn probe_local_file(path: impl AsRef<Path>) -> Result<MediaItem> {
                 }
             }
         }
-        Ok(Ok(output)) => {
+        Ok(output) => {
             debug!(
                 "ffprobe exited with {} for {}, using filename fallback",
                 output.status,
                 path.display()
             );
         }
-        Ok(Err(err)) => {
-            debug!("ffprobe unavailable ({err}), using filename fallback");
-        }
-        Err(_) => {
-            debug!("ffprobe timed out for {}, using filename fallback", path.display());
+        Err(err) => {
+            debug!(
+                "ffprobe unavailable or timed out for {} ({err}), using filename fallback",
+                path.display()
+            );
         }
     }
 

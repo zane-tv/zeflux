@@ -3,10 +3,14 @@ use gpui::{
     WindowBounds, WindowDecorations, WindowOptions,
 };
 use serde::Serialize;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Instant;
-use zeflux_core::{EcoRenderPolicy, MediaItem, ZefluxStore};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use zeflux_core::{
+    ensure_private_dir, harden_file_permissions, EcoRenderPolicy, MediaItem, ZefluxStore,
+};
 use zeflux_gpu::{ShaderBenchResult, ShaderEngine};
 use zeflux_media::{benchmark_dsp_and_fft, DspFftBenchmark};
 use zeflux_ui::{
@@ -143,22 +147,115 @@ fn ensure_macos_gui_path() {
     }
 }
 
+/// Maximum `crash.log` size (`1 MiB`) before automatic rotation/truncation.
+const MAX_CRASH_LOG_BYTES: u64 = 1_048_576;
+
+/// Redact any accidental credential/cookie fragments before writing a panic report.
+fn sanitize_crash_text(raw: &str) -> String {
+    let lower = raw.to_ascii_lowercase();
+    for sensitive in [
+        "sapisid",
+        "authorization:",
+        "cookie:",
+        "set-cookie",
+        "bearer ",
+        "access_token",
+        "refresh_token",
+        "oauth_token",
+    ] {
+        if lower.contains(sensitive) {
+            return "[redacted sensitive panic payload]".to_string();
+        }
+    }
+    let trimmed: String = raw.chars().take(1024).collect();
+    trimmed.replace(['\r', '\n'], " ")
+}
+
+fn crash_log_path() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    Some(PathBuf::from(home).join("Library/Logs/Zeflux/crash.log"))
+}
+
+/// Install a sanitized production panic hook that records crash summaries to
+/// `~/Library/Logs/Zeflux/crash.log` (`0o700` dir, `0o600` file, `<= 1 MiB` auto-rotated).
+fn install_crash_report_hook() {
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let thread_name = std::thread::current()
+            .name()
+            .unwrap_or("unnamed")
+            .to_string();
+        let location = info
+            .location()
+            .map(|loc| format!("{}:{}:{}", loc.file(), loc.line(), loc.column()))
+            .unwrap_or_else(|| "unknown".to_string());
+        let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+            *s
+        } else if let Some(s) = info.payload().downcast_ref::<String>() {
+            s.as_str()
+        } else {
+            "non-string panic payload"
+        };
+        let safe_msg = sanitize_crash_text(payload);
+        let version = env!("CARGO_PKG_VERSION");
+
+        if let Some(log_path) = crash_log_path() {
+            if let Some(parent) = log_path.parent() {
+                let _ = ensure_private_dir(parent);
+            }
+            if let Ok(meta) = fs::metadata(&log_path) {
+                if meta.len() > MAX_CRASH_LOG_BYTES {
+                    let backup = log_path.with_extension("log.prev");
+                    let _ = fs::rename(&log_path, &backup);
+                    harden_file_permissions(&backup);
+                }
+            }
+            if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&log_path) {
+                let _ = writeln!(
+                    f,
+                    "[unix={ts}] Zeflux v{version} panic on thread '{thread_name}' at {location}: {safe_msg}"
+                );
+                let _ = f.flush();
+                harden_file_permissions(&log_path);
+            }
+        }
+
+        // Preserve default stderr reporting for debug diagnostics
+        prev(info);
+    }));
+}
+
+fn init_production_logging() {
+    let default_level = if cfg!(debug_assertions) {
+        "info"
+    } else {
+        "warn"
+    };
+    let filter = tracing_subscriber::EnvFilter::try_from_env("ZEFLUX_LOG")
+        .or_else(|_| tracing_subscriber::EnvFilter::try_from_default_env())
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(default_level));
+
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_target(false)
+        .try_init();
+}
+
 fn main() -> anyhow::Result<()> {
     let app_start = Instant::now();
     ensure_macos_gui_path();
+    install_crash_report_hook();
 
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--bench") {
         return run_cli_benchmark();
     }
 
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .with_target(false)
-        .init();
+    init_production_logging();
 
     if std::env::var("ZEFLUX_MUTE")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
@@ -181,9 +278,24 @@ fn main() -> anyhow::Result<()> {
     );
 
     let services = ZefluxServices::new(runtime, store, app_start);
+    let services_for_quit = Arc::clone(&services);
+    let services_for_drop = Arc::clone(&services);
 
     Application::new().run(move |cx: &mut App| {
         register_keybindings(cx);
+
+        // Graceful shutdown hook: kill/reap active ffmpeg & audio workers, drop GPU targets,
+        // and truncate/checkpoint SQLite WAL before process exit (#206).
+        let quit_services = Arc::clone(&services_for_quit);
+        cx.on_app_quit(move |_cx| {
+            let svc = Arc::clone(&quit_services);
+            async move {
+                svc.media.shutdown();
+                svc.shader_engine.release_targets();
+                let _ = svc.store.shutdown();
+            }
+        })
+        .detach();
 
         let bounds = Bounds::centered(None, size(px(1440.0), px(900.0)), cx);
         let options = WindowOptions {
@@ -205,15 +317,23 @@ fn main() -> anyhow::Result<()> {
         };
 
         let services_for_win = Arc::clone(&services);
-        cx.open_window(options, move |window, cx| {
+        if let Err(err) = cx.open_window(options, move |window, cx| {
             window.set_window_title("Zeflux");
             configure_frameless_macos_window(window);
             cx.new(|cx| ZefluxAppShell::new(services_for_win, window, cx))
-        })
-        .expect("failed to open main Zeflux window");
+        }) {
+            tracing::error!(error = %err, "failed to open main Zeflux window");
+            cx.quit();
+            return;
+        }
 
         cx.activate(true);
     });
+
+    // Final idempotent safety shutdown after run loop exits
+    services_for_drop.media.shutdown();
+    services_for_drop.shader_engine.release_targets();
+    let _ = services_for_drop.store.shutdown();
 
     Ok(())
 }

@@ -45,6 +45,39 @@ pub fn sanitize_display_text(raw: &str) -> String {
     out
 }
 
+/// Sanitize multiline external text (YouTube video descriptions and comments) while
+/// preserving intentional `\n` line breaks: decodes HTML entities, normalizes Vietnamese
+/// NFD combining accents to NFC, normalizes `\r\n`/`\r` to `\n`, and strips invisible
+/// control/bidi/PUA/replacement chars.
+pub fn sanitize_multiline_text(raw: &str) -> String {
+    if raw.is_empty() {
+        return String::new();
+    }
+
+    let decoded_once = decode_html_entities(raw);
+    let decoded = if decoded_once.contains('&') {
+        decode_html_entities(&decoded_once)
+    } else {
+        decoded_once
+    };
+
+    let composed = compose_latin_vietnamese_nfc(&decoded);
+    let normalized = composed.replace("\r\n", "\n").replace('\r', "\n");
+
+    let mut out = String::with_capacity(normalized.len());
+    for ch in normalized.chars() {
+        if ch == '\n' {
+            out.push('\n');
+        } else if ch == '\t' || ch == '\u{00A0}' {
+            out.push(' ');
+        } else if !is_dropped_char(ch) {
+            out.push(ch);
+        }
+    }
+
+    out.trim().to_string()
+}
+
 fn is_dropped_char(ch: char) -> bool {
     let cp = ch as u32;
     if ch == '\u{FFFD}' {
@@ -99,7 +132,9 @@ pub fn decode_html_entities(input: &str) -> String {
                 }
             }
         }
-        let ch = input[i..].chars().next().unwrap();
+        let Some(ch) = input[i..].chars().next() else {
+            break;
+        };
         out.push(ch);
         i += ch.len_utf8();
     }
@@ -349,5 +384,15 @@ mod tests {
         let clean = sanitize_display_text(nfd);
         assert_eq!(clean, "Chấp Niệm");
         assert_eq!(clean.chars().count(), 9);
+    }
+
+    #[test]
+    fn multiline_sanitizer_preserves_newlines_and_cleans_entities() {
+        let raw = "00:00 Intro &amp; Theme\r\n02:14 Cha\u{0302}\u{0301}p Nie\u{0302}\u{0323}m\u{200B}\n\nhttps://example.com";
+        let clean = sanitize_multiline_text(raw);
+        assert_eq!(
+            clean,
+            "00:00 Intro & Theme\n02:14 Chấp Niệm\n\nhttps://example.com"
+        );
     }
 }

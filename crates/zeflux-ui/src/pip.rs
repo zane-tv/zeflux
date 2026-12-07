@@ -257,8 +257,7 @@ impl Render for PipWindow {
                     ),
             )
             // Center: Live Video surface or Compact Audio Orb + Transport
-            .child(if is_video {
-                let img_ref = video_img.unwrap();
+            .child(if let Some(img_ref) = video_img.filter(|_| is_video) {
                 div()
                     .flex_1()
                     .w_full()

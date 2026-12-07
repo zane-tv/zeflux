@@ -97,7 +97,7 @@ impl StreamFormat {
             } else {
                 format!("{h}P")
             };
-            if let Some(fps) = self.fps.filter(|&f| f >= 48.0) {
+            if let Some(fps) = self.fps.filter(|&f| f.is_finite() && (48.0..=240.0).contains(&f)) {
                 format!("{res}{}", fps.round() as u32)
             } else {
                 res
@@ -173,6 +173,110 @@ pub struct SponsorSegment {
 pub struct LyricLine {
     pub time_sec: f64,
     pub text: String,
+}
+
+/// Comment sort order for YouTube video comments.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum CommentSort {
+    #[default]
+    Top,
+    Newest,
+}
+
+impl CommentSort {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Top => "Top",
+            Self::Newest => "Newest",
+        }
+    }
+}
+
+/// A single YouTube comment or reply displayed in the Inspector Info tab.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VideoComment {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub author: String,
+    #[serde(default)]
+    pub author_avatar_url: Option<String>,
+    #[serde(default)]
+    pub author_channel_id: Option<String>,
+    #[serde(default)]
+    pub is_channel_owner: bool,
+    #[serde(default)]
+    pub is_pinned: bool,
+    #[serde(default)]
+    pub is_hearted: bool,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub published_text: String,
+    #[serde(default)]
+    pub like_count_text: String,
+    #[serde(default)]
+    pub reply_count: u32,
+    #[serde(default)]
+    pub replies_continuation: Option<String>,
+    #[serde(default)]
+    pub replies: Vec<VideoComment>,
+}
+
+/// Paginated YouTube comments response with sort continuations and composer params.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PagedComments {
+    #[serde(default)]
+    pub items: Vec<VideoComment>,
+    #[serde(default)]
+    pub continuation: Option<String>,
+    #[serde(default)]
+    pub total_count_text: Option<String>,
+    #[serde(default)]
+    pub sort_top_continuation: Option<String>,
+    #[serde(default)]
+    pub sort_newest_continuation: Option<String>,
+    #[serde(default)]
+    pub create_comment_params: Option<String>,
+}
+
+/// Rich video details, metadata, tags, and comment entry tokens for the Inspector Info tab.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VideoDetails {
+    #[serde(default)]
+    pub video_id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub channel: String,
+    #[serde(default)]
+    pub channel_id: Option<String>,
+    #[serde(default)]
+    pub channel_avatar_url: Option<String>,
+    #[serde(default)]
+    pub subscriber_count_text: Option<String>,
+    #[serde(default)]
+    pub view_count_text: Option<String>,
+    #[serde(default)]
+    pub like_count_text: Option<String>,
+    #[serde(default)]
+    pub publish_date_text: Option<String>,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub thumbnail_hd_url: Option<String>,
+    #[serde(default)]
+    pub comments_continuation: Option<String>,
+    #[serde(default)]
+    pub top_comments_continuation: Option<String>,
+    #[serde(default)]
+    pub newest_comments_continuation: Option<String>,
+    #[serde(default)]
+    pub comment_count_text: Option<String>,
+    #[serde(default)]
+    pub create_comment_params: Option<String>,
 }
 
 /// Core domain record representing a video or audio track from YouTube or local storage.
@@ -254,7 +358,7 @@ pub fn format_duration(seconds: f64) -> String {
     if !seconds.is_finite() || seconds <= 0.0 {
         return "0:00".to_string();
     }
-    let total = seconds.floor() as u64;
+    let total = seconds.min(359_999_999.0).floor() as u64;
     let h = total / 3600;
     let m = (total % 3600) / 60;
     let s = total % 60;
@@ -599,23 +703,31 @@ impl DspSettings {
 
     pub fn apply_custom_preset(&mut self, preset: &CustomEqPreset) {
         self.preset = EqPreset::Custom;
-        self.preamp_db = preset.preamp_db.clamp(-12.0, 12.0);
+        self.preamp_db = sanitize_eq_db(preset.preamp_db);
         for (dst, &src) in self.gains_db.iter_mut().zip(preset.gains_db.iter()) {
-            *dst = src.clamp(-12.0, 12.0);
+            *dst = sanitize_eq_db(src);
         }
         self.custom_preset_name = Some(preset.name.clone());
     }
 
     pub fn set_preamp_db(&mut self, db: f32) {
-        self.preamp_db = db.clamp(-12.0, 12.0);
+        self.preamp_db = sanitize_eq_db(db);
     }
 
     pub fn set_band_gain(&mut self, band_idx: usize, gain_db: f32) {
-        if band_idx < self.gains_db.len() {
-            self.gains_db[band_idx] = gain_db.clamp(-12.0, 12.0);
+        if let Some(slot) = self.gains_db.get_mut(band_idx) {
+            *slot = sanitize_eq_db(gain_db);
             self.preset = EqPreset::Custom;
             self.custom_preset_name = None;
         }
+    }
+}
+
+fn sanitize_eq_db(db: f32) -> f32 {
+    if db.is_finite() {
+        db.clamp(-12.0, 12.0)
+    } else {
+        0.0
     }
 }
 
@@ -1251,6 +1363,79 @@ mod tests {
         assert_eq!(
             rt.channel_avatar_url.as_deref(),
             Some("https://yt3.ggpht.com/avatar.jpg")
+        );
+    }
+
+    #[test]
+    fn video_details_and_comments_serde_roundtrip() {
+        assert_eq!(CommentSort::default(), CommentSort::Top);
+        assert_eq!(CommentSort::Top.label(), "Top");
+        assert_eq!(CommentSort::Newest.label(), "Newest");
+
+        let reply = VideoComment {
+            id: "c-reply-1".into(),
+            author: "Listener".into(),
+            text: "Đoạn 02:14 quá đỉnh!".into(),
+            published_text: "2 hours ago".into(),
+            like_count_text: "12".into(),
+            ..Default::default()
+        };
+        let comment = VideoComment {
+            id: "c-1".into(),
+            author: "Artist Official".into(),
+            author_avatar_url: Some("https://yt3.ggpht.com/a.jpg".into()),
+            author_channel_id: Some("UC123".into()),
+            is_channel_owner: true,
+            is_pinned: true,
+            is_hearted: true,
+            text: "Cảm ơn mọi người!".into(),
+            published_text: "1 day ago".into(),
+            like_count_text: "1.4K".into(),
+            reply_count: 1,
+            replies_continuation: Some("cont-replies".into()),
+            replies: vec![reply],
+        };
+        let paged = PagedComments {
+            items: vec![comment],
+            continuation: Some("cont-next".into()),
+            total_count_text: Some("2,340".into()),
+            sort_top_continuation: Some("cont-top".into()),
+            sort_newest_continuation: Some("cont-newest".into()),
+            create_comment_params: Some("params-xyz".into()),
+        };
+        let paged_rt: PagedComments =
+            serde_json::from_str(&serde_json::to_string(&paged).unwrap()).unwrap();
+        assert_eq!(paged_rt, paged);
+        assert_eq!(
+            serde_json::from_str::<PagedComments>("{}").unwrap(),
+            PagedComments::default()
+        );
+
+        let details = VideoDetails {
+            video_id: "dQw4w9WgXcQ".into(),
+            title: "Sample Video".into(),
+            channel: "Sample Channel".into(),
+            channel_id: Some("UC123".into()),
+            channel_avatar_url: Some("https://yt3.ggpht.com/ch.jpg".into()),
+            subscriber_count_text: Some("1.2M subscribers".into()),
+            view_count_text: Some("10M views".into()),
+            like_count_text: Some("250K".into()),
+            publish_date_text: Some("Jan 1, 2026".into()),
+            description: "0:00 Intro\nhttps://example.com".into(),
+            tags: vec!["music".into(), "live".into()],
+            thumbnail_hd_url: Some("https://i.ytimg.com/vi/dQw4w9WgXcQ/maxresdefault.jpg".into()),
+            comments_continuation: Some("cont-c".into()),
+            top_comments_continuation: Some("cont-top".into()),
+            newest_comments_continuation: Some("cont-new".into()),
+            comment_count_text: Some("2,340".into()),
+            create_comment_params: Some("params-xyz".into()),
+        };
+        let details_rt: VideoDetails =
+            serde_json::from_str(&serde_json::to_string(&details).unwrap()).unwrap();
+        assert_eq!(details_rt, details);
+        assert_eq!(
+            serde_json::from_str::<VideoDetails>("{}").unwrap(),
+            VideoDetails::default()
         );
     }
 }

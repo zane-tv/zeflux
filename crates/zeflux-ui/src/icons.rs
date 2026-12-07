@@ -49,6 +49,17 @@ pub enum IconKind {
     AspectFill,
     Loop,
     ExitFullscreen,
+    InfoCircle,
+    QueueList,
+    LyricsLines,
+    ChaptersList,
+    Sliders,
+    AmbientWave,
+    Pin,
+    Send,
+    ChevronDown,
+    ChevronUp,
+    ThumbUp,
 }
 
 /// Render a vector icon at exact `icon_size` pixels in `color`.
@@ -753,6 +764,168 @@ pub fn paint_icon(window: &mut Window, bounds: Bounds<Pixels>, kind: IconKind, c
             b.move_to(pt(0.36, 0.82));
             b.line_to(pt(0.36, 0.64));
             b.line_to(pt(0.18, 0.64));
+            paint_stroke(window, b);
+        }
+        IconKind::InfoCircle => {
+            // Precision ring + dot + vertical stem (`i`)
+            let mut b = PathBuilder::stroke(sw);
+            let steps = 24;
+            for i in 0..=steps {
+                let a = std::f32::consts::TAU * (i as f32 / steps as f32);
+                let p = pt(0.50 + a.cos() * 0.37, 0.50 + a.sin() * 0.37);
+                if i == 0 {
+                    b.move_to(p);
+                } else {
+                    b.line_to(p);
+                }
+            }
+            b.close();
+            b.move_to(pt(0.50, 0.45));
+            b.line_to(pt(0.50, 0.71));
+            paint_stroke(window, b);
+            paint_dot(window, 0.50, 0.31, 0.055);
+        }
+        IconKind::QueueList => {
+            // Three crisp horizontal queue lines + leading play indicator
+            let mut b = PathBuilder::stroke(sw);
+            b.move_to(pt(0.18, 0.28));
+            b.line_to(pt(0.82, 0.28));
+            b.move_to(pt(0.18, 0.52));
+            b.line_to(pt(0.82, 0.52));
+            b.move_to(pt(0.42, 0.76));
+            b.line_to(pt(0.82, 0.76));
+            paint_stroke(window, b);
+            // Tiny play triangle at bottom-left
+            let mut f = PathBuilder::fill();
+            f.move_to(pt(0.18, 0.67));
+            f.line_to(pt(0.32, 0.76));
+            f.line_to(pt(0.18, 0.85));
+            f.close();
+            paint_stroke(window, f);
+        }
+        IconKind::LyricsLines => {
+            // Minimal quotation/lyric stanza lines with active vocal bar
+            let mut b = PathBuilder::stroke(sw);
+            b.move_to(pt(0.18, 0.28));
+            b.line_to(pt(0.68, 0.28));
+            b.move_to(pt(0.18, 0.50));
+            b.line_to(pt(0.84, 0.50));
+            b.move_to(pt(0.18, 0.72));
+            b.line_to(pt(0.56, 0.72));
+            paint_stroke(window, b);
+            paint_dot(window, 0.79, 0.72, 0.06);
+        }
+        IconKind::ChaptersList => {
+            // Editorial ribbon bookmark (video chapters)
+            let mut b = PathBuilder::stroke(sw);
+            b.move_to(pt(0.28, 0.16));
+            b.line_to(pt(0.72, 0.16));
+            b.line_to(pt(0.72, 0.84));
+            b.line_to(pt(0.50, 0.67));
+            b.line_to(pt(0.28, 0.84));
+            b.close();
+            paint_stroke(window, b);
+        }
+        IconKind::Sliders => {
+            // Three vertical precision EQ faders with staggered slider knobs
+            let mut b = PathBuilder::stroke(sw);
+            // Left rail (knob low)
+            b.move_to(pt(0.24, 0.16));
+            b.line_to(pt(0.24, 0.56));
+            b.move_to(pt(0.24, 0.72));
+            b.line_to(pt(0.24, 0.84));
+            b.move_to(pt(0.16, 0.64));
+            b.line_to(pt(0.32, 0.64));
+            // Center rail (knob high)
+            b.move_to(pt(0.50, 0.16));
+            b.line_to(pt(0.50, 0.28));
+            b.move_to(pt(0.50, 0.44));
+            b.line_to(pt(0.50, 0.84));
+            b.move_to(pt(0.42, 0.36));
+            b.line_to(pt(0.58, 0.36));
+            // Right rail (knob mid)
+            b.move_to(pt(0.76, 0.16));
+            b.line_to(pt(0.76, 0.46));
+            b.move_to(pt(0.76, 0.62));
+            b.line_to(pt(0.76, 0.84));
+            b.move_to(pt(0.68, 0.54));
+            b.line_to(pt(0.84, 0.54));
+            paint_stroke(window, b);
+        }
+        IconKind::AmbientWave => {
+            // Twin serene soundscape horizon waves
+            let mut b = PathBuilder::stroke(sw);
+            let steps = 16;
+            for (y_base, amp, phase) in [(0.38_f32, 0.10_f32, 0.0_f32), (0.64_f32, 0.09_f32, 1.4_f32)] {
+                for i in 0..=steps {
+                    let t = i as f32 / steps as f32;
+                    let x = 0.14 + t * 0.72;
+                    let y = y_base + (t * std::f32::consts::TAU + phase).sin() * amp;
+                    if i == 0 {
+                        b.move_to(pt(x, y));
+                    } else {
+                        b.line_to(pt(x, y));
+                    }
+                }
+            }
+            paint_stroke(window, b);
+        }
+        IconKind::Pin => {
+            // Minimal upright pin marker (pinned comment)
+            let mut b = PathBuilder::stroke(sw);
+            b.move_to(pt(0.34, 0.20));
+            b.line_to(pt(0.66, 0.20));
+            b.move_to(pt(0.40, 0.20));
+            b.line_to(pt(0.34, 0.52));
+            b.line_to(pt(0.66, 0.52));
+            b.line_to(pt(0.60, 0.20));
+            b.move_to(pt(0.26, 0.52));
+            b.line_to(pt(0.74, 0.52));
+            b.move_to(pt(0.50, 0.52));
+            b.line_to(pt(0.50, 0.84));
+            paint_stroke(window, b);
+        }
+        IconKind::Send => {
+            // Crisp minimal send arrow
+            let mut b = PathBuilder::stroke(sw);
+            b.move_to(pt(0.16, 0.22));
+            b.line_to(pt(0.86, 0.50));
+            b.line_to(pt(0.16, 0.78));
+            b.line_to(pt(0.28, 0.50));
+            b.close();
+            b.move_to(pt(0.28, 0.50));
+            b.line_to(pt(0.62, 0.50));
+            paint_stroke(window, b);
+        }
+        IconKind::ChevronDown => {
+            let mut b = PathBuilder::stroke(sw);
+            b.move_to(pt(0.24, 0.38));
+            b.line_to(pt(0.50, 0.64));
+            b.line_to(pt(0.76, 0.38));
+            paint_stroke(window, b);
+        }
+        IconKind::ChevronUp => {
+            let mut b = PathBuilder::stroke(sw);
+            b.move_to(pt(0.24, 0.62));
+            b.line_to(pt(0.50, 0.36));
+            b.line_to(pt(0.76, 0.62));
+            paint_stroke(window, b);
+        }
+        IconKind::ThumbUp => {
+            // Minimal geometric like thumb
+            let mut b = PathBuilder::stroke(sw);
+            b.move_to(pt(0.22, 0.46));
+            b.line_to(pt(0.34, 0.46));
+            b.line_to(pt(0.34, 0.82));
+            b.line_to(pt(0.22, 0.82));
+            b.close();
+            b.move_to(pt(0.34, 0.46));
+            b.line_to(pt(0.52, 0.20));
+            b.line_to(pt(0.60, 0.24));
+            b.line_to(pt(0.56, 0.44));
+            b.line_to(pt(0.78, 0.44));
+            b.line_to(pt(0.72, 0.82));
+            b.line_to(pt(0.34, 0.82));
             paint_stroke(window, b);
         }
     }

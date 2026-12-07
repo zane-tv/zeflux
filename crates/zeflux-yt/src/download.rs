@@ -1,7 +1,7 @@
 use crate::auth::TempCookieFile;
+use crate::http::validate_ytdlp_target;
 use crate::ytdlp::{
-    find_ffmpeg_binary, find_ytdlp_binary, format_ytdlp_error, normalize_target_url,
-    should_retry_ytdlp_error,
+    find_ffmpeg_binary, find_ytdlp_binary, format_ytdlp_error, should_retry_ytdlp_error,
 };
 use anyhow::{anyhow, Context, Result};
 use chrono::Utc;
@@ -87,6 +87,7 @@ pub fn build_ytdlp_download_args(
         ]);
     }
 
+    args.push("--".to_string());
     args.push(target_url.to_string());
     args
 }
@@ -195,9 +196,10 @@ pub fn reveal_in_finder(path: impl AsRef<Path>) -> Result<()> {
 
     #[cfg(target_os = "macos")]
     {
+        let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
         std::process::Command::new("open")
-            .arg("-R")
-            .arg(path)
+            .args(["-R", "--"])
+            .arg(&canonical)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -208,8 +210,10 @@ pub fn reveal_in_finder(path: impl AsRef<Path>) -> Result<()> {
     #[cfg(not(target_os = "macos"))]
     {
         let parent = path.parent().unwrap_or(path);
+        let canonical = parent.canonicalize().unwrap_or_else(|_| parent.to_path_buf());
         std::process::Command::new("xdg-open")
-            .arg(parent)
+            .arg("--")
+            .arg(&canonical)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -356,7 +360,7 @@ impl DownloadManager {
             .youtube_id()
             .ok_or_else(|| anyhow!("only YouTube media items can be downloaded"))?;
 
-        let target_url = normalize_target_url(video_id);
+        let target_url = validate_ytdlp_target(video_id)?;
         let output_dir = custom_dir.unwrap_or_else(|| kind.default_dir());
         std::fs::create_dir_all(&output_dir).with_context(|| {
             format!(
@@ -589,11 +593,12 @@ impl DownloadManager {
                 }
             }
             debug!(
-                "Download attempt {}/{} spawning {:?} {:?}",
+                "Download attempt {}/{} for kind={} (cookies={}, client={:?})",
                 attempt_idx + 1,
                 attempts.len(),
-                self.inner.ytdlp_bin,
-                args
+                kind.label(),
+                *use_cookies && temp_cookie_guard.is_some(),
+                player_client
             );
 
             let mut child = match Command::new(&self.inner.ytdlp_bin)
@@ -810,6 +815,10 @@ mod tests {
         assert!(m4a_args.contains(&"--newline".to_string()));
         assert!(m4a_args.contains(&"--progress".to_string()));
         assert!(m4a_args.contains(&"/Users/test/Music/Zeflux/%(title)s - %(uploader)s.%(ext)s".to_string()));
+        assert_eq!(
+            &m4a_args[m4a_args.len() - 2..],
+            &["--", "https://www.youtube.com/watch?v=dQw4w9WgXcQ"]
+        );
 
         let opus_args = build_ytdlp_download_args(
             "https://www.youtube.com/watch?v=dQw4w9WgXcQ",

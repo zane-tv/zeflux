@@ -82,8 +82,16 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 parking_lot = "0.12"
 
 [profile.release]
+# Production macOS arm64 release profile:
+# - `lto = "thin"` + `codegen-units = 1` + `opt-level = 3` maximizes runtime speed and
+#   dead-code elimination while staying safe with GPUI's `ctor`/`inventory` action sections.
+# - `strip = "symbols"` + `debug = false` minimizes the shipped Mach-O binary size.
+# - `panic = "unwind"` is intentionally preserved because `gpui`, `objc2` exception bridging,
+#   `tokio` task isolation, and the production `crash.log` panic hook rely on unwinding.
 opt-level = 3
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
+debug = false
+incremental = false
 panic = "unwind"

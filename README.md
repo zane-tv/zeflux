@@ -6,7 +6,7 @@
 <br />
 
 <p>
-  <a href="https://github.com/zane-tv/zeflux/releases"><img src="https://img.shields.io/badge/macOS-Apple%20Silicon%2014%2B-0b0a09?style=flat-square&logo=apple&logoColor=f7f5f2&labelColor=1e1c19" alt="macOS Apple Silicon 14+" /></a>
+  <a href="https://github.com/zane-tv/zeflux/releases"><img src="https://img.shields.io/badge/macOS-Apple%20Silicon%2013%2B-0b0a09?style=flat-square&logo=apple&logoColor=f7f5f2&labelColor=1e1c19" alt="macOS Apple Silicon 13+" /></a>
   <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-1.89%2B-0b0a09?style=flat-square&logo=rust&logoColor=f7f5f2&labelColor=1e1c19" alt="Rust 1.89+" /></a>
   <a href="https://www.gpui.rs/"><img src="https://img.shields.io/badge/GPUI-0.2.2-0b0a09?style=flat-square&labelColor=1e1c19" alt="GPUI 0.2.2" /></a>
   <a href="https://wgpu.rs/"><img src="https://img.shields.io/badge/Metal-120Hz%20WGSL-0447ff?style=flat-square&labelColor=1e1c19" alt="Metal 120Hz WGSL" /></a>
@@ -61,6 +61,18 @@
       <sub><strong>Editorial Light ☀</strong> — Warm Eggshell <code>#fdfcfc</code> workspace with adaptive 1→5 column cinema gallery</sub>
     </td>
   </tr>
+</table>
+
+<br />
+
+<div align="center">
+  <img src="assets/readme/inspector-info.png" alt="Zeflux Cinema Stage with On-Video Hover Glass HUD and 6-Tab Inspector Info Tab showing HD Thumbnail, Smart Description, Stream Telemetry and YouTube Comments" width="100%" />
+  <sub><strong>Cinema Video + Hover Glass HUD + Inspector <code>Info</code> Tab</strong> — Live 1080p playback with speed/quality/CC HUD alongside HD thumbnail saver, clickable-timestamp description, <code>Geist Mono</code> stream telemetry &amp; live YouTube comments</sub>
+</div>
+
+<br />
+
+<table>
   <tr>
     <td width="50%" align="center">
       <img src="assets/readme/stage-studio.png" alt="Zeflux Audio Studio Stage with Resonant Chromatic Orb and 10-Band Parametric EQ" />
@@ -87,7 +99,7 @@
   </tr>
 </table>
 
-### Real-Time Metal Visualizers (`1600×1066` Retina)
+### Real-Time Metal Visualizers (Retina 120Hz)
 
 <table>
   <tr>
@@ -124,6 +136,7 @@
 - **Frameless Cinema Video &amp; Hover Glass HUD:** Hardware VideoToolbox decode (`H.264`/`HEVC`/`ProRes`) + NEON fallback (`VP9`/`AV1`), auto-fading glass transport (`-10s / Play / +10s`), pitch-preserving **`0.5× – 2.0×`** speed, live quality switching (`Auto / 720p / 1080p / 4K`), on-video `CC` captions, `Fit / Fill`, Loop, and zero-glitch **Video ↔ Audio Morph (`M`)**.
 - **Five Audio-Reactive Visuals (`1`–`5` / `V`):** Blown liquid-crystal **Orb**, **Silk** ribbons, **3D Volumetric Polar Aurora** + mirror lake, zero-shader pure-vector **`Pulse`** (`0 MB` `wgpu` VRAM), and **Kinetic Synced Lyrics** (LRCLIB).
 - **Split Dual-Island Playbar:** Audio-reactive artwork aura, spinning circular vinyl halo with rotational inertia, and luminous Tactile Waveform Scrubber with optical lens magnifier, SponsorBlock markers, and chapter detents.
+- **6-Tab Expandable Inspector (`I`):** Dedicated **`Info`** tab featuring a full-bleed `16:9` HD thumbnail saver, collapsible smart description with clickable seek timestamps &amp; URLs, live `Geist Mono` stream telemetry &amp; clickable tags, and real YouTube comments (`Top` / `Newest`, expandable replies, and authenticated comment composer) alongside **Queue**, **Lyrics**, **Chapters**, **EQ**, and **Ambient**.
 - **Studio-Grade Audio DSP:** Lock-free 10-band `f64` parametric EQ with animated preset curves, `-14.0 LUFS` loudness normalization, `-0.5 dBFS` peak limiter, spatial width, procedural **Ambient Soundscape** mixer (*Vinyl Crackle*, *Warm Rain*, *Brown Noise*), cosine sleep timer, and live **Mic FFT** mode.
 - **Personal YouTube &amp; YouTube Music:** Multi-account login encrypted exclusively in **macOS Login Keychain** (Chrome, Arc, Brave, Safari, Firefox, Edge, `cookies.txt`, Device Code), personalized feeds with infinite scroll, activity-sorted **Subscriptions** &amp; **Channel Pages**, **Smart Inbox** (Shorts filter), two-way Likes/Playlists/Watch Later sync, **Auto-Mix Radio**, **SponsorBlock** (`Z` undo), **Incognito**, and concurrent **Offline Downloads** (`M4A`/`MP3`/`OPUS`/`FLAC` &amp; `720p`–`4K` MP4).
 - **Native Desktop Craft:** Command Palette (`⌘K`), Floating Settings (`⌘,`), Right-Click Glass Context Menu, drag-and-drop Queue &amp; local audio/video playback, Picture-in-Picture (`P`), macOS Menu Bar controller, and live **English / Vietnamese (`EN` / `VI`)** localization.
@@ -138,26 +151,26 @@
 
 | Metric | Chrome / YouTube Tab *(Typical)* | Electron Media App *(Typical)* | **Zeflux Native (Measured M1)** |
 |---|---|---|---|
-| **App Bundle / Installer** | `~450+ MB` | `~220 – 380 MB` | **`21 MB` `.app`** &middot; **`10.16 MiB` `.dmg`** (`19.83 MiB` binary) |
-| **Warm Startup → First Frame** | `1,200 – 2,800 ms` | `1,500 – 3,500 ms` | **`106.4 ms`** *(silent clock)* &middot; **`232.6–273.9 ms`** *(w/ BT CoreAudio)* |
-| **Process Count** | 5–10 OS processes | 4–6 OS processes | **1 native process** (+ on-demand HW `ffmpeg`, `0` orphans) |
+| **App Bundle / Installer** | `~450+ MB` | `~220 – 380 MB` | **`21 MB` `.app`** &middot; **`10.37 MiB` `.dmg`** (`20.30 MiB` binary) |
+| **Warm Startup → First Frame** | `1,200 – 2,800 ms` | `1,500 – 3,500 ms` | **`118.2 ms`** *(warm)* &middot; **`148.0 ms`** *(cold; `0 MB` `wgpu` at boot)* |
+| **Process Count** | 5–10 OS processes | 4–6 OS processes | **1 native process** (+ on-demand HW `ffmpeg`, `0` orphans on `⌘Q`) |
 | **Idle CPU (Watch Home)** | `3 – 9%` | `3 – 7%` | **`0.3% – 1.0%`** native idle (`0 FPS` settled spring gating) |
-| **Idle Memory** | `420 – 750 MB` | `320 – 580 MB` | **`150.9 – 154.5 MiB` RSS** (`210 MB` unified footprint, `0 KB` drift) |
-| **Audio DSP + 2048-pt FFT** | Web Audio + GC pauses | Web Audio + GC pauses | **`56.9 µs` combined** (`f64` EQ + `rustfft`, 0 GC) |
+| **Idle / Active Memory** | `420 – 750 MB` | `320 – 580 MB` | **`150.9 – 195.4 MiB` RSS** (`210 MB` idle footprint; `204.7 MiB` live 1080p) |
+| **Audio DSP + 2048-pt FFT** | Web Audio + GC pauses | Web Audio + GC pauses | **`80.8 µs` combined** (`f64` EQ + `rustfft`, 0 GC, `NaN`/denormal-safe) |
 
-### Audio DSP, SQLite WAL &amp; `1600×1066` Retina Metal Shaders
+### Audio DSP, SQLite WAL &amp; Retina Metal Shaders (`1600×900`, All 4 Clear 120Hz)
 
 | Subsystem / Visualizer | Workload | Measured Avg | Throughput / Headroom |
 |---|---|---|---|
-| **10-Band `f64` Parametric EQ** | 512 stereo frames + Pre-Amp + `-0.5 dBFS` Limiter | **`45.99 µs`** | **`231.9×`** real-time @ 48 kHz |
-| **2048-pt Hann `rustfft`** | FFT + 64 Bark bands + Spectral Flux beat onset | **`10.95 µs`** | **`730×`** under `< 8 ms` visual budget |
-| **Procedural Ambient Synth** | Vinyl Crackle + Warm Rain + Brown Noise (512 frames) | **`21.92 µs`** | **`486×`** real-time @ 48 kHz |
-| **SQLite WAL Write / Read** | History upsert / 50-row query / 140-bar waveform blob | **`6.10 / 36.52 / 5.42 µs`** | **`> 136×`** faster than `⌘K` 5 ms budget |
-| **Metal `Orb` Shader** | Blown liquid-crystal glass (`1600×1066` Retina) | **`8.69 ms`** | **`115.1 FPS`** |
-| **Metal `Silk` Shader** | Harmonic translucent ribbons (`1600×1066` Retina) | **`4.92 ms`** | **`203.3 FPS`** |
-| **Metal `Aurora` Shader** | True 3D Volumetric Polar Aurora + Mirror Lake (`1600×1066`) | **`8.10 ms`** | **`123.5 FPS`** (clears 120Hz ProMotion) |
+| **10-Band `f64` Parametric EQ** | 512 stereo frames + Pre-Amp + `-0.5 dBFS` Limiter | **`69.35 µs`** | **`153.8×`** real-time @ 48 kHz |
+| **2048-pt Hann `rustfft`** | FFT + 64 Bark bands + Spectral Flux beat onset | **`11.44 µs`** | **`699×`** under `< 8 ms` visual budget |
+| **Procedural Ambient Synth** | Vinyl Crackle + Warm Rain + Brown Noise (512 frames) | **`32.91 µs`** | **`324×`** real-time @ 48 kHz |
+| **SQLite WAL Write / Read** | History upsert / 50-row query / 140-bar waveform blob | **`7.89 / 36.74 / 12.25 µs`** | **`> 126×`** faster than 1 ms / `⌘K` budget |
+| **Metal `Orb` Shader** | Blown liquid-crystal glass (`1600×900` Retina) | **`7.68 ms`** | **`130.2 FPS`** (clears 120Hz ProMotion) |
+| **Metal `Silk` Shader** | Harmonic translucent ribbons (`1600×900` Retina) | **`4.87 ms`** | **`205.3 FPS`** |
+| **Metal `Aurora` Shader** | True 3D Volumetric Polar Aurora + Mirror Lake (`1600×900`) | **`7.91 ms`** | **`126.3 FPS`** (clears 120Hz ProMotion) |
 | **Pure-Vector `Pulse`** | 64-band Bark radial crown + orbital rings + vinyl disc | **`0 MB` `wgpu` VRAM** | Pure native GPUI Retina vector canvas |
-| **Metal `Lyrics` Backdrop** | Vocal-reactive optical bokeh (`1600×1066` Retina) | **`2.38 ms`** | **`420.3 FPS`** |
+| **Metal `Lyrics` Backdrop** | Vocal-reactive optical bokeh (`1600×900` Retina) | **`2.91 ms`** | **`344.0 FPS`** |
 
 ---
 
@@ -179,7 +192,7 @@
 
 ## Install &amp; Build
 
-**Requirements:** macOS 14.0+ (Apple Silicon `arm64`) and Homebrew media tools (`ffmpeg`, `yt-dlp`).
+**Requirements:** macOS 13.0+ (Apple Silicon `arm64`) and Homebrew media tools (`ffmpeg`, `yt-dlp`).
 
 ```bash
 brew install ffmpeg yt-dlp

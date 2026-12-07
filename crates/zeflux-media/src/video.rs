@@ -19,7 +19,7 @@
 //!   slots immediately while audio plays continuously without a single glitch!
 
 use crate::audio::AudioSharedState;
-use crate::waveform::{resolve_ffmpeg_bin, resolve_ffprobe_bin};
+use crate::waveform::{resolve_ffmpeg_bin, resolve_ffprobe_bin, run_command_with_timeout};
 use gpui::RenderImage;
 use image::{Frame, RgbaImage};
 use parking_lot::{Mutex, RwLock};
@@ -30,7 +30,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 use zeflux_core::PlaybackMode;
 
 /// Grace window before hard-killing the video `ffmpeg` subprocess & dropping frame buffers
@@ -365,23 +365,19 @@ fn resolve_video_meta(url: &str) -> ProbedVideoMeta {
         use_videotoolbox: url_supports_videotoolbox(url, None),
     };
 
-    let output = Command::new(resolve_ffprobe_bin())
-        .args([
-            "-v",
-            "error",
-            "-select_streams",
-            "v:0",
-            "-show_entries",
-            "stream=codec_name,width,height,avg_frame_rate,r_frame_rate",
-            "-of",
-            "csv=p=0:s=,",
-            url,
-        ])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output();
-
-    let Ok(out) = output else {
+    let mut cmd = Command::new(resolve_ffprobe_bin());
+    cmd.args([
+        "-v",
+        "error",
+        "-select_streams",
+        "v:0",
+        "-show_entries",
+        "stream=codec_name,width,height,avg_frame_rate,r_frame_rate",
+        "-of",
+        "csv=p=0:s=,",
+        url,
+    ]);
+    let Some(out) = run_command_with_timeout(&mut cmd, Duration::from_secs(5)) else {
         return fallback;
     };
     if !out.status.success() {
@@ -476,6 +472,61 @@ pub(crate) fn build_video_vf_filter(meta: &ProbedVideoMeta, speed: f32) -> Strin
     }
 }
 
+pub(crate) fn build_video_ffmpeg_args(
+    url: &str,
+    start_sec: f64,
+    meta: &ProbedVideoMeta,
+    speed: f32,
+    use_videotoolbox: bool,
+) -> Vec<String> {
+    let mut args = vec![
+        "-nostdin".to_string(),
+        "-loglevel".to_string(),
+        "warning".to_string(),
+    ];
+
+    if use_videotoolbox {
+        args.extend(["-hwaccel".to_string(), "videotoolbox".to_string()]);
+    }
+
+    if is_remote_http(url) {
+        args.extend([
+            "-reconnect".to_string(),
+            "1".to_string(),
+            "-reconnect_streamed".to_string(),
+            "1".to_string(),
+            "-reconnect_delay_max".to_string(),
+            "5".to_string(),
+            "-rw_timeout".to_string(),
+            "15000000".to_string(),
+            "-user_agent".to_string(),
+            HTTP_USER_AGENT.to_string(),
+        ]);
+    }
+
+    // Place `-ss` BEFORE `-i` for instant HTTP byte-range keyframe seeking!
+    if start_sec > 0.05 {
+        args.push("-ss".to_string());
+        args.push(format!("{start_sec:.3}"));
+    }
+
+    let vf = build_video_vf_filter(meta, speed);
+
+    args.extend([
+        "-i".to_string(),
+        url.to_string(),
+        "-an".to_string(),
+        "-vf".to_string(),
+        vf,
+        "-pix_fmt".to_string(),
+        "bgra".to_string(),
+        "-f".to_string(),
+        "rawvideo".to_string(),
+        "pipe:1".to_string(),
+    ]);
+    args
+}
+
 fn spawn_video_ffmpeg(
     url: &str,
     start_sec: f64,
@@ -483,49 +534,13 @@ fn spawn_video_ffmpeg(
     speed: f32,
     use_videotoolbox: bool,
 ) -> std::io::Result<Child> {
-    let mut cmd = Command::new(resolve_ffmpeg_bin());
-    cmd.args(["-nostdin", "-loglevel", "warning"]);
-
-    if use_videotoolbox {
-        cmd.args(["-hwaccel", "videotoolbox"]);
-    }
-
-    if is_remote_http(url) {
-        cmd.args([
-            "-reconnect",
-            "1",
-            "-reconnect_streamed",
-            "1",
-            "-reconnect_delay_max",
-            "3",
-            "-user_agent",
-            HTTP_USER_AGENT,
-        ]);
-    }
-
-    // Place `-ss` BEFORE `-i` for instant HTTP byte-range keyframe seeking!
-    if start_sec > 0.05 {
-        cmd.args(["-ss", &format!("{start_sec:.3}")]);
-    }
-
-    let vf = build_video_vf_filter(meta, speed);
-
-    cmd.args([
-        "-i",
-        url,
-        "-an",
-        "-vf",
-        &vf,
-        "-pix_fmt",
-        "bgra",
-        "-f",
-        "rawvideo",
-        "pipe:1",
-    ])
-    .stdin(Stdio::null())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped())
-    .spawn()
+    let args = build_video_ffmpeg_args(url, start_sec, meta, speed, use_videotoolbox);
+    Command::new(resolve_ffmpeg_bin())
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
 }
 
 /// Manages hardware-accelerated video decoding, A/V clock sync, 16x9 Ambient Aura EMA,
@@ -579,7 +594,11 @@ impl VideoController {
                     stop_ref,
                 );
             })
-            .expect("failed to spawn zeflux-video-vt thread");
+            .map_err(|e| {
+                error!(error = %e, "failed to spawn zeflux-video-vt thread");
+                e
+            })
+            .ok();
 
         Self {
             triple_buf,
@@ -589,7 +608,7 @@ impl VideoController {
             active_child,
             video_active,
             stop_flag,
-            handle: Mutex::new(Some(handle)),
+            handle: Mutex::new(handle),
         }
     }
 
@@ -695,17 +714,25 @@ impl VideoController {
     pub fn is_video_active(&self) -> bool {
         self.video_active.load(Ordering::Acquire)
     }
+
+    /// Gracefully stop the video decoder thread, kill/reap any active `ffmpeg` child,
+    /// and release all buffered BGRA video frames (idempotent).
+    pub fn shutdown(&self) {
+        self.stop_flag.store(true, Ordering::Release);
+        self.command_seq.fetch_add(1, Ordering::AcqRel);
+        self.kill_active_child_now();
+        if let Some(h) = self.handle.lock().take() {
+            let _ = h.join();
+        }
+        reap_shared_child(&self.active_child);
+        self.triple_buf.write().clear();
+        self.video_active.store(false, Ordering::Release);
+    }
 }
 
 impl Drop for VideoController {
     fn drop(&mut self) {
-        self.stop_flag.store(true, Ordering::Release);
-        self.command_seq.fetch_add(1, Ordering::AcqRel);
-        self.kill_active_child_now();
-        if let Some(h) = self.handle.get_mut().take() {
-            let _ = h.join();
-        }
-        self.triple_buf.write().clear();
+        self.shutdown();
     }
 }
 
@@ -875,6 +902,8 @@ fn run_video_supervisor(
     let mut active: Option<ActiveVideoProcess> = None;
     let mut last_seen_seq = u64::MAX;
     let mut aura_state = aura_rgb.load();
+    // Reusable scratch buffer eliminates 3.5 MB/frame heap churn when A/V sync drops behind frames!
+    let mut reusable_buf: Vec<u8> = Vec::new();
 
     while !stop_flag.load(Ordering::Acquire) {
         let cur_seq = command_seq.load(Ordering::Acquire);
@@ -988,12 +1017,14 @@ fn run_video_supervisor(
             continue;
         }
 
-        // Read exactly one BGRA frame from ffmpeg stdout
+        // Read exactly one BGRA frame from ffmpeg stdout into reusable scratch buffer
         let frame_bytes = (proc.meta.out_width as usize) * (proc.meta.out_height as usize) * 4;
-        let mut buf = vec![0u8; frame_bytes];
+        if reusable_buf.len() != frame_bytes {
+            reusable_buf.resize(frame_bytes, 0);
+        }
         if read_exact_interruptible(
             &mut proc.stdout,
-            &mut buf,
+            &mut reusable_buf,
             &stop_flag,
             &command_seq,
             last_seen_seq,
@@ -1016,6 +1047,7 @@ fn run_video_supervisor(
             // - Convert media-time lead into wall-clock sleep (`lead_media / speed`).
             // - When behind audio (`lead_wall < -0.14s`), drop at most 2 consecutive frames so
             //   video catches up smoothly while ALWAYS staying visibly animated (never frozen!).
+            //   Notice: continuing reuses `reusable_buf` with ZERO heap allocation!
             let audio_sec = audio_state.position_sec();
             let lead_wall = (pts_sec - audio_sec) / speed;
 
@@ -1048,17 +1080,21 @@ fn run_video_supervisor(
             // Compute 16x9 perimeter Ambient Cinema Aura + 220ms temporal EMA
             let dt = proc.last_frame_time.elapsed().as_secs_f32();
             proc.last_frame_time = Instant::now();
-            let raw_aura =
-                sample_perimeter_aura_bgra(&buf, proc.meta.out_width, proc.meta.out_height);
+            let raw_aura = sample_perimeter_aura_bgra(
+                &reusable_buf,
+                proc.meta.out_width,
+                proc.meta.out_height,
+            );
             aura_state = ema_smooth_aura(aura_state, raw_aura, dt);
             aura_rgb.store(aura_state);
 
-            // Publish into strictly bounded triple-buffered slot
+            // Transfer frame ownership zero-copy into strictly bounded triple-buffered slot
+            let published_buf = std::mem::take(&mut reusable_buf);
             triple_buf.write().publish(
                 proc.meta.out_width,
                 proc.meta.out_height,
                 pts_sec,
-                buf,
+                published_buf,
             );
         } else if command_seq.load(Ordering::Acquire) == last_seen_seq
             && !stop_flag.load(Ordering::Acquire)

@@ -1,4 +1,8 @@
 use crate::innertube::select_best_16_9_thumbnail;
+use crate::http::{
+    run_command_with_timeout, sanitize_ytdlp_search_query, validate_ytdlp_playlist_url,
+    validate_ytdlp_target, MAX_SUBPROCESS_STDERR_BYTES, MAX_SUBPROCESS_STDOUT_BYTES,
+};
 use crate::text::sanitize_display_text;
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Deserializer};
@@ -897,7 +901,7 @@ impl YtDlpResolver {
         prefer_cookies_first: bool,
         max_video_height: Option<u32>,
     ) -> Result<ResolvedMedia> {
-        let target = normalize_target_url(video_id_or_url);
+        let target = validate_ytdlp_target(video_id_or_url)?;
         let plan = build_resolve_attempt_plan(cookies_path.is_some(), prefer_cookies_first);
         let mut last_stderr = String::new();
 
@@ -929,16 +933,22 @@ impl YtDlpResolver {
                 args.push("--extractor-args".to_string());
                 args.push(format!("youtube:player_client={client}"));
             }
+            args.push("--".to_string());
             args.push(target.clone());
 
-            let run = tokio::time::timeout(
+            let mut cmd = Command::new(&self.binary);
+            cmd.args(&args);
+
+            let run = run_command_with_timeout(
+                cmd,
                 Duration::from_secs(25),
-                Command::new(&self.binary).args(&args).output(),
+                MAX_SUBPROCESS_STDOUT_BYTES,
+                MAX_SUBPROCESS_STDERR_BYTES,
             )
             .await;
 
             match run {
-                Ok(Ok(output)) if output.status.success() => {
+                Ok(output) if output.status.success() => {
                     if let Ok(stdout) = String::from_utf8(output.stdout) {
                         match parse_ytdlp_info_json_with_max_height(&stdout, max_video_height) {
                             Ok(resolved)
@@ -961,7 +971,7 @@ impl YtDlpResolver {
                         }
                     }
                 }
-                Ok(Ok(output)) => {
+                Ok(output) => {
                     last_stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
                     debug!(
                         "Attempt {} failed for {target}: {}",
@@ -972,12 +982,14 @@ impl YtDlpResolver {
                         break;
                     }
                 }
-                Ok(Err(err)) => {
-                    return Err(anyhow!("failed to spawn {:?}: {err}", self.binary));
-                }
-                Err(_) => {
-                    last_stderr = "timed out".to_string();
-                    debug!("Attempt {} timed out for {target}", idx + 1);
+                Err(err) => {
+                    let msg = err.to_string();
+                    if msg.contains("timed out") {
+                        last_stderr = "timed out".to_string();
+                        debug!("Attempt {} timed out for {target}", idx + 1);
+                    } else {
+                        return Err(anyhow!("failed to run {:?}: {msg}", self.binary));
+                    }
                 }
             }
         }
@@ -985,26 +997,29 @@ impl YtDlpResolver {
         Err(anyhow!("{}", format_ytdlp_error(&last_stderr)))
     }
 
-    /// Fallback YouTube search via `yt-dlp --flat-playlist -J ytsearchN:query`.
+    /// Fallback YouTube search via `yt-dlp --flat-playlist -J -- ytsearchN:query`.
     pub async fn search(
         &self,
         query: &str,
         max_results: usize,
         music_only: bool,
     ) -> Result<Vec<MediaItem>> {
+        let clean_query = sanitize_ytdlp_search_query(query)?;
         let count = max_results.clamp(1, 30);
-        let spec = format!("ytsearch{count}:{}", query.trim());
+        let spec = format!("ytsearch{count}:{clean_query}");
         debug!("Searching via {:?}: {spec}", self.binary);
 
-        let output = tokio::time::timeout(
+        let mut cmd = Command::new(&self.binary);
+        cmd.args(["--flat-playlist", "-J", "--no-warnings", "--", &spec]);
+
+        let output = run_command_with_timeout(
+            cmd,
             Duration::from_secs(20),
-            Command::new(&self.binary)
-                .args(["--flat-playlist", "-J", "--no-warnings", &spec])
-                .output(),
+            MAX_SUBPROCESS_STDOUT_BYTES,
+            MAX_SUBPROCESS_STDERR_BYTES,
         )
         .await
-        .map_err(|_| anyhow!("yt-dlp search timed out"))?
-        .with_context(|| format!("failed to spawn {:?}", self.binary))?;
+        .map_err(|err| anyhow!("yt-dlp search failed: {err}"))?;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1022,23 +1037,27 @@ impl YtDlpResolver {
         max_items: usize,
         is_music: bool,
     ) -> Result<Vec<MediaItem>> {
+        let validated_url = validate_ytdlp_playlist_url(playlist_url)?;
         let limit = max_items.clamp(1, 100).to_string();
-        let output = tokio::time::timeout(
+        let mut cmd = Command::new(&self.binary);
+        cmd.args([
+            "--flat-playlist",
+            "-J",
+            "--no-warnings",
+            "--playlist-end",
+            &limit,
+            "--",
+            &validated_url,
+        ]);
+
+        let output = run_command_with_timeout(
+            cmd,
             Duration::from_secs(25),
-            Command::new(&self.binary)
-                .args([
-                    "--flat-playlist",
-                    "-J",
-                    "--no-warnings",
-                    "--playlist-end",
-                    &limit,
-                    playlist_url,
-                ])
-                .output(),
+            MAX_SUBPROCESS_STDOUT_BYTES,
+            MAX_SUBPROCESS_STDERR_BYTES,
         )
         .await
-        .map_err(|_| anyhow!("yt-dlp playlist resolution timed out"))?
-        .with_context(|| format!("failed to spawn {:?}", self.binary))?;
+        .map_err(|err| anyhow!("yt-dlp playlist resolution failed: {err}"))?;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);

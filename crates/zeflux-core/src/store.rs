@@ -10,10 +10,83 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use uuid::Uuid;
 
 const PREF_KEY_USER: &str = "user_preferences";
 const PREF_KEY_APP_SETTINGS: &str = "app_settings";
+
+/// Maximum persisted watch/listen history rows retained in SQLite.
+pub const MAX_HISTORY_ROWS: usize = 5_000;
+/// Maximum cached waveform peak envelopes retained in SQLite.
+pub const MAX_WAVEFORM_CACHE_ROWS: usize = 2_000;
+/// Maximum Smart Subscription Inbox seen markers retained in SQLite.
+pub const MAX_INBOX_SEEN_ROWS: usize = 10_000;
+/// Expiration window (90 days) for cached waveform peak envelopes.
+pub const WAVEFORM_CACHE_TTL_SECS: i64 = 90 * 24 * 3600;
+/// Expiration window (180 days) for Smart Inbox seen markers.
+pub const INBOX_SEEN_TTL_SECS: i64 = 180 * 24 * 3600;
+/// Periodic write interval for opportunistic background cap pruning.
+const PRUNE_WRITE_INTERVAL: u32 = 64;
+
+/// Summary of rows removed during SQLite maintenance pruning.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MaintenanceReport {
+    pub history_pruned: usize,
+    pub waveforms_pruned: usize,
+    pub inbox_seen_pruned: usize,
+}
+
+/// Result of a SQLite `PRAGMA wal_checkpoint(TRUNCATE)` flush.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WalCheckpointStats {
+    pub busy: i64,
+    pub log_frames: i64,
+    pub checkpointed_frames: i64,
+}
+
+/// Creates `dir` (including missing parents) and enforces owner-only `0o700` permissions on Unix.
+pub fn ensure_private_dir(dir: &Path) -> Result<()> {
+    std::fs::create_dir_all(dir)
+        .with_context(|| format!("failed to create directory {}", dir.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
+}
+
+/// Enforces owner-only `0o600` permissions on an existing sensitive file on Unix.
+pub fn harden_file_permissions(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if path.exists() {
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+}
+
+fn sanitize_non_negative_f64(value: f64) -> f64 {
+    if value.is_finite() && value > 0.0 {
+        value
+    } else {
+        0.0
+    }
+}
+
+fn sanitize_clamped_f32(value: f32, min: f32, max: f32, fallback: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(min, max)
+    } else {
+        fallback.clamp(min, max)
+    }
+}
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS subscriptions (
@@ -61,6 +134,9 @@ CREATE TABLE IF NOT EXISTS waveform_peaks (
     peaks_blob BLOB NOT NULL,
     updated_at INTEGER NOT NULL
 );
+
+CREATE INDEX IF NOT EXISTS idx_waveform_peaks_updated_at
+    ON waveform_peaks(updated_at DESC);
 
 CREATE TABLE IF NOT EXISTS dsp_presets (
     name          TEXT PRIMARY KEY,
@@ -132,6 +208,18 @@ CREATE INDEX IF NOT EXISTS idx_inbox_seen_account
 pub struct ZefluxStore {
     conn: Mutex<Connection>,
     db_path: Option<PathBuf>,
+    writes_since_prune: AtomicU32,
+}
+
+impl Drop for ZefluxStore {
+    fn drop(&mut self) {
+        // Best-effort passive WAL checkpoint on drop so clean exits leave minimal WAL residue.
+        let conn = self.conn.get_mut();
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+        if let Some(ref path) = self.db_path {
+            Self::harden_db_files(path);
+        }
+    }
 }
 
 impl ZefluxStore {
@@ -153,13 +241,25 @@ impl ZefluxStore {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).with_context(|| {
-                format!("failed to create database directory {}", parent.display())
-            })?;
+            let parent_existed = parent.exists();
+            let is_zeflux_dir = parent
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|name| name.eq_ignore_ascii_case("zeflux"));
+            if !parent_existed || is_zeflux_dir {
+                ensure_private_dir(parent)?;
+            } else {
+                std::fs::create_dir_all(parent).with_context(|| {
+                    format!("failed to create database directory {}", parent.display())
+                })?;
+            }
         }
         let conn = Connection::open(&path)
             .with_context(|| format!("failed to open SQLite database at {}", path.display()))?;
-        Self::init(conn, Some(path))
+        let store = Self::init(conn, Some(path.clone()))?;
+        Self::harden_db_files(&path);
+        let _ = store.run_maintenance();
+        Ok(store)
     }
 
     /// Open an isolated in-memory SQLite database (ideal for unit tests).
@@ -172,8 +272,11 @@ impl ZefluxStore {
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
+             PRAGMA busy_timeout = 5000;
              PRAGMA foreign_keys = ON;
-             PRAGMA busy_timeout = 5000;",
+             PRAGMA temp_store = MEMORY;
+             PRAGMA cache_size = -8000;
+             PRAGMA wal_autocheckpoint = 1000;",
         )
         .context("failed to configure SQLite pragmas")?;
         conn.execute_batch(SCHEMA_SQL)
@@ -181,7 +284,133 @@ impl ZefluxStore {
         Ok(Self {
             conn: Mutex::new(conn),
             db_path,
+            writes_since_prune: AtomicU32::new(0),
         })
+    }
+
+    fn harden_db_files(path: &Path) {
+        harden_file_permissions(path);
+        let base = path.as_os_str();
+        for suffix in ["-wal", "-shm"] {
+            let mut sidecar = base.to_os_string();
+            sidecar.push(suffix);
+            harden_file_permissions(&PathBuf::from(sidecar));
+        }
+    }
+
+    /// Prunes playback history beyond `max_rows` (retaining the most recently played entries).
+    pub fn prune_history(&self, max_rows: usize) -> Result<usize> {
+        let conn = self.conn.lock();
+        let deleted = conn.execute(
+            "DELETE FROM history
+             WHERE item_id NOT IN (
+                 SELECT item_id FROM history
+                 ORDER BY played_at DESC
+                 LIMIT ?1
+             )",
+            params![max_rows as i64],
+        )?;
+        Ok(deleted)
+    }
+
+    /// Expires stale waveform caches older than `max_age_secs` and trims rows beyond `max_rows`.
+    pub fn prune_waveform_cache(&self, max_rows: usize, max_age_secs: i64) -> Result<usize> {
+        let conn = self.conn.lock();
+        let cutoff = Utc::now().timestamp().saturating_sub(max_age_secs.max(0));
+        let expired = conn.execute(
+            "DELETE FROM waveform_peaks WHERE updated_at < ?1",
+            params![cutoff],
+        )?;
+        let capped = conn.execute(
+            "DELETE FROM waveform_peaks
+             WHERE media_id NOT IN (
+                 SELECT media_id FROM waveform_peaks
+                 ORDER BY updated_at DESC
+                 LIMIT ?1
+             )",
+            params![max_rows as i64],
+        )?;
+        Ok(expired + capped)
+    }
+
+    /// Expires stale Smart Subscription Inbox seen markers older than `max_age_secs`
+    /// and trims rows beyond `max_rows`.
+    pub fn prune_inbox_seen(&self, max_rows: usize, max_age_secs: i64) -> Result<usize> {
+        let conn = self.conn.lock();
+        let cutoff = Utc::now().timestamp().saturating_sub(max_age_secs.max(0));
+        let expired = conn.execute(
+            "DELETE FROM inbox_seen WHERE seen_at < ?1",
+            params![cutoff],
+        )?;
+        let capped = conn.execute(
+            "DELETE FROM inbox_seen
+             WHERE rowid NOT IN (
+                 SELECT rowid FROM inbox_seen
+                 ORDER BY seen_at DESC
+                 LIMIT ?1
+             )",
+            params![max_rows as i64],
+        )?;
+        Ok(expired + capped)
+    }
+
+    /// Runs bounded-growth pruning across history, waveform cache, and inbox seen markers,
+    /// followed by SQLite query planner optimization (`PRAGMA optimize`).
+    pub fn run_maintenance(&self) -> Result<MaintenanceReport> {
+        let history_pruned = self.prune_history(MAX_HISTORY_ROWS)?;
+        let waveforms_pruned =
+            self.prune_waveform_cache(MAX_WAVEFORM_CACHE_ROWS, WAVEFORM_CACHE_TTL_SECS)?;
+        let inbox_seen_pruned =
+            self.prune_inbox_seen(MAX_INBOX_SEEN_ROWS, INBOX_SEEN_TTL_SECS)?;
+        {
+            let conn = self.conn.lock();
+            let _ = conn.execute_batch("PRAGMA optimize;");
+        }
+        Ok(MaintenanceReport {
+            history_pruned,
+            waveforms_pruned,
+            inbox_seen_pruned,
+        })
+    }
+
+    /// Flushes and truncates the SQLite WAL cleanly (`PRAGMA wal_checkpoint(TRUNCATE)`).
+    /// Safe to invoke on graceful app shutdown.
+    pub fn checkpoint_wal(&self) -> Result<WalCheckpointStats> {
+        let stats = {
+            let conn = self.conn.lock();
+            let _ = conn.execute_batch("PRAGMA optimize;");
+            conn.query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |row| {
+                Ok(WalCheckpointStats {
+                    busy: row.get(0)?,
+                    log_frames: row.get(1)?,
+                    checkpointed_frames: row.get(2)?,
+                })
+            })
+            .unwrap_or_default()
+        };
+        if let Some(ref path) = self.db_path {
+            Self::harden_db_files(path);
+        }
+        Ok(stats)
+    }
+
+    /// Graceful shutdown helper: prunes bounded caches and truncates the WAL journal cleanly.
+    pub fn shutdown(&self) -> Result<WalCheckpointStats> {
+        let _ = self.run_maintenance();
+        self.checkpoint_wal()
+    }
+
+    fn maybe_opportunistic_prune(&self) {
+        let count = self.writes_since_prune.fetch_add(1, Ordering::Relaxed) + 1;
+        if count >= PRUNE_WRITE_INTERVAL
+            && self
+                .writes_since_prune
+                .compare_exchange(count, 0, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            let _ = self.prune_history(MAX_HISTORY_ROWS);
+            let _ = self.prune_waveform_cache(MAX_WAVEFORM_CACHE_ROWS, WAVEFORM_CACHE_TTL_SECS);
+        }
     }
 
     /// Returns total SQLite database footprint in bytes (including `-wal` and `-shm` sidecars
@@ -420,28 +649,33 @@ impl ZefluxStore {
     // -------------------------------------------------------------------------
 
     pub fn record_history(&self, item: &MediaItem, position_sec: f64) -> Result<()> {
-        let conn = self.conn.lock();
-        let now = Utc::now().timestamp();
-        let item_json = serde_json::to_string(item)?;
-        conn.execute(
-            "INSERT INTO history (item_id, item_json, position_sec, played_at, play_count)
-             VALUES (?1, ?2, ?3, ?4, 1)
-             ON CONFLICT(item_id) DO UPDATE SET
-                 item_json = excluded.item_json,
-                 position_sec = excluded.position_sec,
-                 played_at = excluded.played_at,
-                 play_count = history.play_count + 1",
-            params![item.id, item_json, position_sec.max(0.0), now],
-        )?;
+        {
+            let conn = self.conn.lock();
+            let now = Utc::now().timestamp();
+            let item_json = serde_json::to_string(item)?;
+            let safe_pos = sanitize_non_negative_f64(position_sec);
+            conn.execute(
+                "INSERT INTO history (item_id, item_json, position_sec, played_at, play_count)
+                 VALUES (?1, ?2, ?3, ?4, 1)
+                 ON CONFLICT(item_id) DO UPDATE SET
+                     item_json = excluded.item_json,
+                     position_sec = excluded.position_sec,
+                     played_at = excluded.played_at,
+                     play_count = history.play_count + 1",
+                params![item.id, item_json, safe_pos, now],
+            )?;
+        }
+        self.maybe_opportunistic_prune();
         Ok(())
     }
 
     pub fn update_playback_position(&self, item_id: &str, position_sec: f64) -> Result<()> {
         let conn = self.conn.lock();
         let now = Utc::now().timestamp();
+        let safe_pos = sanitize_non_negative_f64(position_sec);
         conn.execute(
             "UPDATE history SET position_sec = ?1, played_at = ?2 WHERE item_id = ?3",
-            params![position_sec.max(0.0), now, item_id],
+            params![safe_pos, now, item_id],
         )?;
         Ok(())
     }
@@ -509,20 +743,24 @@ impl ZefluxStore {
     // -------------------------------------------------------------------------
 
     pub fn save_waveform_peaks(&self, media_id: &str, peaks: &[f32]) -> Result<()> {
-        let conn = self.conn.lock();
-        let now = Utc::now().timestamp();
-        let mut blob = Vec::with_capacity(peaks.len() * 4);
-        for &p in peaks {
-            blob.extend_from_slice(&p.to_le_bytes());
+        {
+            let conn = self.conn.lock();
+            let now = Utc::now().timestamp();
+            let mut blob = Vec::with_capacity(peaks.len().saturating_mul(4));
+            for &p in peaks {
+                let safe = sanitize_clamped_f32(p, 0.0, 1.0, 0.0);
+                blob.extend_from_slice(&safe.to_le_bytes());
+            }
+            conn.execute(
+                "INSERT INTO waveform_peaks (media_id, peaks_blob, updated_at)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(media_id) DO UPDATE SET
+                     peaks_blob = excluded.peaks_blob,
+                     updated_at = excluded.updated_at",
+                params![media_id, blob, now],
+            )?;
         }
-        conn.execute(
-            "INSERT INTO waveform_peaks (media_id, peaks_blob, updated_at)
-             VALUES (?1, ?2, ?3)
-             ON CONFLICT(media_id) DO UPDATE SET
-                 peaks_blob = excluded.peaks_blob,
-                 updated_at = excluded.updated_at",
-            params![media_id, blob, now],
-        )?;
+        self.maybe_opportunistic_prune();
         Ok(())
     }
 
@@ -538,7 +776,8 @@ impl ZefluxStore {
         Ok(blob.map(|bytes| {
             bytes
                 .chunks_exact(4)
-                .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+                .filter_map(|chunk| <[u8; 4]>::try_from(chunk).ok())
+                .map(f32::from_le_bytes)
                 .collect()
         }))
     }
@@ -610,10 +849,10 @@ impl ZefluxStore {
         preamp_db: f32,
         gains_db: [f32; 10],
     ) -> Result<CustomEqPreset> {
-        let clamped_preamp = preamp_db.clamp(-12.0, 12.0);
+        let clamped_preamp = sanitize_clamped_f32(preamp_db, -12.0, 12.0, 0.0);
         let mut clamped_gains = [0.0f32; 10];
         for (dst, &src) in clamped_gains.iter_mut().zip(gains_db.iter()) {
-            *dst = src.clamp(-12.0, 12.0);
+            *dst = sanitize_clamped_f32(src, -12.0, 12.0, 0.0);
         }
         let now = Utc::now().timestamp();
         let gains_json = serde_json::to_string(&clamped_gains)?;
@@ -717,7 +956,7 @@ impl ZefluxStore {
                 record.thumbnail_url,
                 kind_json,
                 status_json,
-                record.progress_pct.clamp(0.0, 100.0),
+                sanitize_clamped_f32(record.progress_pct, 0.0, 100.0, 0.0),
                 record.speed_text,
                 record.eta_text,
                 output_path_str,
@@ -1520,5 +1759,101 @@ mod tests {
         let remaining = store.list_history(10).unwrap();
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].item.id, "vid_b");
+    }
+
+    #[test]
+    fn production_pragmas_pruning_checkpoint_and_unix_permissions() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("zeflux_prod_test_{}", Uuid::new_v4()));
+        let tmp_db = tmp_dir.join("zeflux.db");
+
+        {
+            let store = ZefluxStore::open(&tmp_db).unwrap();
+
+            // Verify production SQLite PRAGMAs are active.
+            {
+                let conn = store.conn.lock();
+                let fk: i64 = conn
+                    .query_row("PRAGMA foreign_keys;", [], |r| r.get(0))
+                    .unwrap();
+                let temp_store: i64 = conn
+                    .query_row("PRAGMA temp_store;", [], |r| r.get(0))
+                    .unwrap();
+                let cache_size: i64 = conn
+                    .query_row("PRAGMA cache_size;", [], |r| r.get(0))
+                    .unwrap();
+                let wal_auto: i64 = conn
+                    .query_row("PRAGMA wal_autocheckpoint;", [], |r| r.get(0))
+                    .unwrap();
+                assert_eq!(fk, 1);
+                assert_eq!(temp_store, 2); // MEMORY
+                assert_eq!(cache_size, -8000);
+                assert_eq!(wal_auto, 1000);
+            }
+
+            // Verify Unix permissions (0o700 dir, 0o600 db file).
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let dir_mode = std::fs::metadata(&tmp_dir).unwrap().permissions().mode() & 0o777;
+                let db_mode = std::fs::metadata(&tmp_db).unwrap().permissions().mode() & 0o777;
+                assert_eq!(dir_mode, 0o700);
+                assert_eq!(db_mode, 0o600);
+            }
+
+            // Insert 8 history items with explicit distinct timestamps and prune to 3.
+            for idx in 0..8_i64 {
+                let item = MediaItem::from_youtube(
+                    format!("vid_{idx}"),
+                    format!("Title {idx}"),
+                    "Channel",
+                );
+                let json = serde_json::to_string(&item).unwrap();
+                store
+                    .conn
+                    .lock()
+                    .execute(
+                        "INSERT INTO history (item_id, item_json, position_sec, played_at, play_count)
+                         VALUES (?1, ?2, 0.0, ?3, 1)",
+                        params![item.id, json, 1_700_000_000 + idx],
+                    )
+                    .unwrap();
+            }
+            assert_eq!(store.prune_history(3).unwrap(), 5);
+            let kept = store.list_history(10).unwrap();
+            assert_eq!(kept.len(), 3);
+            assert_eq!(kept[0].item.id, "vid_7");
+            assert_eq!(kept[2].item.id, "vid_5");
+
+            // Insert stale waveform + fresh waveform, verify TTL + cap pruning.
+            store
+                .conn
+                .lock()
+                .execute(
+                    "INSERT INTO waveform_peaks (media_id, peaks_blob, updated_at) VALUES (?1, ?2, ?3)",
+                    params!["stale", vec![0u8; 4], 1_000_i64],
+                )
+                .unwrap();
+            store.save_waveform_peaks("fresh_1", &[0.5, f32::NAN]).unwrap();
+            store.save_waveform_peaks("fresh_2", &[0.25]).unwrap();
+            assert_eq!(
+                store.load_waveform_peaks("fresh_1").unwrap(),
+                Some(vec![0.5, 0.0])
+            );
+            assert_eq!(store.prune_waveform_cache(1, 3600).unwrap(), 2);
+
+            // Non-finite inputs sanitize cleanly without corrupting SQLite / JSON.
+            let eq = store
+                .save_custom_eq_preset("Safe", f32::NAN, [f32::INFINITY; 10])
+                .unwrap();
+            assert_eq!(eq.preamp_db, 0.0);
+            assert_eq!(eq.gains_db, [0.0; 10]);
+
+            // Graceful shutdown flushes WAL cleanly.
+            let stats = store.shutdown().unwrap();
+            assert_eq!(stats.busy, 0);
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

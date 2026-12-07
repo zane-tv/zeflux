@@ -412,4 +412,179 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn resolve_target_extent_preserves_aspect_ratio_and_handles_edge_cases() {
+        // Zero dimensions return None cleanly
+        assert_eq!(resolve_target_extent(0, 600, 2.0, EcoRenderPolicy::Full120Fps), None);
+        assert_eq!(resolve_target_extent(1000, 0, 2.0, EcoRenderPolicy::Full120Fps), None);
+
+        // Non-finite or negative DPI falls back safely to 1.0x
+        let nan_dpi = resolve_target_extent(1280, 720, f32::NAN, EcoRenderPolicy::Full120Fps)
+            .expect("nan dpi fallback");
+        let neg_dpi = resolve_target_extent(1280, 720, -4.0, EcoRenderPolicy::Full120Fps)
+            .expect("neg dpi fallback");
+        assert_eq!(nan_dpi, neg_dpi);
+        assert!(nan_dpi.0 <= 1600 && nan_dpi.1 <= 1066);
+
+        // 6K Pro Display XDR (3008x1692 @ 2x) stays bounded under 1600x1066 AND preserves 16:9 aspect
+        let xdr = resolve_target_extent(3008, 1692, 2.0, EcoRenderPolicy::Full120Fps)
+            .expect("6K bounded extent");
+        assert!(xdr.0 <= 1600 && xdr.1 <= 1066);
+        assert_eq!(xdr.0 % 2, 0);
+        assert_eq!(xdr.1 % 2, 0);
+        let xdr_aspect = (xdr.0 as f32) / (xdr.1 as f32);
+        assert!(
+            (xdr_aspect - (16.0 / 9.0)).abs() < 0.03,
+            "6K aspect ratio must be preserved, got {}x{} ({xdr_aspect:.3})",
+            xdr.0,
+            xdr.1
+        );
+
+        // 21:9 ultra-wide (3440x1440 @ 1x) preserves 2.39:1 aspect cleanly
+        let uw = resolve_target_extent(3440, 1440, 1.0, EcoRenderPolicy::Full120Fps)
+            .expect("ultrawide bounded extent");
+        assert!(uw.0 <= 1600 && uw.1 <= 1066);
+        let uw_aspect = (uw.0 as f32) / (uw.1 as f32);
+        assert!(
+            (uw_aspect - (3440.0 / 1440.0)).abs() < 0.05,
+            "21:9 aspect ratio must be preserved, got {}x{} ({uw_aspect:.3})",
+            uw.0,
+            uw.1
+        );
+
+        // Extreme u32::MAX inputs never overflow or panic
+        let huge = resolve_target_extent(u32::MAX, u32::MAX, f32::INFINITY, EcoRenderPolicy::Full120Fps)
+            .expect("huge dimensions clamped");
+        assert!(huge.0 <= 1600 && huge.1 <= 1066 && huge.0 >= 64 && huge.1 >= 64);
+    }
+
+    #[test]
+    fn render_into_reuses_readback_buffer_with_zero_reallocation() {
+        let lazy = LazyShaderEngine::new();
+        let mut buf = Vec::new();
+
+        // Pulse & Suspended must NEVER initialize wgpu/Metal via render_into
+        let pulse_req = ShaderRenderRequest {
+            mode: VisualizerMode::Pulse,
+            logical_width: 320,
+            logical_height: 180,
+            ..Default::default()
+        };
+        assert!(lazy.render_into(&pulse_req, &mut buf).is_none());
+        assert!(!lazy.is_initialized());
+
+        let req = ShaderRenderRequest {
+            mode: VisualizerMode::Silk,
+            logical_width: 320,
+            logical_height: 180,
+            dpi_scale: 1.0,
+            eco_policy: EcoRenderPolicy::Full120Fps,
+            ..Default::default()
+        };
+        let (w, h, _) = lazy
+            .render_into(&req, &mut buf)
+            .expect("first render_into must succeed");
+        assert_eq!(buf.len(), (w * h * 4) as usize);
+        let stable_ptr = buf.as_ptr();
+        let stable_cap = buf.capacity();
+
+        // Subsequent steady-state frames must reuse the exact same heap allocation!
+        for i in 1..6 {
+            let mut next_req = req.clone();
+            next_req.time_sec = i as f32 * 0.25;
+            let (nw, nh, _) = lazy
+                .render_into(&next_req, &mut buf)
+                .expect("steady render_into must succeed");
+            assert_eq!((nw, nh), (w, h));
+            assert_eq!(buf.as_ptr(), stable_ptr, "readback buffer must not reallocate");
+            assert_eq!(buf.capacity(), stable_cap, "readback capacity must stay fixed");
+        }
+    }
+
+    #[test]
+    fn nan_and_extreme_uniforms_render_cleanly_without_panic() {
+        let engine = ShaderEngine::new();
+        let bad_metrics = AudioMetrics {
+            sub_bass: f32::NAN,
+            bass: f32::INFINITY,
+            low_mid: f32::NEG_INFINITY,
+            mid: 42.0,
+            vocal: -9.0,
+            treble: f32::NAN,
+            rms: f32::INFINITY,
+            beat_pulse: f32::NAN,
+            flux: f32::NEG_INFINITY,
+            centroid: f32::NAN,
+            bands: [f32::NAN; 64],
+        };
+        let req = ShaderRenderRequest {
+            mode: VisualizerMode::Aurora,
+            logical_width: 192,
+            logical_height: 128,
+            dpi_scale: f32::NAN,
+            eco_policy: EcoRenderPolicy::Eco30Fps,
+            time_sec: f32::INFINITY,
+            delta_time: f32::NAN,
+            atmosphere_t: f32::NAN,
+            morph_t: f32::NEG_INFINITY,
+            is_playing: true,
+            playback_progress: f32::NAN,
+            scene_seed: f32::NAN,
+            track_palette: [[f32::NAN, 2.0, -1.0]; 3],
+            metrics: bad_metrics,
+        };
+        let frame = engine
+            .render_frame(&req)
+            .expect("sanitized NaN/Inf uniforms must still render cleanly");
+        assert_eq!(frame.bgra.len(), (frame.width * frame.height * 4) as usize);
+        assert_eq!(frame.bgra[3], 255);
+    }
+
+    #[test]
+    fn rendered_shader_frame_mismatched_dimensions_never_panics() {
+        let bad = RenderedShaderFrame {
+            width: 128,
+            height: 128,
+            bgra: Vec::new(),
+            backend: RenderBackend::CpuFallback,
+        };
+        let img = bad.into_render_image();
+        assert_eq!(img.frame_count(), 1);
+    }
+
+    #[test]
+    fn canvas_edge_cases_never_panic_on_tiny_negative_or_nan_bounds() {
+        let neg_bounds = gpui::Bounds::new(
+            gpui::point(gpui::px(0.0), gpui::px(0.0)),
+            gpui::size(gpui::px(-10.0), gpui::px(50.0)),
+        );
+        let nan_bounds = gpui::Bounds::new(
+            gpui::point(gpui::px(f32::NAN), gpui::px(0.0)),
+            gpui::size(gpui::px(300.0), gpui::px(120.0)),
+        );
+        let tiny_bounds = gpui::Bounds::new(
+            gpui::point(gpui::px(0.0), gpui::px(0.0)),
+            gpui::size(gpui::px(4.0), gpui::px(4.0)),
+        );
+        let ok_bounds = gpui::Bounds::new(
+            gpui::point(gpui::px(0.0), gpui::px(0.0)),
+            gpui::size(gpui::px(300.0), gpui::px(120.0)),
+        );
+
+        assert!(canvas::valid_bounds(neg_bounds, 1.0, 1.0).is_none());
+        assert!(canvas::valid_bounds(nan_bounds, 1.0, 1.0).is_none());
+        assert!(canvas::valid_bounds(tiny_bounds, 64.0, 64.0).is_none());
+        assert!(canvas::valid_bounds(ok_bounds, 24.0, 20.0).is_some());
+
+        assert_eq!(canvas::clamp_finite(f32::NAN, 0.0, 10.0, 2.0), 2.0);
+        assert_eq!(canvas::clamp_finite(f32::INFINITY, 0.0, 10.0, 2.0), 2.0);
+        assert_eq!(canvas::clamp_finite(-5.0, 0.0, 10.0, 2.0), 0.0);
+
+        assert!(eq_curve_hit_test(neg_bounds, gpui::point(gpui::px(10.0), gpui::px(10.0))).is_none());
+        assert!(eq_curve_hit_test(nan_bounds, gpui::point(gpui::px(10.0), gpui::px(10.0))).is_none());
+        assert!(eq_curve_hit_test(ok_bounds, gpui::point(gpui::px(f32::NAN), gpui::px(10.0))).is_none());
+        assert!(!canvas::pointer_within_glow_margin(nan_bounds, 10.0, 10.0, 148.0));
+        assert!(!canvas::pointer_within_glow_margin(ok_bounds, 10.0, 10.0, f32::NAN));
+    }
 }

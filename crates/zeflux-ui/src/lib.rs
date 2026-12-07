@@ -131,6 +131,7 @@ impl Render for ZefluxAppShell {
                     || shell.playlist_picker_item.is_some()
                     || shell.eq_preset_input_open
                     || shell.new_playlist_input_open
+                    || shell.comment_input_active
                 {
                     shell.dismiss_modals(window, cx);
                 } else if window.is_fullscreen() {

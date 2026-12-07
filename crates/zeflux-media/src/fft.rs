@@ -155,10 +155,16 @@ impl FftAnalyzer {
     }
 
     /// Push incoming mono samples; runs a 2048-pt FFT analysis every `FFT_HOP_SIZE` (256) samples.
+    /// Sanitizes non-finite (`NaN`/`Inf`) samples so spectrum state can never be poisoned.
     /// Returns `true` if at least one new FFT frame was computed.
     pub fn push_samples(&mut self, samples: &[f32]) -> bool {
         let mut ran = false;
-        for &s in samples {
+        for &raw in samples {
+            let s = if raw.is_finite() {
+                raw.clamp(-4.0, 4.0)
+            } else {
+                0.0
+            };
             self.ring[self.ring_pos] = s;
             self.ring_pos = (self.ring_pos + 1) & (FFT_SIZE - 1);
             self.hop_accum += 1;
@@ -472,26 +478,35 @@ impl FftWorker {
                     thread::sleep(Duration::from_millis(3));
                 }
             })
-            .expect("failed to spawn zeflux-fft-worker thread");
+            .map_err(|e| {
+                tracing::error!(error = %e, "failed to spawn zeflux-fft-worker thread");
+                e
+            })
+            .ok();
 
         Self {
             shared_metrics,
             stop_flag,
-            handle: parking_lot::Mutex::new(Some(handle)),
+            handle: parking_lot::Mutex::new(handle),
         }
     }
 
     pub fn latest_metrics(&self) -> AudioMetrics {
         *self.shared_metrics.read()
     }
+
+    /// Gracefully stop the background FFT analysis thread (idempotent).
+    pub fn shutdown(&self) {
+        self.stop_flag.store(true, Ordering::Release);
+        if let Some(h) = self.handle.lock().take() {
+            let _ = h.join();
+        }
+    }
 }
 
 impl Drop for FftWorker {
     fn drop(&mut self) {
-        self.stop_flag.store(true, Ordering::Release);
-        if let Some(h) = self.handle.get_mut().take() {
-            let _ = h.join();
-        }
+        self.shutdown();
     }
 }
 

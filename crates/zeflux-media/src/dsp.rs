@@ -23,6 +23,27 @@ pub const DEFAULT_EQ_Q: f64 = 1.41;
 /// Sleep timer fade-out duration in seconds (60s gentle cosine fade).
 pub const SLEEP_FADE_DURATION_SEC: f64 = 60.0;
 
+/// Threshold below which decaying IIR states are flushed to zero to prevent FPU denormal stalls.
+const DENORMAL_THRESHOLD_F64: f64 = 1e-24;
+
+#[inline]
+fn sanitize_f64(x: f64) -> f64 {
+    if !x.is_finite() || x.abs() < DENORMAL_THRESHOLD_F64 {
+        0.0
+    } else {
+        x
+    }
+}
+
+#[inline]
+fn finite_clamp_f32(v: f32, min: f32, max: f32, default: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(min, max)
+    } else {
+        default
+    }
+}
+
 #[inline]
 fn f32_to_bits(v: f32) -> u32 {
     v.to_bits()
@@ -84,21 +105,24 @@ impl AtomicDspState {
 
     pub fn apply_dsp_settings(&self, settings: &DspSettings) {
         for (slot, &gain) in self.eq_gains_bits.iter().zip(settings.gains_db.iter()) {
-            slot.store(f32_to_bits(gain.clamp(-12.0, 12.0)), Ordering::Relaxed);
+            slot.store(
+                f32_to_bits(finite_clamp_f32(gain, -12.0, 12.0, 0.0)),
+                Ordering::Relaxed,
+            );
         }
         self.preamp_db_bits.store(
-            f32_to_bits(settings.preamp_db.clamp(-12.0, 12.0)),
+            f32_to_bits(finite_clamp_f32(settings.preamp_db, -12.0, 12.0, 0.0)),
             Ordering::Relaxed,
         );
         self.bypass.store(settings.bypass, Ordering::Relaxed);
         self.lufs_normalize
             .store(settings.lufs_normalize, Ordering::Relaxed);
         self.target_lufs_bits.store(
-            f32_to_bits(settings.target_lufs.clamp(-24.0, -6.0)),
+            f32_to_bits(finite_clamp_f32(settings.target_lufs, -24.0, -6.0, -14.0)),
             Ordering::Relaxed,
         );
         self.spatial_width_bits.store(
-            f32_to_bits(settings.spatial_width.clamp(0.0, 1.6)),
+            f32_to_bits(finite_clamp_f32(settings.spatial_width, 0.0, 1.6, 1.0)),
             Ordering::Relaxed,
         );
         self.eq_generation.fetch_add(1, Ordering::Release);
@@ -106,22 +130,24 @@ impl AtomicDspState {
 
     pub fn apply_ambient_settings(&self, settings: &AmbientSettings) {
         self.vinyl_bits.store(
-            f32_to_bits(settings.vinyl_level.clamp(0.0, 1.0)),
+            f32_to_bits(finite_clamp_f32(settings.vinyl_level, 0.0, 1.0, 0.0)),
             Ordering::Relaxed,
         );
         self.rain_bits.store(
-            f32_to_bits(settings.rain_level.clamp(0.0, 1.0)),
+            f32_to_bits(finite_clamp_f32(settings.rain_level, 0.0, 1.0, 0.0)),
             Ordering::Relaxed,
         );
         self.brown_bits.store(
-            f32_to_bits(settings.brown_noise_level.clamp(0.0, 1.0)),
+            f32_to_bits(finite_clamp_f32(settings.brown_noise_level, 0.0, 1.0, 0.0)),
             Ordering::Relaxed,
         );
     }
 
     pub fn set_volume(&self, volume: f32) {
-        self.volume_bits
-            .store(f32_to_bits(volume.clamp(0.0, 1.5)), Ordering::Relaxed);
+        self.volume_bits.store(
+            f32_to_bits(finite_clamp_f32(volume, 0.0, 1.5, 0.85)),
+            Ordering::Relaxed,
+        );
     }
 
     pub fn volume(&self) -> f32 {
@@ -323,19 +349,22 @@ impl StereoBiquad {
     }
 
     /// Process one stereo frame in-place using Direct Form II Transposed.
+    /// Sanitizes `NaN`/`Inf` inputs and flushes subnormal delay lines to zero.
     #[inline]
     pub fn process_stereo(&mut self, left: f64, right: f64) -> (f64, f64) {
+        let l = sanitize_f64(left);
+        let r = sanitize_f64(right);
         if self.bypass {
-            return (left, right);
+            return (l, r);
         }
 
-        let y_l = self.b0 * left + self.z1_l;
-        self.z1_l = self.b1 * left - self.a1 * y_l + self.z2_l;
-        self.z2_l = self.b2 * left - self.a2 * y_l;
+        let y_l = sanitize_f64(self.b0 * l + self.z1_l);
+        self.z1_l = sanitize_f64(self.b1 * l - self.a1 * y_l + self.z2_l);
+        self.z2_l = sanitize_f64(self.b2 * l - self.a2 * y_l);
 
-        let y_r = self.b0 * right + self.z1_r;
-        self.z1_r = self.b1 * right - self.a1 * y_r + self.z2_r;
-        self.z2_r = self.b2 * right - self.a2 * y_r;
+        let y_r = sanitize_f64(self.b0 * r + self.z1_r);
+        self.z1_r = sanitize_f64(self.b1 * r - self.a1 * y_r + self.z2_r);
+        self.z2_r = sanitize_f64(self.b2 * r - self.a2 * y_r);
 
         (y_l, y_r)
     }
@@ -460,29 +489,42 @@ impl LufsLimiter {
     #[inline]
     pub fn process_stereo(
         &mut self,
-        mut left: f64,
-        mut right: f64,
+        left: f64,
+        right: f64,
         lufs_enabled: bool,
         target_lufs: f64,
     ) -> (f64, f64) {
+        let mut left = sanitize_f64(left);
+        let mut right = sanitize_f64(right);
         let energy = 0.5 * (left * left + right * right);
-        self.rms_sq_env += self.rms_alpha * (energy - self.rms_sq_env);
+        self.rms_sq_env = sanitize_f64(self.rms_sq_env + self.rms_alpha * (energy - self.rms_sq_env));
 
         if lufs_enabled {
             let rms = self.rms_sq_env.max(1e-10).sqrt();
             let current_db = 20.0 * rms.log10();
+            let target = if target_lufs.is_finite() {
+                target_lufs.clamp(-24.0, -6.0)
+            } else {
+                -14.0
+            };
             // Only normalize audible signals above -52 dBFS to avoid boosting silence/noise floor
             let desired_gain = if current_db > -52.0 {
-                let delta_db = (target_lufs - current_db).clamp(-9.0, 9.0);
+                let delta_db = (target - current_db).clamp(-9.0, 9.0);
                 10.0_f64.powf(delta_db / 20.0)
             } else {
                 1.0
             };
             self.lufs_gain += self.gain_slew_alpha * (desired_gain - self.lufs_gain);
+            if !self.lufs_gain.is_finite() {
+                self.lufs_gain = 1.0;
+            }
             left *= self.lufs_gain;
             right *= self.lufs_gain;
         } else {
             self.lufs_gain += self.gain_slew_alpha * (1.0 - self.lufs_gain);
+            if !self.lufs_gain.is_finite() {
+                self.lufs_gain = 1.0;
+            }
             left *= self.lufs_gain;
             right *= self.lufs_gain;
         }
@@ -494,7 +536,7 @@ impl LufsLimiter {
         } else {
             self.lim_release
         };
-        self.peak_env += env_coeff * (peak - self.peak_env);
+        self.peak_env = sanitize_f64(self.peak_env + env_coeff * (peak - self.peak_env));
 
         let ceiling = Self::CEILING_LINEAR;
         let knee_start = ceiling * 0.84;
@@ -510,14 +552,15 @@ impl LufsLimiter {
         // Instantaneous soft-saturation transient guard: guarantees <= ceiling
         // with zero hard digital clipping even on sudden +24 dB impulses.
         let guard = |x: f64| -> f64 {
-            let ax = x.abs();
+            let sx = sanitize_f64(x);
+            let ax = sx.abs();
             if ax <= knee_start {
-                x
+                sx
             } else {
-                let sign = x.signum();
+                let sign = sx.signum();
                 let knee_span = ceiling - knee_start;
                 let excess = (ax - knee_start) / knee_span;
-                sign * (knee_start + knee_span * excess.tanh())
+                (sign * (knee_start + knee_span * excess.tanh())).clamp(-1.0, 1.0)
             }
         };
 
@@ -596,8 +639,8 @@ impl RtDspGraph {
         right: f32,
         state: &AtomicDspState,
     ) -> (f32, f32) {
-        let dry_l = left as f64;
-        let dry_r = right as f64;
+        let dry_l = sanitize_f64(left as f64);
+        let dry_r = sanitize_f64(right as f64);
 
         // Smooth pre-amp gain per sample (zero zipper noise)
         self.smoothed_preamp += self.ramp_alpha * (self.target_preamp - self.smoothed_preamp);
@@ -620,7 +663,8 @@ impl RtDspGraph {
         if (width - 1.0).abs() > 0.005 {
             let mid = 0.5 * (l + r);
             let side = 0.5 * (l - r);
-            self.side_lp_state += self.side_lp_alpha * (side - self.side_lp_state);
+            self.side_lp_state =
+                sanitize_f64(self.side_lp_state + self.side_lp_alpha * (side - self.side_lp_state));
             let side_hi = side - self.side_lp_state;
             let side_out = self.side_lp_state + side_hi * width;
             l = mid + side_out;
@@ -633,7 +677,7 @@ impl RtDspGraph {
             state.lufs_normalize(),
             state.target_lufs() as f64,
         );
-        (out_l as f32, out_r as f32)
+        ((out_l as f32).clamp(-1.0, 1.0), (out_r as f32).clamp(-1.0, 1.0))
     }
 
     /// Smoothly ramp master volume one sample forward to prevent zipper noise.
@@ -809,5 +853,34 @@ mod tests {
         assert_eq!(g_end, 0.0);
         assert!(state.take_sleep_expired());
         assert!(!state.take_sleep_expired());
+    }
+
+    #[test]
+    fn dsp_sanitizes_nan_inf_and_denormals_without_poisoning_iir_state() {
+        let state = AtomicDspState::new();
+        let mut bad_settings = DspSettings::default();
+        bad_settings.gains_db[2] = f32::NAN;
+        bad_settings.gains_db[5] = 6.0;
+        bad_settings.preamp_db = f32::INFINITY;
+        bad_settings.spatial_width = f32::NEG_INFINITY;
+        state.apply_dsp_settings(&bad_settings);
+
+        let mut graph = RtDspGraph::new(48_000.0);
+        graph.sync_from_atomics(&state);
+
+        // Feed NaN, +Inf, -Inf, and tiny subnormal samples into active Biquad EQ + Limiter
+        for &(l, r) in &[
+            (f32::NAN, f32::INFINITY),
+            (f32::NEG_INFINITY, 1e-40_f32),
+            (0.25, -0.25),
+            (0.25, -0.25),
+        ] {
+            let (ol, or) = graph.process_track_frame(l, r, &state);
+            assert!(
+                ol.is_finite() && or.is_finite(),
+                "DSP output poisoned by non-finite input: ({ol}, {or})"
+            );
+            assert!(ol.abs() <= 1.0 && or.abs() <= 1.0);
+        }
     }
 }

@@ -28,7 +28,16 @@ use std::sync::mpsc;
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
+
+#[inline]
+fn sanitize_rt_sample(x: f32) -> f32 {
+    if !x.is_finite() || x.abs() < 1e-20 {
+        0.0
+    } else {
+        x.clamp(-1.0, 1.0)
+    }
+}
 
 /// Default pre-allocated playback PCM SPSC capacity (2.0s @ 48 kHz = 96,000 tagged frames).
 pub const PCM_RING_CAPACITY_FRAMES: usize = (SAMPLE_RATE as usize) * 2;
@@ -279,8 +288,8 @@ impl RtRenderKernel {
 
         // 4. Click-free smoothed master volume + cosine sleep timer fade-out
         let vol = self.dsp.next_smoothed_volume(target_volume) * sleep_gain;
-        let mix_l = ((post_l + amb_l) * vol).clamp(-1.0, 1.0);
-        let mix_r = ((post_r + amb_r) * vol).clamp(-1.0, 1.0);
+        let mix_l = sanitize_rt_sample((post_l + amb_l) * vol);
+        let mix_r = sanitize_rt_sample((post_r + amb_r) * vol);
 
         (mix_l, mix_r, consumed_track)
     }
@@ -358,8 +367,8 @@ impl RtRenderKernel {
             if consumed {
                 consumed_frames += 1;
             }
-            let out_l = l * mute_gain;
-            let out_r = r * mute_gain;
+            let out_l = sanitize_rt_sample(l * mute_gain);
+            let out_r = sanitize_rt_sample(r * mute_gain);
             let base = frame_idx * ch;
             if ch == 1 {
                 output[base] = 0.5 * (out_l + out_r);
@@ -405,7 +414,7 @@ impl AudioOutputEngine {
         let shared_thread = Arc::clone(&shared);
         let stop_thread = Arc::clone(&stop_signal);
 
-        let handle = thread::Builder::new()
+        let spawn_res = thread::Builder::new()
             .name("zeflux-audio-host".into())
             .spawn(move || {
                 // When `ZEFLUX_MUTE=1` is set (automated silent QA / headless CI), bypass physical
@@ -447,17 +456,31 @@ impl AudioOutputEngine {
                         run_software_clock_driver(shared_thread, stop_thread, init_tx);
                     }
                 }
-            })
-            .expect("failed to spawn zeflux-audio-host thread");
+            });
 
-        let (device_sample_rate, pcm_prod, tap_cons) = init_rx
-            .recv()
-            .expect("zeflux-audio-host failed during startup");
+        let (handle, device_sample_rate, pcm_prod, tap_cons) = match spawn_res {
+            Ok(h) => match init_rx.recv() {
+                Ok((sr, prod, tap)) => (Some(h), sr, prod, tap),
+                Err(e) => {
+                    error!(error = %e, "zeflux-audio-host terminated before initialization");
+                    let _ = h.join();
+                    let (prod, _) = HeapRb::<TaggedStereoFrame>::new(256).split();
+                    let (_, tap) = HeapRb::<f32>::new(256).split();
+                    (None, SAMPLE_RATE, prod, tap)
+                }
+            },
+            Err(e) => {
+                error!(error = %e, "failed to spawn zeflux-audio-host thread");
+                let (prod, _) = HeapRb::<TaggedStereoFrame>::new(256).split();
+                let (_, tap) = HeapRb::<f32>::new(256).split();
+                (None, SAMPLE_RATE, prod, tap)
+            }
+        };
 
         let engine = Self {
             shared,
             stop_signal,
-            handle: Mutex::new(Some(handle)),
+            handle: Mutex::new(handle),
             device_sample_rate,
         };
         (engine, pcm_prod, tap_cons)
@@ -474,18 +497,24 @@ impl AudioOutputEngine {
     pub fn is_speaker_muted(&self) -> bool {
         self.shared.speaker_muted.load(Ordering::Acquire)
     }
-}
 
-impl Drop for AudioOutputEngine {
-    fn drop(&mut self) {
+    /// Gracefully stop the audio output stream and join its owner thread (idempotent).
+    pub fn shutdown(&self) {
+        self.shared.is_playing.store(false, Ordering::Release);
         {
             let (lock, cvar) = &*self.stop_signal;
             *lock.lock() = true;
             cvar.notify_all();
         }
-        if let Some(h) = self.handle.get_mut().take() {
+        if let Some(h) = self.handle.lock().take() {
             let _ = h.join();
         }
+    }
+}
+
+impl Drop for AudioOutputEngine {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }
 
@@ -749,5 +778,51 @@ mod tests {
             "expected exact 13.5s at 44100 Hz, got {:.6}s",
             shared.position_sec()
         );
+    }
+
+    #[test]
+    fn rt_kernel_sanitizes_nan_and_inf_frames_before_dac() {
+        let shared = Arc::new(AudioSharedState::with_sample_rate(false, SAMPLE_RATE));
+        shared.is_playing.store(true, Ordering::Release);
+        let epoch = shared.active_epoch.load(Ordering::Acquire);
+
+        let (mut pcm_prod, pcm_cons) = HeapRb::<TaggedStereoFrame>::new(256).split();
+        let (tap_prod, _tap_cons) = HeapRb::<f32>::new(1024).split();
+
+        let bad_frames = [
+            TaggedStereoFrame {
+                l: f32::NAN,
+                r: f32::INFINITY,
+                epoch,
+            },
+            TaggedStereoFrame {
+                l: f32::NEG_INFINITY,
+                r: 1e-42,
+                epoch,
+            },
+            TaggedStereoFrame {
+                l: 25.0,
+                r: -25.0,
+                epoch,
+            },
+            TaggedStereoFrame {
+                l: 0.3,
+                r: -0.3,
+                epoch,
+            },
+        ];
+        assert_eq!(pcm_prod.push_slice(&bad_frames), bad_frames.len());
+
+        let mut kernel = RtRenderKernel::new(SAMPLE_RATE, pcm_cons, tap_prod, Arc::clone(&shared));
+        let mut out = vec![f32::NAN; 16];
+        kernel.process_output_buffer(&mut out, 2);
+
+        for &s in &out {
+            assert!(s.is_finite(), "DAC output contained non-finite sample: {s}");
+            assert!(
+                (-1.0..=1.0).contains(&s),
+                "DAC output exceeded [-1, 1]: {s}"
+            );
+        }
     }
 }

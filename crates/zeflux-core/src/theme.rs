@@ -26,6 +26,18 @@ pub const SPRING_MORPH: SpringParams = SpringParams {
     mass: 1.1,
 };
 
+/// Clamps a normalized `0.0..=1.0` parameter safely, converting `NaN` to `0.0`
+/// and `+Inf` to `1.0`.
+fn clamp_unit(value: f32) -> f32 {
+    if value.is_nan() || value <= 0.0 {
+        0.0
+    } else if value >= 1.0 {
+        1.0
+    } else {
+        value
+    }
+}
+
 /// Helper converting a 24-bit `0xRRGGBB` hex literal + exact `0.0..=1.0` alpha into `Hsla`.
 fn rgb_alpha(hex_rgb: u32, alpha: f32) -> Hsla {
     let c = rgb(hex_rgb);
@@ -33,7 +45,7 @@ fn rgb_alpha(hex_rgb: u32, alpha: f32) -> Hsla {
         r: c.r,
         g: c.g,
         b: c.b,
-        a: alpha.clamp(0.0, 1.0),
+        a: clamp_unit(alpha),
     }
     .into()
 }
@@ -152,13 +164,13 @@ impl ZefluxPalette {
 
     /// Razor-fine top-edge specular catch-light for Smoked Dark Glass panels (`rgba(255,255,255, 0.16 * glass_t)`).
     pub fn glass_specular_top(glass_t: f32) -> Hsla {
-        let g = glass_t.clamp(0.0, 1.0);
+        let g = clamp_unit(glass_t);
         rgb_alpha(0xffffff, 0.16 * g)
     }
 
     /// Translucent tint for the 52px custom frameless desktop App Bar.
     pub fn appbar_translucent(&self, atmosphere_t: f32) -> Hsla {
-        let t = atmosphere_t.clamp(0.0, 1.0);
+        let t = clamp_unit(atmosphere_t);
         let light: Hsla = rgba(0xfdfcfce0).into();
         let cinema: Hsla = rgba(0x0b0a09c8).into();
         lerp_hsla_via_rgba(light, cinema, t)
@@ -168,12 +180,12 @@ impl ZefluxPalette {
     pub fn appbar_glass_translucent(&self, atmosphere_t: f32, glass_t: f32) -> Hsla {
         let base = self.appbar_translucent(atmosphere_t);
         let glass = rgb_alpha(0x121116, 0.72);
-        lerp_hsla_via_rgba(base, glass, glass_t.clamp(0.0, 1.0))
+        lerp_hsla_via_rgba(base, glass, clamp_unit(glass_t))
     }
 
     /// Translucent frosted pill background for the 68px Floating Playback Capsule.
     pub fn capsule_surface(&self, atmosphere_t: f32) -> Hsla {
-        let t = atmosphere_t.clamp(0.0, 1.0);
+        let t = clamp_unit(atmosphere_t);
         let light: Hsla = rgba(0xfdfcfceb).into();
         let cinema: Hsla = rgba(0x1e1c19cc).into();
         lerp_hsla_via_rgba(light, cinema, t)
@@ -183,12 +195,12 @@ impl ZefluxPalette {
     pub fn capsule_glass_surface(&self, atmosphere_t: f32, glass_t: f32) -> Hsla {
         let base = self.capsule_surface(atmosphere_t);
         let glass = rgb_alpha(0x18161e, 0.80);
-        lerp_hsla_via_rgba(base, glass, glass_t.clamp(0.0, 1.0))
+        lerp_hsla_via_rgba(base, glass, clamp_unit(glass_t))
     }
 
     /// Subtle specular top edge highlight for dark cinema glass surfaces.
     pub fn specular_edge(&self, atmosphere_t: f32) -> Hsla {
-        let t = atmosphere_t.clamp(0.0, 1.0);
+        let t = clamp_unit(atmosphere_t);
         let light: Hsla = rgba(0x0000000f).into();
         let cinema: Hsla = rgba(0xfffaf417).into();
         lerp_hsla_via_rgba(light, cinema, t)
@@ -198,6 +210,7 @@ impl ZefluxPalette {
 /// Smoothly interpolates two `Hsla` colors in RGBA space to prevent hue-wheel artifacts
 /// when crossing achromatic tones (`#fdfcfc` <-> `#0b0a09`, `#000000` <-> `#f7f5f2`).
 pub fn lerp_hsla_via_rgba(a: Hsla, b: Hsla, t: f32) -> Hsla {
+    let t = clamp_unit(t);
     if t <= 0.0 {
         return a;
     }
@@ -227,7 +240,7 @@ pub fn lerp_palette(t: f32) -> ZefluxPalette {
 /// toward balanced smoked `DarkGlass` via `glass_t`.
 pub fn resolve_palette(atmosphere_t: f32, glass_t: f32) -> ZefluxPalette {
     let base = lerp_palette(atmosphere_t);
-    let g = glass_t.clamp(0.0, 1.0);
+    let g = clamp_unit(glass_t);
     if g <= 0.0 {
         base
     } else if g >= 1.0 {
@@ -240,7 +253,13 @@ pub fn resolve_palette(atmosphere_t: f32, glass_t: f32) -> ZefluxPalette {
 
 /// Continuous palette interpolation between two arbitrary `ZefluxPalette` endpoints.
 pub fn lerp_palette_between(light: &ZefluxPalette, cinema: &ZefluxPalette, t: f32) -> ZefluxPalette {
-    let t = t.clamp(0.0, 1.0);
+    let t = clamp_unit(t);
+    if t <= 0.0 {
+        return *light;
+    }
+    if t >= 1.0 {
+        return *cinema;
+    }
     ZefluxPalette {
         canvas: lerp_hsla_via_rgba(light.canvas, cinema.canvas, t),
         panel: lerp_hsla_via_rgba(light.panel, cinema.panel, t),
@@ -277,7 +296,7 @@ pub fn hsla_to_rgb_f32(color: Hsla) -> [f32; 3] {
 
 /// Evaluates `cubic-bezier(0.22, 1.0, 0.36, 1.0)` for `optics_atmosphere` transitions (`520ms`).
 pub fn cubic_bezier_optics(t: f32) -> f32 {
-    let x = t.clamp(0.0, 1.0);
+    let x = clamp_unit(t);
     if x <= 0.0 {
         return 0.0;
     }
@@ -412,5 +431,12 @@ mod tests {
 
         assert_eq!(Rgba::from(ZefluxPalette::glass_specular_top(0.0)).a, 0.0);
         assert!((Rgba::from(ZefluxPalette::glass_specular_top(1.0)).a - 0.16).abs() < 0.005);
+
+        // NaN / Inf inputs never produce NaN colors or panics.
+        assert_eq!(resolve_palette(f32::NAN, f32::NAN), ZefluxPalette::editorial_light());
+        assert_eq!(resolve_palette(f32::INFINITY, 0.0), ZefluxPalette::obsidian_cinema());
+        assert_eq!(resolve_palette(1.0, f32::INFINITY), glass);
+        assert_eq!(cubic_bezier_optics(f32::NAN), 0.0);
+        assert_eq!(cubic_bezier_optics(f32::INFINITY), 1.0);
     }
 }

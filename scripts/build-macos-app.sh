@@ -221,7 +221,7 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<EOF
     <key>NSSupportsAutomaticGraphicsSwitching</key>
     <true/>
     <key>LSMinimumSystemVersion</key>
-    <string>14.0</string>
+    <string>13.0</string>
     <key>LSApplicationCategoryType</key>
     <string>public.app-category.music</string>
     <key>NSMicrophoneUsageDescription</key>
@@ -283,11 +283,12 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<EOF
 </plist>
 EOF
 
-echo "==> [5/6] Ad-hoc code signing $APP_BUNDLE..."
+echo "==> [5/6] Validating Info.plist & ad-hoc code signing $APP_BUNDLE..."
+plutil -lint "$APP_BUNDLE/Contents/Info.plist"
 codesign --force --deep --sign - "$APP_BUNDLE"
 codesign --verify --deep --strict "$APP_BUNDLE"
 
-echo "==> [6/6] Building macOS drag-and-drop installer DMG ($DMG_PATH)..."
+echo "==> [6/6] Building & verifying macOS drag-and-drop installer DMG ($DMG_PATH)..."
 DMG_STAGE="$WORK_DIR/dmg-stage"
 mkdir -p "$DMG_STAGE"
 cp -R "$APP_BUNDLE" "$DMG_STAGE/"
@@ -301,8 +302,10 @@ hdiutil create \
   -format UDZO \
   -imagekey zlib-level=9 \
   "$DMG_PATH" >/dev/null
+hdiutil verify "$DMG_PATH" >/dev/null
 
 echo ""
 echo "Build complete:"
 du -sh "$APP_BUNDLE" "$DMG_PATH"
 ls -lh "$APP_BUNDLE/Contents/MacOS/$APP_NAME" "$APP_BUNDLE/Contents/Resources/${APP_NAME}.icns" "$DMG_PATH"
+shasum -a 256 "$DMG_PATH"

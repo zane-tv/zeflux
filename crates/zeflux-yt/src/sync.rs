@@ -1,4 +1,7 @@
 use crate::auth::{AuthManager, YOUTUBE_MUSIC_ORIGIN, YOUTUBE_ORIGIN};
+use crate::http::{
+    is_valid_channel_id, is_valid_playlist_id, read_bounded_json, MAX_RESPONSE_BYTES,
+};
 use crate::innertube::{
     extract_continuation_token, is_valid_video_id, parse_duration_text, parse_music_response_json,
     parse_web_response_json, select_best_16_9_thumbnail,
@@ -683,8 +686,7 @@ impl AccountSyncClient {
             ));
         }
 
-        let val: Value = resp
-            .json()
+        let val: Value = read_bounded_json(resp, MAX_RESPONSE_BYTES)
             .await
             .context("InnerTube WEB_REMIX next radio JSON decode failed")?;
         Ok(parse_radio_next_json(&val, vid, limit))
@@ -717,7 +719,7 @@ impl AccountSyncClient {
             ));
         }
 
-        resp.json()
+        read_bounded_json(resp, MAX_RESPONSE_BYTES)
             .await
             .with_context(|| format!("InnerTube WEB browse {browse_id} JSON decode failed"))
     }
@@ -749,7 +751,7 @@ impl AccountSyncClient {
             ));
         }
 
-        resp.json()
+        read_bounded_json(resp, MAX_RESPONSE_BYTES)
             .await
             .with_context(|| format!("InnerTube WEB_REMIX browse {browse_id} JSON decode failed"))
     }
@@ -781,7 +783,7 @@ impl AccountSyncClient {
             ));
         }
 
-        resp.json()
+        read_bounded_json(resp, MAX_RESPONSE_BYTES)
             .await
             .context("InnerTube WEB continuation browse JSON decode failed")
     }
@@ -904,7 +906,7 @@ impl AccountSyncClient {
                 resp.status()
             ));
         }
-        resp.json()
+        read_bounded_json(resp, MAX_RESPONSE_BYTES)
             .await
             .context("InnerTube WEB /guide JSON decode failed")
     }
@@ -943,8 +945,11 @@ impl AccountSyncClient {
         video_id: &str,
         liked: bool,
     ) -> Result<bool> {
+        if auth.is_incognito() || !is_valid_video_id(video_id) {
+            return Ok(false);
+        }
         let headers = auth.auth_headers_for_origin(YOUTUBE_ORIGIN);
-        if headers.is_empty() || !is_valid_video_id(video_id) {
+        if headers.is_empty() {
             return Ok(false);
         }
         let endpoint = if liked { YT_LIKE_URL } else { YT_REMOVELIKE_URL };
@@ -973,8 +978,12 @@ impl AccountSyncClient {
         channel_id: &str,
         subscribed: bool,
     ) -> Result<bool> {
+        let cid = channel_id.trim();
+        if auth.is_incognito() || !is_valid_channel_id(cid) {
+            return Ok(false);
+        }
         let headers = auth.auth_headers_for_origin(YOUTUBE_ORIGIN);
-        if headers.is_empty() || channel_id.trim().is_empty() {
+        if headers.is_empty() {
             return Ok(false);
         }
         let endpoint = if subscribed {
@@ -984,7 +993,7 @@ impl AccountSyncClient {
         };
         let body = json!({
             "context": Self::web_context(),
-            "channelIds": [channel_id.trim()]
+            "channelIds": [cid]
         });
 
         let resp = self
@@ -1007,13 +1016,17 @@ impl AccountSyncClient {
         playlist_id: &str,
         video_id: &str,
     ) -> Result<bool> {
+        let pid = playlist_id.trim();
+        if auth.is_incognito() || !is_valid_playlist_id(pid) || !is_valid_video_id(video_id) {
+            return Ok(false);
+        }
         let headers = auth.auth_headers_for_origin(YOUTUBE_ORIGIN);
-        if headers.is_empty() || playlist_id.trim().is_empty() || !is_valid_video_id(video_id) {
+        if headers.is_empty() {
             return Ok(false);
         }
         let body = json!({
             "context": Self::web_context(),
-            "playlistId": playlist_id.trim(),
+            "playlistId": pid,
             "actions": [{
                 "addedVideoId": video_id,
                 "action": "ACTION_ADD_VIDEO"
@@ -1076,7 +1089,9 @@ impl AccountSyncClient {
             return Ok(false);
         }
 
-        let val: Value = player_resp.json().await.unwrap_or(Value::Null);
+        let val: Value = read_bounded_json(player_resp, MAX_RESPONSE_BYTES)
+            .await
+            .unwrap_or(Value::Null);
         let Some(base_url) = val
             .pointer("/playbackTracking/videostatsWatchtimeUrl/baseUrl")
             .and_then(Value::as_str)
@@ -1336,5 +1351,64 @@ mod tests {
         // Descending subscribed_at preserves activity-first order.
         assert!(merged[0].subscribed_at > merged[1].subscribed_at);
         assert!(merged[1].subscribed_at > merged[2].subscribed_at);
+    }
+
+    #[tokio::test]
+    async fn incognito_blocks_all_mutating_sync_endpoints() {
+        let auth = AuthManager::in_memory().unwrap();
+        let acct = zeflux_core::AccountProfile {
+            id: "acct-incog-1".into(),
+            display_name: "Demo Listener".into(),
+            handle: Some("@demo".into()),
+            email: None,
+            avatar_url: None,
+            channel_id: Some("UCdemo000000000000000001".into()),
+            is_premium: false,
+            auth_method: zeflux_core::AuthMethod::BrowserSession(zeflux_core::BrowserKind::Chrome),
+            keychain_key: "acct-incog-1-key".into(),
+            is_active: true,
+            added_at: Utc::now().timestamp(),
+            last_synced_at: None,
+        };
+        auth.store().upsert_account(&acct).unwrap();
+        auth.keychain()
+            .save_secrets(
+                &acct.keychain_key,
+                &zeflux_core::AuthSecrets {
+                    cookie_header: Some("SID=demo; SAPISID=demo_sapisid".into()),
+                    sapisid: Some("demo_sapisid".into()),
+                    netscape_cookies_txt: None,
+                    oauth_access_token: None,
+                    oauth_refresh_token: None,
+                    oauth_expires_at: None,
+                    browser_source: Some(zeflux_core::BrowserKind::Chrome),
+                },
+            )
+            .unwrap();
+
+        auth.set_incognito(true);
+        let sync = AccountSyncClient::new(crate::http::build_http_client());
+
+        assert!(!sync.set_like_status(&auth, "dQw4w9WgXcQ", true).await.unwrap());
+        assert!(!sync
+            .set_subscription(&auth, "UCuAXFkgsw1L7xaCfnd5JJOw", true)
+            .await
+            .unwrap());
+        assert!(!sync
+            .add_to_youtube_playlist(&auth, "PL1234567890", "dQw4w9WgXcQ")
+            .await
+            .unwrap());
+        assert!(!sync
+            .report_playback_progress(&auth, "dQw4w9WgXcQ", 42.0, 213.0)
+            .await
+            .unwrap());
+
+        // Also reject flag/invalid IDs even when not Incognito (without hitting network).
+        auth.set_incognito(false);
+        assert!(!sync.set_subscription(&auth, "-bad-channel", true).await.unwrap());
+        assert!(!sync
+            .add_to_youtube_playlist(&auth, "-bad-playlist", "dQw4w9WgXcQ")
+            .await
+            .unwrap());
     }
 }

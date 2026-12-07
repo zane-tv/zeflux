@@ -9,8 +9,10 @@ use anyhow::{Context, Result};
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::DecoderOptions;
 use symphonia::core::errors::Error as SymphoniaError;
@@ -40,6 +42,84 @@ pub fn resolve_ffprobe_bin() -> &'static str {
     } else {
         "ffprobe"
     }
+}
+
+/// RAII subprocess guard guaranteeing deterministic `kill()` + `wait()` reaping on any
+/// early return, error, or cancellation so zero zombie/orphan processes ever survive.
+struct ChildReaper(Option<Child>);
+
+impl ChildReaper {
+    fn new(child: Child) -> Self {
+        Self(Some(child))
+    }
+
+    fn kill_and_wait(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
+    fn wait_clean(mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.wait();
+        }
+    }
+}
+
+impl Drop for ChildReaper {
+    fn drop(&mut self) {
+        self.kill_and_wait();
+    }
+}
+
+/// Execute a short-lived subprocess (such as `ffprobe`) with a hard wall-clock timeout,
+/// guaranteeing `stdin(Stdio::null())`, bounded stdout read, and deterministic `kill()` + `wait()`
+/// reaping if it stalls.
+pub(crate) fn run_command_with_timeout(cmd: &mut Command, timeout: Duration) -> Option<Output> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+
+    // Read stdout on a tiny helper thread so large outputs never deadlock wait loops
+    let stdout_pipe = child.stdout.take();
+    let stdout_reader = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(pipe) = stdout_pipe {
+            let _ = pipe.take(256 * 1024).read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let start = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                thread::sleep(Duration::from_millis(15));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+
+    let stdout = stdout_reader.join().unwrap_or_default();
+    status.map(|st| Output {
+        status: st,
+        stdout,
+        stderr: Vec::new(),
+    })
 }
 
 /// Compute a normalized `[0.0, 1.0]` peak envelope of length `num_bars` from interleaved PCM samples.
@@ -140,11 +220,22 @@ pub fn compute_waveform_ffmpeg(
         return Ok(Vec::new());
     }
 
-    let mut child = Command::new(resolve_ffmpeg_bin())
+    let mut cmd = Command::new(resolve_ffmpeg_bin());
+    cmd.args(["-nostdin", "-loglevel", "error"]);
+    if source.starts_with("http://") || source.starts_with("https://") {
+        cmd.args([
+            "-reconnect",
+            "1",
+            "-reconnect_streamed",
+            "1",
+            "-reconnect_delay_max",
+            "5",
+            "-rw_timeout",
+            "15000000",
+        ]);
+    }
+    let mut child = cmd
         .args([
-            "-nostdin",
-            "-loglevel",
-            "error",
             "-i",
             source,
             "-vn",
@@ -166,6 +257,7 @@ pub fn compute_waveform_ffmpeg(
         .stdout
         .take()
         .context("ffmpeg stdout pipe unavailable")?;
+    let mut reaper = ChildReaper::new(child);
 
     // Cap waveform scan memory cleanly (~15 minutes at 8kHz mono = 7.2M floats; downsample on the fly
     // by keeping max/rms per 64-sample block -> strictly < 500 KB RAM even for 2-hour mixes!)
@@ -181,8 +273,7 @@ pub fn compute_waveform_ffmpeg(
     loop {
         if let Some(flag) = cancel {
             if flag.load(Ordering::Relaxed) {
-                let _ = child.kill();
-                let _ = child.wait();
+                reaper.kill_and_wait();
                 return Ok(vec![0.0; num_bars]);
             }
         }
@@ -244,7 +335,8 @@ pub fn compute_waveform_ffmpeg(
         block_peaks.push(cur_peak);
     }
 
-    let _ = child.wait();
+    drop(stdout);
+    reaper.wait_clean();
     Ok(compute_waveform_peaks_from_samples(&block_peaks, 1, num_bars))
 }
 

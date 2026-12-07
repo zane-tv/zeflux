@@ -1,3 +1,6 @@
+use crate::http::{
+    build_http_client, is_valid_channel_id, read_bounded_json, MAX_RESPONSE_BYTES,
+};
 use crate::text::sanitize_display_text;
 use crate::ytdlp::YtDlpResolver;
 use anyhow::{anyhow, Context, Result};
@@ -5,7 +8,6 @@ use reqwest::header::HeaderMap;
 use reqwest::Client;
 use serde_json::{json, Value};
 use std::collections::HashSet;
-use std::time::Duration;
 use tracing::debug;
 use url::Url;
 use zeflux_core::MediaItem;
@@ -14,9 +16,6 @@ const YT_WEB_SEARCH_URL: &str = "https://www.youtube.com/youtubei/v1/search?pret
 const YT_WEB_BROWSE_URL: &str = "https://www.youtube.com/youtubei/v1/browse?prettyPrint=false";
 const YT_MUSIC_SEARCH_URL: &str = "https://music.youtube.com/youtubei/v1/search?prettyPrint=false";
 const YT_MUSIC_BROWSE_URL: &str = "https://music.youtube.com/youtubei/v1/browse?prettyPrint=false";
-
-const USER_AGENT: &str =
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 /// Paginated InnerTube result batch returned by Watch, Listen, and Search infinite scroll.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -246,13 +245,8 @@ impl Default for InnerTubeClient {
 
 impl InnerTubeClient {
     pub fn new() -> Self {
-        let http = Client::builder()
-            .user_agent(USER_AGENT)
-            .timeout(Duration::from_secs(12))
-            .build()
-            .unwrap_or_else(|_| Client::new());
         Self {
-            http,
+            http: build_http_client(),
             ytdlp: YtDlpResolver::new(),
         }
     }
@@ -409,8 +403,7 @@ impl InnerTubeClient {
             ));
         }
 
-        let val: Value = resp
-            .json()
+        let val: Value = read_bounded_json(resp, MAX_RESPONSE_BYTES)
             .await
             .context("InnerTube WEB search JSON decode failed")?;
         Ok(PagedFeed {
@@ -444,8 +437,7 @@ impl InnerTubeClient {
                 resp.status()
             ));
         }
-        let val: Value = resp
-            .json()
+        let val: Value = read_bounded_json(resp, MAX_RESPONSE_BYTES)
             .await
             .context("InnerTube WEB search continuation JSON decode failed")?;
         Ok(PagedFeed {
@@ -486,7 +478,7 @@ impl InnerTubeClient {
             ));
         }
 
-        resp.json()
+        read_bounded_json(resp, MAX_RESPONSE_BYTES)
             .await
             .context("InnerTube WEB browse JSON decode failed")
     }
@@ -552,7 +544,7 @@ impl InnerTubeClient {
         }
 
         let cid = channel_id.trim();
-        if cid.starts_with("UC") {
+        if is_valid_channel_id(cid) {
             match self
                 .browse_web_innertube_raw_with_params(
                     cid,
@@ -617,8 +609,7 @@ impl InnerTubeClient {
                 resp.status()
             ));
         }
-        let val: Value = resp
-            .json()
+        let val: Value = read_bounded_json(resp, MAX_RESPONSE_BYTES)
             .await
             .context("InnerTube WEB browse continuation JSON decode failed")?;
         Ok(PagedFeed {
@@ -668,8 +659,7 @@ impl InnerTubeClient {
             ));
         }
 
-        let val: Value = resp
-            .json()
+        let val: Value = read_bounded_json(resp, MAX_RESPONSE_BYTES)
             .await
             .context("InnerTube WEB_REMIX search JSON decode failed")?;
         let mut items = parse_music_response_json(&val);
@@ -692,7 +682,7 @@ impl InnerTubeClient {
                 .await
             {
                 if r2.status().is_success() {
-                    if let Ok(val2) = r2.json::<Value>().await {
+                    if let Ok(val2) = read_bounded_json::<Value>(r2, MAX_RESPONSE_BYTES).await {
                         items = parse_music_response_json(&val2);
                         continuation = extract_continuation_token(&val2);
                     }
@@ -731,8 +721,7 @@ impl InnerTubeClient {
                 resp.status()
             ));
         }
-        let val: Value = resp
-            .json()
+        let val: Value = read_bounded_json(resp, MAX_RESPONSE_BYTES)
             .await
             .context("InnerTube WEB_REMIX search continuation JSON decode failed")?;
         Ok(PagedFeed {
@@ -769,8 +758,7 @@ impl InnerTubeClient {
             ));
         }
 
-        let val: Value = resp
-            .json()
+        let val: Value = read_bounded_json(resp, MAX_RESPONSE_BYTES)
             .await
             .context("InnerTube WEB_REMIX browse JSON decode failed")?;
         Ok(PagedFeed {
@@ -804,8 +792,7 @@ impl InnerTubeClient {
                 resp.status()
             ));
         }
-        let val: Value = resp
-            .json()
+        let val: Value = read_bounded_json(resp, MAX_RESPONSE_BYTES)
             .await
             .context("InnerTube WEB_REMIX browse continuation JSON decode failed")?;
         Ok(PagedFeed {

@@ -44,27 +44,21 @@ pub fn paint_shader_image(
     corner_radius: Pixels,
     image: &Arc<RenderImage>,
 ) {
-    let _ = window.paint_image(
-        bounds,
-        Corners::all(corner_radius),
-        Arc::clone(image),
-        0,
-        false,
-    );
+    let Some((_, _, w, h)) = valid_bounds(bounds, 1.0, 1.0) else {
+        return;
+    };
+    let r = clamp_finite(f32::from(corner_radius), 0.0, w.min(h) * 0.5, 0.0);
+    let _ = window.paint_image(bounds, Corners::all(px(r)), Arc::clone(image), 0, false);
 }
 
 fn build_normalized_poly(bounds: Bounds<Pixels>, verts: &[(f32, f32)]) -> Option<Path<Pixels>> {
     if verts.len() < 3 {
         return None;
     }
-    let w = f32::from(bounds.size.width);
-    let h = f32::from(bounds.size.height);
-    if w <= 0.0 || h <= 0.0 {
-        return None;
-    }
+    let (ox, oy, w, h) = valid_bounds(bounds, 0.5, 0.5)?;
     let side = w.min(h);
-    let ox = f32::from(bounds.origin.x) + (w - side) * 0.5;
-    let oy = f32::from(bounds.origin.y) + (h - side) * 0.5;
+    let ox = ox + (w - side) * 0.5;
+    let oy = oy + (h - side) * 0.5;
 
     let mut builder = PathBuilder::fill();
     let (u0, v0) = verts[0];
@@ -91,10 +85,10 @@ pub fn paint_brand_mark(
     optical_beam: bool,
     playing_glow: f32,
 ) {
-    let min_side = f32::from(bounds.size.width).min(f32::from(bounds.size.height));
-    if min_side <= 0.0 {
+    let Some((_, _, w, h)) = valid_bounds(bounds, 0.5, 0.5) else {
         return;
-    }
+    };
+    let min_side = w.min(h);
 
     let glow = if playing_glow.is_finite() {
         playing_glow.clamp(0.0, 1.0)
@@ -210,25 +204,16 @@ pub fn paint_waveform_scrubber_with_duration(
     metrics: &AudioMetrics,
     palette: &ZefluxPalette,
 ) {
-    let w = f32::from(bounds.size.width);
-    let h = f32::from(bounds.size.height);
-    if w < 8.0 || h < 8.0 {
+    let Some((ox, oy, w, h)) = valid_bounds(bounds, 8.0, 8.0) else {
         return;
-    }
-
-    let ox = f32::from(bounds.origin.x);
-    let oy = f32::from(bounds.origin.y);
-
-    let progress = if progress.is_finite() {
-        progress.clamp(0.0, 1.0)
-    } else {
-        0.0
     };
+
+    let progress = clamp01(progress);
     let hover = hover_progress.filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 1.0));
 
-    let rms = metrics.rms.clamp(0.0, 1.0);
-    let beat = metrics.beat_pulse.clamp(0.0, 1.0);
-    let sub_bass = metrics.sub_bass.clamp(0.0, 1.0);
+    let rms = clamp01(metrics.rms);
+    let beat = clamp01(metrics.beat_pulse);
+    let sub_bass = clamp01(metrics.sub_bass);
     let is_active = rms > 0.015 || beat > 0.015;
 
     let top_pad = 3.0_f32;
@@ -507,20 +492,16 @@ pub fn paint_mini_bars(
     metrics: &AudioMetrics,
     color: Hsla,
 ) {
-    let w = f32::from(bounds.size.width);
-    let h = f32::from(bounds.size.height);
-    if w < 6.0 || h < 4.0 {
+    let Some((ox, oy, w, h)) = valid_bounds(bounds, 6.0, 4.0) else {
         return;
-    }
-    let ox = f32::from(bounds.origin.x);
-    let oy = f32::from(bounds.origin.y);
+    };
 
     let vals = [
-        (metrics.sub_bass * 1.05).clamp(0.14, 1.0),
-        (metrics.bass * 1.08).clamp(0.18, 1.0),
-        (metrics.mid * 1.15).clamp(0.22, 1.0),
-        (metrics.vocal * 1.18).clamp(0.18, 1.0),
-        (metrics.treble * 1.12).clamp(0.14, 1.0),
+        (clamp01(metrics.sub_bass) * 1.05).clamp(0.14, 1.0),
+        (clamp01(metrics.bass) * 1.08).clamp(0.18, 1.0),
+        (clamp01(metrics.mid) * 1.15).clamp(0.22, 1.0),
+        (clamp01(metrics.vocal) * 1.18).clamp(0.18, 1.0),
+        (clamp01(metrics.treble) * 1.12).clamp(0.14, 1.0),
     ];
 
     let count = vals.len();
@@ -568,20 +549,19 @@ pub fn paint_mini_orb_with_phase(
     energy: f32,
     phase: f32,
 ) {
-    let w = f32::from(bounds.size.width);
-    let h = f32::from(bounds.size.height);
-    let min_side = w.min(h);
-    if min_side < 6.0 {
+    let Some((ox, oy, w, h)) = valid_bounds(bounds, 6.0, 6.0) else {
         return;
-    }
+    };
+    let min_side = w.min(h);
+    let phase = if phase.is_finite() { phase } else { 0.0 };
 
     let eng = if energy.is_finite() {
         energy.clamp(0.0, 1.0)
     } else {
         0.15
     };
-    let cx = f32::from(bounds.origin.x) + w * 0.5;
-    let cy = f32::from(bounds.origin.y) + h * 0.5;
+    let cx = ox + w * 0.5;
+    let cy = oy + h * 0.5;
     let base_r = min_side * 0.40 * (1.0 + eng * 0.055);
     let [c_a, c_b, c_c] = palette_colors;
 
@@ -679,13 +659,9 @@ pub fn paint_eq_curve_pro(
     active_band: Option<usize>,
     palette: &ZefluxPalette,
 ) {
-    let w = f32::from(bounds.size.width);
-    let h = f32::from(bounds.size.height);
-    if w < 24.0 || h < 20.0 {
+    let Some((ox, oy, w, h)) = valid_bounds(bounds, 24.0, 20.0) else {
         return;
-    }
-    let ox = f32::from(bounds.origin.x);
-    let oy = f32::from(bounds.origin.y);
+    };
 
     let (pad_x, pad_y, inner_w, inner_h, zero_y) = eq_curve_layout(ox, oy, w, h);
 
@@ -867,15 +843,12 @@ pub fn paint_eq_curve_pro(
 /// Maps a pointer coordinate inside `paint_eq_curve` bounds to `(band_index 0..10, gain_db -12..=12)`
 /// for direct mouse click/drag EQ node manipulation on `gpui::canvas`.
 pub fn eq_curve_hit_test(bounds: Bounds<Pixels>, pos: Point<Pixels>) -> Option<(usize, f32)> {
-    let w = f32::from(bounds.size.width);
-    let h = f32::from(bounds.size.height);
-    if w < 24.0 || h < 20.0 {
-        return None;
-    }
-    let ox = f32::from(bounds.origin.x);
-    let oy = f32::from(bounds.origin.y);
+    let (ox, oy, w, h) = valid_bounds(bounds, 24.0, 20.0)?;
     let px_x = f32::from(pos.x);
     let px_y = f32::from(pos.y);
+    if !px_x.is_finite() || !px_y.is_finite() {
+        return None;
+    }
 
     let (pad_x, _pad_y, inner_w, inner_h, zero_y) = eq_curve_layout(ox, oy, w, h);
     let norm_x = ((px_x - (ox + pad_x)) / inner_w).clamp(0.0, 1.0);
@@ -947,15 +920,10 @@ pub fn paint_island_aura_and_rim(
     atmosphere_t: f32,
     is_playing: bool,
 ) {
-    let w = f32::from(bounds.size.width);
-    let h = f32::from(bounds.size.height);
-    if w < 12.0 || h < 12.0 {
+    let Some((ox, oy, w, h)) = valid_bounds(bounds, 12.0, 12.0) else {
         return;
-    }
-
-    let ox = f32::from(bounds.origin.x);
-    let oy = f32::from(bounds.origin.y);
-    let r = f32::from(corner_radius).clamp(0.0, h * 0.5);
+    };
+    let r = clamp_finite(f32::from(corner_radius), 0.0, h * 0.5, 0.0);
 
     let sub = clamp01(sub_bass);
     let beat = clamp01(beat_pulse);
@@ -1079,15 +1047,12 @@ pub fn paint_vinyl_halo(
     phase_rad: f32,
     is_playing: bool,
 ) {
-    let w = f32::from(center_bounds.size.width);
-    let h = f32::from(center_bounds.size.height);
-    let min_side = w.min(h);
-    if min_side < 8.0 {
+    let Some((ox, oy, w, h)) = valid_bounds(center_bounds, 8.0, 8.0) else {
         return;
-    }
-
-    let cx = f32::from(center_bounds.origin.x) + w * 0.5;
-    let cy = f32::from(center_bounds.origin.y) + h * 0.5;
+    };
+    let min_side = w.min(h);
+    let cx = ox + w * 0.5;
+    let cy = oy + h * 0.5;
     let disc_r = min_side * 0.5;
 
     let voc = clamp01(vocal);
@@ -1179,14 +1144,9 @@ pub fn paint_cinematic_lighting(
         return;
     }
 
-    let w = f32::from(bounds.size.width);
-    let h = f32::from(bounds.size.height);
-    if w < 32.0 || h < 32.0 {
+    let Some((ox, oy, w, h)) = valid_bounds(bounds, 32.0, 32.0) else {
         return;
-    }
-
-    let ox = f32::from(bounds.origin.x);
-    let oy = f32::from(bounds.origin.y);
+    };
     let sub = clamp01(sub_bass);
     let voc = clamp01(vocal);
     let beat = clamp01(beat_pulse);
@@ -1335,15 +1295,10 @@ pub fn paint_glass_panel_rim(
         return;
     }
 
-    let w = f32::from(bounds.size.width);
-    let h = f32::from(bounds.size.height);
-    if w < 8.0 || h < 8.0 {
+    let Some((ox, oy, w, h)) = valid_bounds(bounds, 8.0, 8.0) else {
         return;
-    }
-
-    let ox = f32::from(bounds.origin.x);
-    let oy = f32::from(bounds.origin.y);
-    let r = f32::from(corner_radius).clamp(0.0, w.min(h) * 0.5);
+    };
+    let r = clamp_finite(f32::from(corner_radius), 0.0, w.min(h) * 0.5, 0.0);
     let beat = clamp01(beat_pulse);
 
     let aura = aura_rgb_to_hsla(aura_rgb);
@@ -1427,13 +1382,12 @@ pub(crate) fn pointer_within_glow_margin(
     px_y: f32,
     margin: f32,
 ) -> bool {
-    if !px_x.is_finite() || !px_y.is_finite() {
+    if !px_x.is_finite() || !px_y.is_finite() || !margin.is_finite() {
         return false;
     }
-    let ox = f32::from(bounds.origin.x);
-    let oy = f32::from(bounds.origin.y);
-    let w = f32::from(bounds.size.width);
-    let h = f32::from(bounds.size.height);
+    let Some((ox, oy, w, h)) = valid_bounds(bounds, 0.0, 0.0) else {
+        return false;
+    };
     px_x >= ox - margin && px_x <= ox + w + margin && px_y >= oy - margin && px_y <= oy + h + margin
 }
 
@@ -1461,14 +1415,9 @@ pub fn paint_pulse_visualizer(
     glass_t: f32,
     is_playing: bool,
 ) {
-    let w = f32::from(bounds.size.width);
-    let h = f32::from(bounds.size.height);
-    if w < 64.0 || h < 64.0 {
+    let Some((ox, oy, w, h)) = valid_bounds(bounds, 64.0, 64.0) else {
         return;
-    }
-
-    let ox = f32::from(bounds.origin.x);
-    let oy = f32::from(bounds.origin.y);
+    };
     let cx = ox + w * 0.5;
     let cy = oy + h * 0.5;
     let min_side = w.min(h);
@@ -1749,11 +1698,20 @@ pub fn paint_pulse_visualizer(
 
     // -------------------------------------------------------------------------
     // 4. 64-Band Bark Radial Harmonic Crown (`r = 98..162px`, Cobalt -> Rose -> Ember)
+    // Quiet/idle needles batch into 3 sector paths (low/mid/high) to eliminate redundant
+    // per-needle PathBuilder allocations when paused or on sparse frequency bands.
     // -------------------------------------------------------------------------
     let inner_base = (98.0 + sub * 3.8 * live) * scale;
     let max_reach = 64.0 * scale;
     let crown_rot = angle_base * 0.08;
     let needle_w = (2.15 * scale).clamp(1.3, 2.4);
+
+    let mut quiet_low = PathBuilder::stroke(px(needle_w));
+    let mut quiet_mid = PathBuilder::stroke(px(needle_w));
+    let mut quiet_high = PathBuilder::stroke(px(needle_w));
+    let mut has_quiet_low = false;
+    let mut has_quiet_mid = false;
+    let mut has_quiet_high = false;
 
     for i in 0..64 {
         let prev = clamp01(metrics.bands[(i + 63) % 64]);
@@ -1778,6 +1736,24 @@ pub fn paint_pulse_visualizer(
 
         let p0 = point(px(cx + cos_t * r0), px(cy + sin_t * r0));
         let p1 = point(px(cx + cos_t * r1), px(cy + sin_t * r1));
+
+        // Batch quiet vernier baseline needles into 3 sector paths (zero wasted allocs at rest)
+        if energy <= 0.14 {
+            if i < 22 {
+                quiet_low.move_to(p0);
+                quiet_low.line_to(p1);
+                has_quiet_low = true;
+            } else if i < 43 {
+                quiet_mid.move_to(p0);
+                quiet_mid.line_to(p1);
+                has_quiet_mid = true;
+            } else {
+                quiet_high.move_to(p0);
+                quiet_high.line_to(p1);
+                has_quiet_high = true;
+            }
+            continue;
+        }
 
         // Harmonious spectral color sweep around the dial: Cobalt -> Rose -> Ember -> Cobalt
         let frac = (i as f32) / 64.0;
@@ -1809,6 +1785,24 @@ pub fn paint_pulse_visualizer(
             );
         }
     }
+
+    let quiet_alpha = (0.36 + 0.08 * atm + 0.06 * gt).clamp(0.28, 0.56);
+    for (has_any, builder, sector_col) in [
+        (has_quiet_low, quiet_low, c_low),
+        (has_quiet_mid, quiet_mid, c_mid),
+        (has_quiet_high, quiet_high, c_high),
+    ] {
+        if has_any {
+            if let Ok(path) = builder.build() {
+                let col = if atm < 0.5 {
+                    lerp_hsla(lerp_hsla(ink_dark, sector_col, 0.42), sector_col, atm * 2.0)
+                } else {
+                    lerp_hsla(sector_col, white, gt * 0.12)
+                };
+                window.paint_path(path, with_alpha(col, quiet_alpha));
+            }
+        }
+    }
 }
 
 /// Seamless periodic 3-stop harmonic color ring: Cobalt (`#0447ff`) -> Rose (`#ff3d8b`) ->
@@ -1826,6 +1820,37 @@ pub(crate) fn pulse_crown_color(frac: f32, c_low: Hsla, c_mid: Hsla, c_high: Hsl
         lerp_hsla(c_mid, c_high, (f - 1.0 / 3.0) * 3.0)
     } else {
         lerp_hsla(c_high, c_low, (f - 2.0 / 3.0) * 3.0)
+    }
+}
+
+/// Validate that a `Bounds<Pixels>` has finite coordinates and meets minimum dimensions,
+/// returning `(origin_x, origin_y, width, height)` or `None` for collapsed/negative/NaN bounds.
+#[inline]
+pub(crate) fn valid_bounds(
+    bounds: Bounds<Pixels>,
+    min_w: f32,
+    min_h: f32,
+) -> Option<(f32, f32, f32, f32)> {
+    let ox = f32::from(bounds.origin.x);
+    let oy = f32::from(bounds.origin.y);
+    let w = f32::from(bounds.size.width);
+    let h = f32::from(bounds.size.height);
+    if !ox.is_finite() || !oy.is_finite() || !w.is_finite() || !h.is_finite() {
+        return None;
+    }
+    if w < min_w || h < min_h {
+        return None;
+    }
+    Some((ox, oy, w, h))
+}
+
+/// Sanitize a scalar into `min..=max`, substituting `default` for non-finite values.
+#[inline]
+pub(crate) fn clamp_finite(v: f32, min: f32, max: f32, default: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(min, max.max(min))
+    } else {
+        default.clamp(min, max.max(min))
     }
 }
 
@@ -1870,13 +1895,13 @@ fn rgb_hsla(hex: u32) -> Hsla {
 #[inline]
 fn with_alpha(color: Hsla, alpha: f32) -> Hsla {
     let mut c = color;
-    c.a = alpha.clamp(0.0, 1.0);
+    c.a = clamp01(alpha);
     c
 }
 
 #[inline]
 fn lerp_hsla(a: Hsla, b: Hsla, t: f32) -> Hsla {
-    let t = t.clamp(0.0, 1.0);
+    let t = clamp01(t);
     let ra = Rgba::from(a);
     let rb = Rgba::from(b);
     Rgba {
