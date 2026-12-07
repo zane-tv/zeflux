@@ -264,6 +264,13 @@ fn collect_remote_playlists(
                     }
                 }
             }
+            if let Some(lvm) = map.get("lockupViewModel") {
+                if let Some(pl) = extract_lockup_playlist(lvm, is_music) {
+                    if seen.insert(pl.id.clone()) {
+                        out.push(pl);
+                    }
+                }
+            }
             if let Some(r) = map.get("musicTwoRowItemRenderer") {
                 if let Some(pl) = extract_music_playlist(r) {
                     if seen.insert(pl.id.clone()) {
@@ -309,7 +316,7 @@ fn extract_web_playlist(r: &Value, is_music: bool) -> Option<RemotePlaylist> {
         .and_then(|arr| arr.last())
         .and_then(|t| t.get("url"))
         .and_then(Value::as_str)
-        .map(str::to_string);
+        .and_then(normalize_https_url);
 
     Some(RemotePlaylist {
         id,
@@ -318,6 +325,104 @@ fn extract_web_playlist(r: &Value, is_music: bool) -> Option<RemotePlaylist> {
         thumbnail_url,
         is_music,
     })
+}
+
+/// Extract a modern 2026 `lockupViewModel` playlist card from `FEplaylist_aggregation`
+/// (`contentType == "LOCKUP_CONTENT_TYPE_PLAYLIST"` or `collectionThumbnailViewModel`).
+fn extract_lockup_playlist(lvm: &Value, is_music: bool) -> Option<RemotePlaylist> {
+    let is_playlist_type = lvm
+        .get("contentType")
+        .and_then(Value::as_str)
+        .is_some_and(|ct| ct == "LOCKUP_CONTENT_TYPE_PLAYLIST")
+        || lvm.pointer("/contentImage/collectionThumbnailViewModel").is_some();
+    if !is_playlist_type {
+        return None;
+    }
+
+    let raw_id = lvm.get("contentId")?.as_str()?.trim();
+    let id = raw_id.strip_prefix("VL").unwrap_or(raw_id).trim();
+    if !is_valid_playlist_id(id) {
+        return None;
+    }
+
+    let meta = lvm.pointer("/metadata/lockupMetadataViewModel")?;
+    let title = meta
+        .pointer("/title/content")
+        .and_then(Value::as_str)
+        .map(sanitize_display_text)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            meta.get("title")
+                .and_then(extract_runs_text)
+                .map(|s| sanitize_display_text(&s))
+                .filter(|s| !s.is_empty())
+        })?;
+
+    let thumbnail_url = lvm
+        .pointer("/contentImage/collectionThumbnailViewModel/primaryThumbnail/thumbnailViewModel/image/sources")
+        .or_else(|| lvm.pointer("/contentImage/thumbnailViewModel/image/sources"))
+        .and_then(Value::as_array)
+        .and_then(|arr| {
+            arr.iter()
+                .filter_map(|s| {
+                    let url = s.get("url").and_then(Value::as_str).and_then(normalize_https_url)?;
+                    let w = s.get("width").and_then(Value::as_u64).unwrap_or(0);
+                    Some((w, url))
+                })
+                .max_by_key(|(w, _)| *w)
+                .map(|(_, url)| url)
+        });
+
+    let item_count = lvm
+        .pointer("/contentImage")
+        .and_then(extract_lockup_playlist_item_count);
+
+    Some(RemotePlaylist {
+        id: id.to_string(),
+        title,
+        item_count,
+        thumbnail_url,
+        is_music,
+    })
+}
+
+fn extract_lockup_playlist_item_count(val: &Value) -> Option<usize> {
+    match val {
+        Value::Object(map) => {
+            if let Some(txt) = map
+                .get("thumbnailBadgeViewModel")
+                .and_then(|b| b.get("text"))
+                .and_then(Value::as_str)
+            {
+                let parsed = txt
+                    .split_whitespace()
+                    .next()
+                    .and_then(|tok| tok.replace(',', "").parse::<usize>().ok());
+                if parsed.is_some() {
+                    return parsed;
+                }
+            }
+            map.values().find_map(extract_lockup_playlist_item_count)
+        }
+        Value::Array(arr) => arr.iter().find_map(extract_lockup_playlist_item_count),
+        _ => None,
+    }
+}
+
+fn normalize_https_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with("//") {
+        Some(format!("https:{trimmed}"))
+    } else if trimmed.starts_with("https://") {
+        Some(trimmed.to_string())
+    } else {
+        trimmed
+            .strip_prefix("http://")
+            .map(|rest| format!("https://{rest}"))
+    }
 }
 
 fn extract_music_playlist(r: &Value) -> Option<RemotePlaylist> {
@@ -1569,5 +1674,66 @@ mod tests {
         assert_eq!(p2.items.len(), 1);
         assert_eq!(p2.items[0].duration_sec, 125.0);
         assert_eq!(p2.continuation.as_deref(), Some("seed:nextTrack03"));
+    }
+
+    #[test]
+    fn parses_modern_2026_lockup_view_model_remote_playlists() {
+        let fe_pl = json!({
+            "contents": [
+                {
+                    "lockupViewModel": {
+                        "contentId": "PLmodern2026abc",
+                        "contentType": "LOCKUP_CONTENT_TYPE_PLAYLIST",
+                        "contentImage": {
+                            "collectionThumbnailViewModel": {
+                                "primaryThumbnail": {
+                                    "thumbnailViewModel": {
+                                        "image": {
+                                            "sources": [
+                                                { "url": "//i.ytimg.com/vi/abc/hqdefault.jpg", "width": 360 },
+                                                { "url": "https://i.ytimg.com/vi/abc/hq720.jpg", "width": 720 }
+                                            ]
+                                        },
+                                        "overlays": [{
+                                            "thumbnailOverlayBadgeViewModel": {
+                                                "thumbnailBadges": [{
+                                                    "thumbnailBadgeViewModel": {
+                                                        "text": "1,248 videos"
+                                                    }
+                                                }]
+                                            }
+                                        }]
+                                    }
+                                }
+                            }
+                        },
+                        "metadata": {
+                            "lockupMetadataViewModel": {
+                                "title": { "content": "Late Night Coding &amp; Piano" }
+                            }
+                        }
+                    }
+                },
+                {
+                    "lockupViewModel": {
+                        "contentId": "dQw4w9WgXcQ",
+                        "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
+                        "metadata": {
+                            "lockupMetadataViewModel": { "title": { "content": "Not a playlist" } }
+                        }
+                    }
+                }
+            ]
+        });
+
+        let pls = parse_remote_playlists_json(&fe_pl, false);
+        assert_eq!(pls.len(), 1);
+        assert_eq!(pls[0].id, "PLmodern2026abc");
+        assert_eq!(pls[0].title, "Late Night Coding & Piano");
+        assert_eq!(pls[0].item_count, Some(1248));
+        assert_eq!(
+            pls[0].thumbnail_url.as_deref(),
+            Some("https://i.ytimg.com/vi/abc/hq720.jpg")
+        );
     }
 }

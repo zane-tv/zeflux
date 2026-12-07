@@ -421,7 +421,44 @@ pub fn render_account_popover(
         )
 }
 
-/// Hybrid Sign-In Modal supporting 1-Click Browser Session Import, Netscape cookies.txt, and OAuth Device Code.
+/// Return the platform-appropriate browser list for cookie import (#320).
+/// Safari is strictly macOS-only; Windows & Linux place Firefox first because it never
+/// locks its cookie DB while open.
+fn platform_browsers() -> &'static [BrowserKind] {
+    #[cfg(target_os = "macos")]
+    {
+        &[
+            BrowserKind::Chrome,
+            BrowserKind::Safari,
+            BrowserKind::Firefox,
+            BrowserKind::Arc,
+            BrowserKind::Brave,
+            BrowserKind::Edge,
+        ]
+    }
+    #[cfg(target_os = "windows")]
+    {
+        &[
+            BrowserKind::Firefox,
+            BrowserKind::Chrome,
+            BrowserKind::Edge,
+            BrowserKind::Brave,
+            BrowserKind::Arc,
+        ]
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        &[
+            BrowserKind::Firefox,
+            BrowserKind::Chrome,
+            BrowserKind::Brave,
+            BrowserKind::Edge,
+        ]
+    }
+}
+
+/// Hybrid Sign-In Modal supporting 1-Click Browser Session Import, Paste Cookie / cURL,
+/// Netscape cookies.txt, and OAuth Device Code.
 pub fn render_sign_in_modal(
     shell: &ZefluxAppShell,
     palette: &ZefluxPalette,
@@ -460,7 +497,7 @@ pub fn render_sign_in_modal(
                 .relative()
                 .w(px(520.0))
                 .mt(px(-10.0 * (1.0 - anim)))
-                .p(px(24.0))
+                .p(px(22.0))
                 .rounded(px(22.0))
                 .bg(palette.canvas)
                 .border_1()
@@ -473,7 +510,7 @@ pub fn render_sign_in_modal(
                 }])
                 .flex()
                 .flex_col()
-                .gap(px(16.0))
+                .gap(px(12.0))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .when(glass_t > 0.01, |card| {
                     card.child(
@@ -568,7 +605,7 @@ pub fn render_sign_in_modal(
                                 .flex_row()
                                 .flex_wrap()
                                 .gap(px(8.0))
-                                .children(BrowserKind::ALL.into_iter().map(|browser| {
+                                .children(platform_browsers().iter().map(|&browser| {
                                     div()
                                         .id(SharedString::from(format!(
                                             "signin-browser-{}",
@@ -592,9 +629,73 @@ pub fn render_sign_in_modal(
                                         }))
                                         .child(browser.label())
                                 })),
+                        )
+                        .when(cfg!(target_os = "windows"), |card| {
+                            card.child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .line_height(px(15.5))
+                                    .text_color(palette.text_tertiary)
+                                    .child(s.windows_browser_tip),
+                            )
+                        }),
+                )
+                // Method 2: 1-Click Paste Cookie / cURL from Clipboard (#320)
+                .child(
+                    div()
+                        .p(px(14.0))
+                        .rounded(px(16.0))
+                        .bg(palette.panel)
+                        .border_1()
+                        .border_color(palette.border_hairline)
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_size(px(13.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(palette.text_primary)
+                                        .child(s.paste_cookie_curl),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(palette.text_muted)
+                                        .child(s.paste_cookie_curl_hint),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("signin-paste-clipboard-btn")
+                                .h(px(32.0))
+                                .px(px(14.0))
+                                .flex_none()
+                                .rounded_full()
+                                .bg(palette.cta_fill)
+                                .text_color(palette.cta_text)
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .flex()
+                                .items_center()
+                                .whitespace_nowrap()
+                                .cursor_pointer()
+                                .on_click(cx.listener(|shell, _, _, cx| {
+                                    shell.sign_in_from_clipboard(cx);
+                                }))
+                                .child(s.paste_from_clipboard),
                         ),
                 )
-                // Method 2: Netscape cookies.txt file picker
+                // Method 3: Netscape cookies.txt file picker
                 .child(
                     div()
                         .p(px(14.0))

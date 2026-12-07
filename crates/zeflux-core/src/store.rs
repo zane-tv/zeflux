@@ -138,11 +138,15 @@ CREATE TABLE IF NOT EXISTS subscriptions (
 );
 
 CREATE TABLE IF NOT EXISTS playlists (
-    id          TEXT PRIMARY KEY,
-    name        TEXT NOT NULL,
-    description TEXT,
-    created_at  INTEGER NOT NULL,
-    updated_at  INTEGER NOT NULL
+    id                   TEXT PRIMARY KEY,
+    name                 TEXT NOT NULL,
+    description          TEXT,
+    created_at           INTEGER NOT NULL,
+    updated_at           INTEGER NOT NULL,
+    source_playlist_id   TEXT,
+    source_url           TEXT,
+    source_thumbnail_url TEXT,
+    last_synced_at       INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS playlist_items (
@@ -320,11 +324,54 @@ impl ZefluxStore {
         .context("failed to configure SQLite pragmas")?;
         conn.execute_batch(SCHEMA_SQL)
             .context("failed to initialize Zeflux SQLite schema")?;
+        Self::migrate_playlists_table(&conn)
+            .context("failed to migrate Zeflux playlists table")?;
         Ok(Self {
             conn: Mutex::new(conn),
             db_path,
             writes_since_prune: AtomicU32::new(0),
         })
+    }
+
+    fn migrate_playlists_table(conn: &Connection) -> Result<()> {
+        let mut stmt = conn.prepare("PRAGMA table_info(playlists);")?;
+        let existing_cols: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+
+        let migrations = [
+            (
+                "source_playlist_id",
+                "ALTER TABLE playlists ADD COLUMN source_playlist_id TEXT;",
+            ),
+            (
+                "source_url",
+                "ALTER TABLE playlists ADD COLUMN source_url TEXT;",
+            ),
+            (
+                "source_thumbnail_url",
+                "ALTER TABLE playlists ADD COLUMN source_thumbnail_url TEXT;",
+            ),
+            (
+                "last_synced_at",
+                "ALTER TABLE playlists ADD COLUMN last_synced_at INTEGER;",
+            ),
+        ];
+
+        for (col_name, sql) in migrations {
+            if !existing_cols
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(col_name))
+            {
+                conn.execute_batch(sql)?;
+            }
+        }
+
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_playlists_source_id
+                 ON playlists(source_playlist_id);",
+        )?;
+        Ok(())
     }
 
     fn harden_db_files(path: &Path) {
@@ -582,6 +629,10 @@ impl ZefluxStore {
             created_at: now,
             updated_at: now,
             item_count: 0,
+            source_playlist_id: None,
+            source_url: None,
+            source_thumbnail_url: None,
+            last_synced_at: None,
         })
     }
 
@@ -605,25 +656,186 @@ impl ZefluxStore {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(
             "SELECT p.id, p.name, p.description, p.created_at, p.updated_at,
-                    COUNT(pi.item_id) AS item_count
+                    COUNT(pi.item_id) AS item_count,
+                    p.source_playlist_id, p.source_url, p.source_thumbnail_url, p.last_synced_at
              FROM playlists p
              LEFT JOIN playlist_items pi ON pi.playlist_id = p.id
              GROUP BY p.id
              ORDER BY p.updated_at DESC, p.name COLLATE NOCASE ASC",
         )?;
-        let rows = stmt.query_map([], |row| {
-            let count: i64 = row.get(5)?;
-            Ok(Playlist {
-                id: row.get(0)?,
-                name: row.get(1)?,
-                description: row.get(2)?,
-                created_at: row.get(3)?,
-                updated_at: row.get(4)?,
-                item_count: count.max(0) as usize,
-            })
-        })?;
+        let rows = stmt.query_map([], Self::read_playlist_row)?;
         rows.collect::<std::result::Result<Vec<_>, _>>()
             .map_err(Into::into)
+    }
+
+    /// Finds an imported local playlist linked to `source_playlist_id`, if any.
+    pub fn find_playlist_by_source_id(&self, source_playlist_id: &str) -> Result<Option<Playlist>> {
+        let conn = self.conn.lock();
+        let found = conn
+            .query_row(
+                "SELECT p.id, p.name, p.description, p.created_at, p.updated_at,
+                        COUNT(pi.item_id) AS item_count,
+                        p.source_playlist_id, p.source_url, p.source_thumbnail_url, p.last_synced_at
+                 FROM playlists p
+                 LEFT JOIN playlist_items pi ON pi.playlist_id = p.id
+                 WHERE p.source_playlist_id = ?1
+                 GROUP BY p.id
+                 LIMIT 1",
+                params![source_playlist_id],
+                Self::read_playlist_row,
+            )
+            .optional()?;
+        Ok(found)
+    }
+
+    /// Imports a YouTube playlist into local storage, or re-syncs an existing linked playlist
+    /// by appending ONLY new tracks (preserving existing local track order).
+    /// Returns `(playlist, newly_added_count)`.
+    pub fn upsert_imported_playlist(
+        &self,
+        name: &str,
+        source_playlist_id: &str,
+        source_url: Option<&str>,
+        source_thumbnail_url: Option<&str>,
+        items: &[MediaItem],
+    ) -> Result<(Playlist, usize)> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let now = Utc::now().timestamp();
+
+        let existing_id: Option<String> = tx
+            .query_row(
+                "SELECT id FROM playlists WHERE source_playlist_id = ?1 LIMIT 1",
+                params![source_playlist_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+
+        let playlist_id = if let Some(existing) = existing_id {
+            tx.execute(
+                "UPDATE playlists
+                 SET updated_at = ?1,
+                     last_synced_at = ?1,
+                     source_url = COALESCE(?2, source_url),
+                     source_thumbnail_url = COALESCE(?3, source_thumbnail_url)
+                 WHERE id = ?4",
+                params![now, source_url, source_thumbnail_url, existing],
+            )?;
+            existing
+        } else {
+            let new_id = Uuid::new_v4().to_string();
+            let clean_name = if name.trim().is_empty() {
+                "Imported Playlist"
+            } else {
+                name.trim()
+            };
+            tx.execute(
+                "INSERT INTO playlists (
+                     id, name, description, created_at, updated_at,
+                     source_playlist_id, source_url, source_thumbnail_url, last_synced_at
+                 )
+                 VALUES (?1, ?2, NULL, ?3, ?3, ?4, ?5, ?6, ?3)",
+                params![
+                    new_id,
+                    clean_name,
+                    now,
+                    source_playlist_id,
+                    source_url,
+                    source_thumbnail_url
+                ],
+            )?;
+            new_id
+        };
+
+        let newly_added = Self::insert_playlist_items_dedup_tx(&tx, &playlist_id, items, now)?;
+
+        let playlist = tx.query_row(
+            "SELECT p.id, p.name, p.description, p.created_at, p.updated_at,
+                    COUNT(pi.item_id) AS item_count,
+                    p.source_playlist_id, p.source_url, p.source_thumbnail_url, p.last_synced_at
+             FROM playlists p
+             LEFT JOIN playlist_items pi ON pi.playlist_id = p.id
+             WHERE p.id = ?1
+             GROUP BY p.id",
+            params![playlist_id],
+            Self::read_playlist_row,
+        )?;
+
+        tx.commit()?;
+        Ok((playlist, newly_added))
+    }
+
+    /// Appends `items` to an existing playlist while skipping items already present by `item_id`
+    /// (preserving existing track order). Returns the count of newly inserted items.
+    pub fn append_playlist_items_dedup(
+        &self,
+        playlist_id: &str,
+        items: &[MediaItem],
+    ) -> Result<usize> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let now = Utc::now().timestamp();
+        let newly_added = Self::insert_playlist_items_dedup_tx(&tx, playlist_id, items, now)?;
+        if newly_added > 0 {
+            tx.execute(
+                "UPDATE playlists
+                 SET updated_at = ?1,
+                     last_synced_at = CASE
+                         WHEN source_playlist_id IS NOT NULL THEN ?1
+                         ELSE last_synced_at
+                     END
+                 WHERE id = ?2",
+                params![now, playlist_id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(newly_added)
+    }
+
+    fn insert_playlist_items_dedup_tx(
+        tx: &rusqlite::Transaction<'_>,
+        playlist_id: &str,
+        items: &[MediaItem],
+        now: i64,
+    ) -> Result<usize> {
+        let mut next_pos: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(position), -1) + 1 FROM playlist_items WHERE playlist_id = ?1",
+            params![playlist_id],
+            |row| row.get(0),
+        )?;
+
+        let mut stmt = tx.prepare(
+            "INSERT OR IGNORE INTO playlist_items (playlist_id, position, item_id, item_json, added_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+        )?;
+
+        let mut newly_added = 0usize;
+        for item in items {
+            let item_json = serde_json::to_string(item)?;
+            let inserted = stmt.execute(params![playlist_id, next_pos, item.id, item_json, now])?;
+            if inserted > 0 {
+                next_pos += 1;
+                newly_added += 1;
+            }
+        }
+        Ok(newly_added)
+    }
+
+    fn read_playlist_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Playlist> {
+        let count: i64 = row.get(5)?;
+        let last_synced_raw: Option<i64> = row.get(9)?;
+        Ok(Playlist {
+            id: row.get(0)?,
+            name: row.get(1)?,
+            description: row.get(2)?,
+            created_at: row.get(3)?,
+            updated_at: row.get(4)?,
+            item_count: count.max(0) as usize,
+            source_playlist_id: row.get(6)?,
+            source_url: row.get(7)?,
+            source_thumbnail_url: row.get(8)?,
+            last_synced_at: last_synced_raw.and_then(|v| u64::try_from(v).ok()),
+        })
     }
 
     pub fn add_to_playlist(&self, playlist_id: &str, item: &MediaItem) -> Result<()> {
@@ -1920,5 +2132,126 @@ mod tests {
             .file_name()
             .and_then(|s| s.to_str())
             .is_some_and(|n| n.contains("zeflux")));
+    }
+
+    #[test]
+    fn legacy_playlists_schema_migrates_idempotently_without_data_loss() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("zeflux_pl_mig_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let tmp_db = tmp_dir.join("zeflux.db");
+
+        // Seed a legacy v0.3 DB lacking source_* / last_synced_at columns.
+        {
+            let conn = Connection::open(&tmp_db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE playlists (
+                    id          TEXT PRIMARY KEY,
+                    name        TEXT NOT NULL,
+                    description TEXT,
+                    created_at  INTEGER NOT NULL,
+                    updated_at  INTEGER NOT NULL
+                 );
+                 INSERT INTO playlists (id, name, description, created_at, updated_at)
+                 VALUES ('legacy-1', 'Old Local List', 'Kept intact', 1700000000, 1700000001);",
+            )
+            .unwrap();
+        }
+
+        // Opening via ZefluxStore migrates cleanly and preserves existing rows.
+        {
+            let store = ZefluxStore::open(&tmp_db).unwrap();
+            let lists = store.list_playlists().unwrap();
+            assert_eq!(lists.len(), 1);
+            assert_eq!(lists[0].id, "legacy-1");
+            assert_eq!(lists[0].name, "Old Local List");
+            assert_eq!(lists[0].source_playlist_id, None);
+            assert_eq!(lists[0].last_synced_at, None);
+
+            // Re-opening is completely idempotent.
+            drop(store);
+            let store2 = ZefluxStore::open(&tmp_db).unwrap();
+            let track = MediaItem::from_youtube("vid_1", "Track 1", "Channel");
+            let (imported, added) = store2
+                .upsert_imported_playlist(
+                    "YT Mix",
+                    "PL_migrated",
+                    Some("https://youtube.com/playlist?list=PL_migrated"),
+                    None,
+                    &[track],
+                )
+                .unwrap();
+            assert_eq!(added, 1);
+            assert_eq!(imported.source_playlist_id.as_deref(), Some("PL_migrated"));
+            assert_eq!(store2.list_playlists().unwrap().len(), 2);
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn upsert_imported_playlist_resync_and_append_dedup_preserve_order() {
+        let store = ZefluxStore::open_in_memory().unwrap();
+        let t1 = MediaItem::from_youtube("vid_1", "First", "Ch A");
+        let t2 = MediaItem::from_youtube("vid_2", "Second", "Ch B");
+        let t3 = MediaItem::from_youtube("vid_3", "Third", "Ch C");
+        let t4 = MediaItem::from_youtube("vid_4", "Fourth", "Ch D");
+
+        // Fresh import deduplicates repeated items in input while preserving order.
+        let (pl, added1) = store
+            .upsert_imported_playlist(
+                "Lo-Fi Beats",
+                "PL_lofi_123",
+                Some("https://music.youtube.com/playlist?list=PL_lofi_123"),
+                Some("https://i.ytimg.com/vi/vid_1/hq720.jpg"),
+                &[t1.clone(), t2.clone(), t1.clone()],
+            )
+            .unwrap();
+        assert_eq!(added1, 2);
+        assert_eq!(pl.item_count, 2);
+        assert_eq!(pl.source_playlist_id.as_deref(), Some("PL_lofi_123"));
+        assert!(pl.last_synced_at.is_some());
+
+        // Rename locally; re-sync keeps local name and existing order, appending only new track t3.
+        assert!(store.rename_playlist(&pl.id, "My Lo-Fi").unwrap());
+        let (synced, added2) = store
+            .upsert_imported_playlist(
+                "Lo-Fi Beats",
+                "PL_lofi_123",
+                None,
+                Some("https://i.ytimg.com/vi/vid_3/hq720.jpg"),
+                &[t2.clone(), t3.clone(), t1.clone()],
+            )
+            .unwrap();
+        assert_eq!(synced.id, pl.id);
+        assert_eq!(synced.name, "My Lo-Fi");
+        assert_eq!(added2, 1);
+        assert_eq!(synced.item_count, 3);
+        assert_eq!(
+            synced.source_thumbnail_url.as_deref(),
+            Some("https://i.ytimg.com/vi/vid_3/hq720.jpg")
+        );
+
+        let items = store.list_playlist_items(&pl.id).unwrap();
+        let ids: Vec<&str> = items.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(ids, vec!["vid_1", "vid_2", "vid_3"]);
+
+        // Load More append deduplicates existing items and appends t4 at the end.
+        let appended = store
+            .append_playlist_items_dedup(&pl.id, &[t1, t3, t4])
+            .unwrap();
+        assert_eq!(appended, 1);
+
+        let items_after = store.list_playlist_items(&pl.id).unwrap();
+        let ids_after: Vec<&str> = items_after.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(ids_after, vec!["vid_1", "vid_2", "vid_3", "vid_4"]);
+
+        // find_playlist_by_source_id resolves cleanly.
+        let found = store
+            .find_playlist_by_source_id("PL_lofi_123")
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.id, pl.id);
+        assert_eq!(found.item_count, 4);
     }
 }

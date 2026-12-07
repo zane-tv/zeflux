@@ -369,7 +369,7 @@ pub fn format_duration(seconds: f64) -> String {
     }
 }
 
-/// User-owned local playlist metadata.
+/// User-owned local playlist metadata (optionally linked to a YouTube playlist for re-sync).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Playlist {
     pub id: String,
@@ -378,6 +378,14 @@ pub struct Playlist {
     pub created_at: i64,
     pub updated_at: i64,
     pub item_count: usize,
+    #[serde(default)]
+    pub source_playlist_id: Option<String>,
+    #[serde(default)]
+    pub source_url: Option<String>,
+    #[serde(default)]
+    pub source_thumbnail_url: Option<String>,
+    #[serde(default)]
+    pub last_synced_at: Option<u64>,
 }
 
 /// Local-first YouTube channel subscription.
@@ -1097,6 +1105,10 @@ pub struct AppSettings {
     pub filter_shorts: bool,
     #[serde(default = "default_true")]
     pub cinematic_lighting: bool,
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
+    #[serde(default)]
+    pub skipped_update_version: Option<String>,
 }
 
 fn default_marquee_speed() -> f32 {
@@ -1143,6 +1155,8 @@ impl Default for AppSettings {
             incognito_mode: false,
             filter_shorts: true,
             cinematic_lighting: true,
+            auto_check_updates: true,
+            skipped_update_version: None,
         }
     }
 }
@@ -1284,6 +1298,8 @@ mod tests {
         assert!(!def.incognito_mode);
         assert!(def.filter_shorts);
         assert!(def.cinematic_lighting);
+        assert!(def.auto_check_updates);
+        assert_eq!(def.skipped_update_version, None);
 
         let parsed: AppSettings = serde_json::from_str("{}").unwrap();
         assert_eq!(parsed, def);
@@ -1448,5 +1464,18 @@ mod tests {
             serde_json::from_str::<VideoDetails>("{}").unwrap(),
             VideoDetails::default()
         );
+    }
+
+    #[test]
+    fn playlist_deserializes_legacy_json_without_source_fields() {
+        let legacy = r#"{"id":"pl-1","name":"Favorites","description":null,"created_at":1700000000,"updated_at":1700000001,"item_count":3}"#;
+        let parsed: Playlist = serde_json::from_str(legacy).unwrap();
+        assert_eq!(parsed.id, "pl-1");
+        assert_eq!(parsed.name, "Favorites");
+        assert_eq!(parsed.item_count, 3);
+        assert_eq!(parsed.source_playlist_id, None);
+        assert_eq!(parsed.source_url, None);
+        assert_eq!(parsed.source_thumbnail_url, None);
+        assert_eq!(parsed.last_synced_at, None);
     }
 }

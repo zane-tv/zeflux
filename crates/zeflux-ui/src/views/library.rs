@@ -800,148 +800,371 @@ fn render_playlists_tab(
     cx: &mut Context<ZefluxAppShell>,
 ) -> impl IntoElement {
     let selected_id = shell.selected_playlist_id.clone();
+    let selected_remote_id = shell.selected_remote_playlist_id.clone();
     let s = shell.strings();
     let pal_copy = *palette;
+    let signed_in_sync = shell.active_account.is_some() && !shell.incognito_mode;
+    let import_active = shell.playlist_import_input_active;
+    let import_busy = shell.playlist_import_busy;
+    let resync_busy = shell.playlist_resync_busy;
+    let loading_more = shell.remote_playlist_loading_more;
+    let entity_imp = cx.entity().clone();
+    let focus_imp = shell.inline_input_focus.clone();
+    let caret_alpha = shell.caret_opacity();
+
+    // Map YouTube source_playlist_id -> local Playlist.id so remote rows show synced badges & 1-click Re-sync
+    let local_by_source: std::collections::HashMap<String, String> = shell
+        .playlists
+        .iter()
+        .filter_map(|p| {
+            p.source_playlist_id
+                .as_ref()
+                .map(|src| (src.clone(), p.id.clone()))
+        })
+        .collect();
 
     div()
         .w_full()
         .flex()
         .flex_col()
         .gap(px(16.0))
-        // Create new playlist row
+        // Top Toolbar: YouTube Playlist URL Import Bar + Paste URL + New Playlist + Refresh YouTube
         .child(
             div()
+                .w_full()
                 .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
+                .flex_col()
+                .gap(px(10.0))
                 .child(
                     div()
-                        .id("lib-new-playlist")
-                        .h(px(34.0))
-                        .px(px(16.0))
-                        .rounded_full()
-                        .bg(palette.cta_fill)
-                        .text_color(palette.cta_text)
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::MEDIUM)
+                        .w_full()
                         .flex()
+                        .flex_row()
+                        .flex_wrap()
                         .items_center()
-                        .cursor_pointer()
-                        .on_click(cx.listener(|shell, _, window, cx| {
-                            shell.open_new_playlist_input(window, cx);
-                        }))
-                        .child("New Playlist"),
+                        .gap(px(8.0))
+                        // Import from YouTube URL Input (Vietnamese IME + Enter submit)
+                        .child(
+                            div()
+                                .id("lib-import-pl-input")
+                                .track_focus(&shell.inline_input_focus)
+                                .flex_1()
+                                .min_w(px(240.0))
+                                .h(px(36.0))
+                                .px(px(12.0))
+                                .rounded_full()
+                                .bg(palette.panel)
+                                .border_1()
+                                .border_color(if import_active {
+                                    palette.text_primary
+                                } else {
+                                    palette.border_hairline
+                                })
+                                .relative()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.0))
+                                .cursor_text()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|shell, _, window, cx| {
+                                        shell.focus_playlist_import_input(window, cx);
+                                        cx.stop_propagation();
+                                    }),
+                                )
+                                .when(import_active, |field| {
+                                    field.child(
+                                        div().absolute().inset_0().child(
+                                            canvas(
+                                                |_, _, _| {},
+                                                move |bounds, _, window, cx| {
+                                                    window.handle_input(
+                                                        &focus_imp,
+                                                        ElementInputHandler::new(
+                                                            bounds,
+                                                            entity_imp.clone(),
+                                                        ),
+                                                        cx,
+                                                    );
+                                                },
+                                            )
+                                            .size_full(),
+                                        ),
+                                    )
+                                })
+                                .child(render_icon(
+                                    IconKind::Link,
+                                    px(13.0),
+                                    palette.text_tertiary,
+                                ))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .whitespace_nowrap()
+                                                .text_size(px(12.5))
+                                                .text_color(
+                                                    if shell.playlist_import_url_input.is_empty() {
+                                                        palette.text_muted
+                                                    } else {
+                                                        palette.text_primary
+                                                    },
+                                                )
+                                                .child(
+                                                    if shell.playlist_import_url_input.is_empty() {
+                                                        s.import_playlist_placeholder.to_string()
+                                                    } else {
+                                                        shell.playlist_import_url_input.clone()
+                                                    },
+                                                ),
+                                        )
+                                        .when(import_active, |r| {
+                                            r.child(
+                                                div()
+                                                    .w(px(1.5))
+                                                    .h(px(14.0))
+                                                    .ml(px(1.0))
+                                                    .flex_none()
+                                                    .bg(palette.text_primary)
+                                                    .opacity(caret_alpha),
+                                            )
+                                        }),
+                                ),
+                        )
+                        // 1-Click Paste URL & Import shortcut
+                        .child(
+                            div()
+                                .id("lib-import-pl-paste")
+                                .h(px(36.0))
+                                .px(px(12.0))
+                                .rounded_full()
+                                .border_1()
+                                .border_color(palette.border_strong)
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(palette.text_primary)
+                                .flex()
+                                .items_center()
+                                .whitespace_nowrap()
+                                .when(!import_busy, |b| {
+                                    b.cursor_pointer()
+                                        .hover(|st| st.bg(palette.plate))
+                                        .on_click(cx.listener(|shell, _, window, cx| {
+                                            shell.paste_and_import_youtube_playlist(window, cx);
+                                        }))
+                                })
+                                .child(s.paste_url),
+                        )
+                        // Import submit pill
+                        .child(
+                            div()
+                                .id("lib-import-pl-submit")
+                                .h(px(36.0))
+                                .px(px(15.0))
+                                .rounded_full()
+                                .bg(if import_busy {
+                                    palette.plate
+                                } else {
+                                    palette.cta_fill
+                                })
+                                .text_color(if import_busy {
+                                    palette.text_muted
+                                } else {
+                                    palette.cta_text
+                                })
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .flex()
+                                .items_center()
+                                .whitespace_nowrap()
+                                .when(!import_busy, |b| {
+                                    b.cursor_pointer().on_click(cx.listener(
+                                        |shell, _, window, cx| {
+                                            shell.import_youtube_playlist_from_input(window, cx);
+                                        },
+                                    ))
+                                })
+                                .child(if import_busy {
+                                    s.importing
+                                } else {
+                                    s.import_btn
+                                }),
+                        )
+                        // Create Local Playlist toggle button
+                        .child(
+                            div()
+                                .id("lib-new-playlist")
+                                .h(px(36.0))
+                                .px(px(14.0))
+                                .rounded_full()
+                                .border_1()
+                                .border_color(palette.border_hairline)
+                                .bg(palette.panel)
+                                .text_color(palette.text_primary)
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(5.0))
+                                .whitespace_nowrap()
+                                .cursor_pointer()
+                                .hover(|st| st.bg(palette.plate))
+                                .on_click(cx.listener(|shell, _, window, cx| {
+                                    shell.open_new_playlist_input(window, cx);
+                                }))
+                                .child(render_icon(
+                                    IconKind::Plus,
+                                    px(12.0),
+                                    palette.text_secondary,
+                                ))
+                                .child(s.new_playlist),
+                        )
+                        // Refresh YouTube Playlists button
+                        .when(signed_in_sync, |row| {
+                            row.child(
+                                div()
+                                    .id("lib-refresh-yt-playlists")
+                                    .w(px(36.0))
+                                    .h(px(36.0))
+                                    .rounded_full()
+                                    .border_1()
+                                    .border_color(palette.border_hairline)
+                                    .bg(palette.panel)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(|st| st.bg(palette.plate))
+                                    .tooltip(move |_, cx| {
+                                        zeflux_tooltip(s.refresh, None, pal_copy, cx)
+                                    })
+                                    .on_click(cx.listener(|shell, _, _, cx| {
+                                        shell.refresh_account_library(cx);
+                                    }))
+                                    .child(render_icon(
+                                        IconKind::Refresh,
+                                        px(13.5),
+                                        palette.text_secondary,
+                                    )),
+                            )
+                        }),
                 )
-                .when(shell.new_playlist_input_open, |row| {
+                // Optional inline New Local Playlist Name row
+                .when(shell.new_playlist_input_open, |col| {
                     let entity = cx.entity().clone();
                     let focus_ime = shell.inline_input_focus.clone();
-                    let caret_alpha = shell.caret_opacity();
-                    row.child(
+                    col.child(
                         div()
-                            .id("lib-new-playlist-input")
-                            .track_focus(&shell.inline_input_focus)
-                            .h(px(34.0))
-                            .w(px(240.0))
-                            .px(px(12.0))
-                            .rounded_full()
-                            .bg(palette.canvas)
-                            .border_1()
-                            .border_color(palette.text_primary)
-                            .relative()
                             .flex()
                             .flex_row()
                             .items_center()
-                            .cursor_text()
-                            .on_mouse_down(
-                                gpui::MouseButton::Left,
-                                cx.listener(|shell, _, window, cx| {
-                                    window.focus(&shell.inline_input_focus);
-                                    cx.stop_propagation();
-                                    cx.notify();
-                                }),
-                            )
+                            .gap(px(8.0))
                             .child(
-                                div().absolute().inset_0().child(
-                                    canvas(
-                                        |_, _, _| {},
-                                        move |bounds, _, window, cx| {
-                                            window.handle_input(
-                                                &focus_ime,
-                                                ElementInputHandler::new(bounds, entity.clone()),
-                                                cx,
-                                            );
-                                        },
+                                div()
+                                    .id("lib-new-playlist-input")
+                                    .track_focus(&shell.inline_input_focus)
+                                    .h(px(34.0))
+                                    .w(px(260.0))
+                                    .px(px(12.0))
+                                    .rounded_full()
+                                    .bg(palette.canvas)
+                                    .border_1()
+                                    .border_color(palette.text_primary)
+                                    .relative()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .cursor_text()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|shell, _, window, cx| {
+                                            window.focus(&shell.inline_input_focus);
+                                            cx.stop_propagation();
+                                            cx.notify();
+                                        }),
                                     )
-                                    .size_full(),
-                                ),
+                                    .child(
+                                        div().absolute().inset_0().child(
+                                            canvas(
+                                                |_, _, _| {},
+                                                move |bounds, _, window, cx| {
+                                                    window.handle_input(
+                                                        &focus_ime,
+                                                        ElementInputHandler::new(
+                                                            bounds,
+                                                            entity.clone(),
+                                                        ),
+                                                        cx,
+                                                    );
+                                                },
+                                            )
+                                            .size_full(),
+                                        ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.5))
+                                            .text_color(if shell.new_playlist_name_input.is_empty() {
+                                                palette.text_muted
+                                            } else {
+                                                palette.text_primary
+                                            })
+                                            .child(if shell.new_playlist_name_input.is_empty() {
+                                                s.playlist_name_placeholder.to_string()
+                                            } else {
+                                                shell.new_playlist_name_input.clone()
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(1.5))
+                                            .h(px(14.0))
+                                            .ml(px(1.0))
+                                            .bg(palette.text_primary)
+                                            .opacity(caret_alpha),
+                                    ),
                             )
                             .child(
                                 div()
+                                    .id("lib-create-playlist-confirm")
+                                    .h(px(34.0))
+                                    .px(px(14.0))
+                                    .rounded_full()
+                                    .bg(palette.cta_fill)
                                     .text_size(px(12.5))
-                                    .text_color(if shell.new_playlist_name_input.is_empty() {
-                                        palette.text_muted
-                                    } else {
-                                        palette.text_primary
-                                    })
-                                    .child(if shell.new_playlist_name_input.is_empty() {
-                                        "Playlist name…".to_string()
-                                    } else {
-                                        shell.new_playlist_name_input.clone()
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .w(px(1.5))
-                                    .h(px(14.0))
-                                    .ml(px(1.0))
-                                    .bg(palette.text_primary)
-                                    .opacity(caret_alpha),
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(palette.cta_text)
+                                    .flex()
+                                    .items_center()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|shell, _, window, cx| {
+                                        shell.create_playlist_from_input(window, cx);
+                                    }))
+                                    .child(s.create_btn),
                             ),
-                    )
-                    .child(
-                        div()
-                            .id("lib-create-playlist-confirm")
-                            .h(px(34.0))
-                            .px(px(14.0))
-                            .rounded_full()
-                            .border_1()
-                            .border_color(palette.border_strong)
-                            .text_size(px(12.5))
-                            .text_color(palette.text_primary)
-                            .flex()
-                            .items_center()
-                            .cursor_pointer()
-                            .hover(|s| s.bg(palette.plate))
-                            .on_click(cx.listener(|shell, _, window, cx| {
-                                shell.create_playlist_from_input(window, cx);
-                            }))
-                            .child("Create"),
                     )
                 }),
         )
-        .child(if shell.playlists.is_empty() {
-            div()
-                .w_full()
-                .p(px(28.0))
-                .rounded(px(20.0))
-                .bg(palette.panel)
-                .border_1()
-                .border_color(palette.border_hairline)
-                .text_size(px(14.0))
-                .text_color(palette.text_muted)
-                .child("No playlists yet")
-                .into_any_element()
-        } else {
+        // Two-Column Body: Left Sidebar (Local + YouTube Playlists) | Right Detail Panel
+        .child(
             div()
                 .w_full()
                 .flex()
                 .flex_row()
+                .items_start()
                 .gap(px(18.0))
-                // Left playlist list
+                // Left Sidebar (Section 1: Local Playlists | Section 2: YouTube Playlists)
                 .child(
                     div()
-                        .w(px(210.0))
+                        .w(px(236.0))
                         .min_w_0()
                         .flex_none()
                         .overflow_hidden()
@@ -949,22 +1172,48 @@ fn render_playlists_tab(
                         .bg(palette.panel)
                         .border_1()
                         .border_color(palette.border_hairline)
-                        .p(px(8.0))
+                        .p(px(10.0))
                         .flex()
                         .flex_col()
-                        .gap(px(4.0))
+                        .gap(px(6.0))
+                        // Section 1 Header: Local Playlists
+                        .child(
+                            div()
+                                .px(px(8.0))
+                                .pt(px(2.0))
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(palette.text_tertiary)
+                                .child(format!(
+                                    "{} ({})",
+                                    s.local_playlists,
+                                    shell.playlists.len()
+                                )),
+                        )
+                        .when(shell.playlists.is_empty(), |col| {
+                            col.child(
+                                div()
+                                    .px(px(8.0))
+                                    .py(px(6.0))
+                                    .text_size(px(12.0))
+                                    .text_color(palette.text_muted)
+                                    .child(s.no_playlists_yet),
+                            )
+                        })
                         .children(
                             shell
                                 .playlists
                                 .iter()
                                 .map(|pl| {
-                                    let active = selected_id.as_deref() == Some(pl.id.as_str());
+                                    let active = selected_remote_id.is_none()
+                                        && selected_id.as_deref() == Some(pl.id.as_str());
+                                    let is_linked = pl.source_playlist_id.is_some();
                                     let pid = pl.id.clone();
                                     let pid_del = pl.id.clone();
                                     div()
                                         .id(SharedString::from(format!("pl-sel-{}", pl.id)))
-                                        .h(px(38.0))
-                                        .px(px(12.0))
+                                        .h(px(36.0))
+                                        .px(px(10.0))
                                         .rounded_full()
                                         .bg(if active {
                                             palette.cta_fill
@@ -980,8 +1229,9 @@ fn render_playlists_tab(
                                         .flex_row()
                                         .items_center()
                                         .justify_between()
+                                        .gap(px(6.0))
                                         .cursor_pointer()
-                                        .hover(|s| if active { s } else { s.bg(palette.plate) })
+                                        .hover(|st| if active { st } else { st.bg(palette.plate) })
                                         .on_click(cx.listener(move |shell, _, _, cx| {
                                             shell.select_playlist(pid.clone(), cx);
                                         }))
@@ -989,15 +1239,38 @@ fn render_playlists_tab(
                                             div()
                                                 .flex_1()
                                                 .min_w_0()
-                                                .line_clamp(1)
-                                                .text_size(px(13.0))
-                                                .child(format!("{} ({})", pl.name, pl.item_count)),
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(5.0))
+                                                .when(is_linked, |r| {
+                                                    r.child(render_icon(
+                                                        IconKind::Link,
+                                                        px(11.0),
+                                                        if active {
+                                                            palette.cta_text
+                                                        } else {
+                                                            palette.semantic_sponsor
+                                                        },
+                                                    ))
+                                                })
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .line_clamp(1)
+                                                        .text_size(px(12.5))
+                                                        .child(format!(
+                                                            "{} ({})",
+                                                            pl.name, pl.item_count
+                                                        )),
+                                                ),
                                         )
                                         .child(
                                             div()
                                                 .id(SharedString::from(format!("pl-del-{}", pl.id)))
                                                 .flex_none()
-                                                .px(px(6.0))
+                                                .px(px(5.0))
                                                 .text_size(px(12.0))
                                                 .tooltip(move |_, cx| {
                                                     zeflux_tooltip(s.tt_delete, None, pal_copy, cx)
@@ -1010,184 +1283,841 @@ fn render_playlists_tab(
                                         )
                                 })
                                 .collect::<Vec<_>>(),
-                        ),
+                        )
+                        // Hairline divider between Local & YouTube sections
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(1.0))
+                                .my(px(4.0))
+                                .bg(palette.border_hairline),
+                        )
+                        // Section 2 Header: YouTube Playlists
+                        .child(
+                            div()
+                                .px(px(8.0))
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(palette.text_tertiary)
+                                .child(if signed_in_sync {
+                                    format!(
+                                        "{} ({})",
+                                        s.youtube_playlists,
+                                        shell.remote_playlists.len()
+                                    )
+                                } else {
+                                    s.youtube_playlists.to_string()
+                                }),
+                        )
+                        .when(!signed_in_sync, |col| {
+                            col.child(
+                                div()
+                                    .px(px(8.0))
+                                    .py(px(6.0))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .line_height(px(16.0))
+                                            .text_color(palette.text_muted)
+                                            .child(s.sign_in_sync_playlists_hint),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("lib-pl-signin-btn")
+                                            .h(px(28.0))
+                                            .px(px(12.0))
+                                            .rounded_full()
+                                            .border_1()
+                                            .border_color(palette.border_strong)
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(palette.text_primary)
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .cursor_pointer()
+                                            .hover(|st| st.bg(palette.plate))
+                                            .on_click(cx.listener(|shell, _, _, cx| {
+                                                shell.open_sign_in_modal(cx);
+                                            }))
+                                            .child(s.sign_in),
+                                    ),
+                            )
+                        })
+                        .when(signed_in_sync && shell.remote_playlists.is_empty(), |col| {
+                            col.child(
+                                div()
+                                    .px(px(8.0))
+                                    .py(px(6.0))
+                                    .text_size(px(11.5))
+                                    .text_color(palette.text_muted)
+                                    .child(s.no_playlists_yet),
+                            )
+                        })
+                        .when(signed_in_sync, |col| {
+                            col.children(
+                                shell
+                                    .remote_playlists
+                                    .iter()
+                                    .map(|rp| {
+                                        let active = selected_remote_id.as_deref()
+                                            == Some(rp.id.as_str());
+                                        let is_saved = local_by_source.contains_key(&rp.id);
+                                        let rid = rp.id.clone();
+                                        let count_str = rp
+                                            .item_count
+                                            .map(|c| format!(" ({c})"))
+                                            .unwrap_or_default();
+                                        div()
+                                            .id(SharedString::from(format!("pl-yt-{}", rp.id)))
+                                            .h(px(36.0))
+                                            .px(px(10.0))
+                                            .rounded_full()
+                                            .bg(if active {
+                                                palette.cta_fill
+                                            } else {
+                                                rgba(0x00000000).into()
+                                            })
+                                            .text_color(if active {
+                                                palette.cta_text
+                                            } else {
+                                                palette.text_primary
+                                            })
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(6.0))
+                                            .cursor_pointer()
+                                            .hover(|st| {
+                                                if active {
+                                                    st
+                                                } else {
+                                                    st.bg(palette.plate)
+                                                }
+                                            })
+                                            .on_click(cx.listener(move |shell, _, _, cx| {
+                                                shell.select_remote_playlist(rid.clone(), cx);
+                                            }))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .line_clamp(1)
+                                                    .text_size(px(12.5))
+                                                    .child(format!("{}{count_str}", rp.title)),
+                                            )
+                                            .when(is_saved, |r| {
+                                                r.child(render_icon(
+                                                    IconKind::Check,
+                                                    px(11.5),
+                                                    if active {
+                                                        palette.cta_text
+                                                    } else {
+                                                        palette.semantic_sponsor
+                                                    },
+                                                ))
+                                            })
+                                    })
+                                    .collect::<Vec<_>>(),
+                            )
+                        }),
                 )
-                // Right selected playlist items
+                // Right Detail Panel (Remote Preview OR Local Playlist)
+                .child(render_playlist_detail_panel(
+                    shell,
+                    &local_by_source,
+                    resync_busy,
+                    loading_more,
+                    palette,
+                    cx,
+                )),
+        )
+}
+
+fn render_playlist_detail_panel(
+    shell: &ZefluxAppShell,
+    local_by_source: &std::collections::HashMap<String, String>,
+    resync_busy: bool,
+    loading_more: bool,
+    palette: &ZefluxPalette,
+    cx: &mut Context<ZefluxAppShell>,
+) -> impl IntoElement {
+    let s = shell.strings();
+    let pal_copy = *palette;
+
+    // Resolve active view: Remote YouTube Playlist Preview OR Local Playlist
+    let (
+        title,
+        subtitle,
+        badge_text,
+        cover_url,
+        tracks,
+        is_remote,
+        remote_id_opt,
+        local_id_opt,
+        local_has_source,
+        matching_local_id_for_remote,
+        has_more,
+        is_loading,
+    ) = if let Some(ref rid) = shell.selected_remote_playlist_id {
+        if let Some(cached) = shell.remote_playlist_cache.get(rid) {
+            let sub = match (&cached.author, &cached.total_count_text) {
+                (Some(a), Some(c)) => format!("{a} · {c}"),
+                (Some(a), None) => format!("{a} · {} tracks", cached.items.len()),
+                (None, Some(c)) => c.clone(),
+                (None, None) => format!("{} tracks", cached.items.len()),
+            };
+            let cover = cached
+                .thumbnail_url
+                .clone()
+                .or_else(|| cached.items.first().and_then(|i| i.thumbnail_url.clone()));
+            let existing_local = local_by_source.get(&cached.playlist_id).cloned();
+            (
+                cached.title.clone(),
+                sub,
+                Some(if existing_local.is_some() {
+                    s.synced_badge
+                } else {
+                    s.youtube_badge
+                }),
+                cover,
+                cached.items.clone(),
+                true,
+                Some(cached.playlist_id.clone()),
+                None,
+                false,
+                existing_local,
+                cached.continuation.is_some(),
+                shell.remote_playlist_preview_loading,
+            )
+        } else {
+            let meta = shell.remote_playlists.iter().find(|r| &r.id == rid);
+            let title = meta
+                .map(|r| r.title.clone())
+                .unwrap_or_else(|| rid.clone());
+            let cover = meta.and_then(|r| r.thumbnail_url.clone());
+            (
+                title,
+                s.loading_playlist.to_string(),
+                Some(s.youtube_badge),
+                cover,
+                Vec::new(),
+                true,
+                Some(rid.clone()),
+                None,
+                false,
+                local_by_source.get(rid).cloned(),
+                false,
+                shell.remote_playlist_preview_loading,
+            )
+        }
+    } else if let Some(ref lid) = shell.selected_playlist_id {
+        if let Some(pl) = shell.playlists.iter().find(|p| &p.id == lid) {
+            let cover = pl.source_thumbnail_url.clone().or_else(|| {
+                shell
+                    .selected_playlist_items
+                    .first()
+                    .and_then(|i| i.thumbnail_url.clone())
+            });
+            let has_source = pl.source_playlist_id.is_some();
+            let has_cont = shell.local_playlist_continuations.contains_key(&pl.id);
+            (
+                pl.name.clone(),
+                format!("{} tracks", shell.selected_playlist_items.len()),
+                if has_source {
+                    Some(s.synced_badge)
+                } else {
+                    None
+                },
+                cover,
+                shell.selected_playlist_items.clone(),
+                false,
+                None,
+                Some(pl.id.clone()),
+                has_source,
+                None,
+                has_cont,
+                false,
+            )
+        } else {
+            return div()
+                .flex_1()
+                .min_w_0()
+                .p(px(28.0))
+                .rounded(px(20.0))
+                .bg(palette.panel)
+                .border_1()
+                .border_color(palette.border_hairline)
+                .text_size(px(13.5))
+                .text_color(palette.text_muted)
+                .child(s.select_playlist_hint)
+                .into_any_element();
+        }
+    } else {
+        return div()
+            .flex_1()
+            .min_w_0()
+            .p(px(28.0))
+            .rounded(px(20.0))
+            .bg(palette.panel)
+            .border_1()
+            .border_color(palette.border_hairline)
+            .text_size(px(13.5))
+            .text_color(palette.text_muted)
+            .child(s.select_playlist_hint)
+            .into_any_element();
+    };
+
+    let cover_img = shell.thumbnail_image(cover_url.as_deref());
+    let has_tracks = !tracks.is_empty();
+    let tracks_play = tracks.clone();
+    let tracks_shuffle = tracks.clone();
+    let tracks_queue = tracks.clone();
+    let tracks_dl = tracks.clone();
+
+    div()
+        .flex_1()
+        .min_w_0()
+        .overflow_hidden()
+        .rounded(px(20.0))
+        .bg(palette.panel)
+        .border_1()
+        .border_color(palette.border_hairline)
+        .flex()
+        .flex_col()
+        // Unified Detail Panel Header (Cover + Title + Badge + Complete Action Bar)
+        .child(
+            div()
+                .w_full()
+                .p(px(18.0))
+                .border_b_1()
+                .border_color(palette.border_hairline)
+                .flex()
+                .flex_col()
+                .gap(px(14.0))
                 .child(
                     div()
-                        .flex_1()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .rounded(px(20.0))
-                        .bg(palette.panel)
-                        .border_1()
-                        .border_color(palette.border_hairline)
+                        .w_full()
                         .flex()
-                        .flex_col()
-                        .when(shell.selected_playlist_items.is_empty(), |col| {
-                            col.p(px(24.0))
-                                .text_size(px(13.0))
-                                .text_color(palette.text_muted)
-                                .child("No tracks in this playlist")
-                        })
-                        .children({
-                            let pl_len = shell.selected_playlist_items.len();
-                            let s = shell.strings();
-                            let pal_copy = *palette;
-                            shell.selected_playlist_items.iter().enumerate().map(
-                            move |(idx, item)| {
-                                let play_item = item.clone();
-                                let ctx_item = item.clone();
-                                let item_id = item.id.clone();
-                                let pl_id = selected_id.clone().unwrap_or_default();
-                                let pl_id_ctx = pl_id.clone();
-                                let is_audio = item.is_music;
-                                let mode = if is_audio {
-                                    PlaybackMode::AudioStudio
+                        .flex_row()
+                        .items_center()
+                        .gap(px(14.0))
+                        .child(
+                            div()
+                                .w(px(64.0))
+                                .h(px(64.0))
+                                .flex_none()
+                                .rounded(px(12.0))
+                                .overflow_hidden()
+                                .bg(palette.plate)
+                                .border_1()
+                                .border_color(palette.border_hairline)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(if let Some(image) = cover_img {
+                                    img(image)
+                                        .size_full()
+                                        .rounded(px(12.0))
+                                        .object_fit(ObjectFit::Cover)
+                                        .into_any_element()
                                 } else {
-                                    PlaybackMode::CinemaVideo
-                                };
-                                let thumb = if is_audio {
-                                    shell.thumbnail_circle(item.thumbnail_url.as_deref())
-                                } else {
-                                    shell.thumbnail_image(item.thumbnail_url.as_deref())
-                                };
-
+                                    render_icon(IconKind::PlaylistAdd, px(22.0), palette.text_muted)
+                                        .into_any_element()
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .line_clamp(1)
+                                                .text_size(px(18.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(palette.text_primary)
+                                                .child(title),
+                                        )
+                                        .when_some(badge_text, |row, badge| {
+                                            row.child(
+                                                div()
+                                                    .flex_none()
+                                                    .px(px(8.0))
+                                                    .py(px(2.0))
+                                                    .rounded_full()
+                                                    .bg(palette.plate)
+                                                    .border_1()
+                                                    .border_color(palette.border_hairline)
+                                                    .text_size(px(10.0))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(palette.text_secondary)
+                                                    .whitespace_nowrap()
+                                                    .child(badge),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .text_color(palette.text_muted)
+                                        .child(subtitle),
+                                ),
+                        ),
+                )
+                // Complete Action Bar: Play All | Shuffle | Add to Queue | Download All | Save to App / Re-sync
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(8.0))
+                        .when(has_tracks, |bar| {
+                            bar.child(
                                 div()
-                                    .id(SharedString::from(format!("pl-item-{item_id}")))
-                                    .h(px(58.0))
+                                    .id("pl-act-play-all")
+                                    .h(px(32.0))
                                     .px(px(14.0))
-                                    .when(idx == 0, |r| r.rounded_t(px(19.0)))
-                                    .when(idx + 1 == pl_len, |r| r.rounded_b(px(19.0)))
-                                    .when(idx > 0, |r| {
-                                        r.border_t_1().border_color(palette.border_hairline)
-                                    })
+                                    .rounded_full()
+                                    .bg(palette.cta_fill)
+                                    .text_color(palette.cta_text)
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::MEDIUM)
                                     .flex()
                                     .flex_row()
                                     .items_center()
-                                    .justify_between()
-                                    .gap(px(10.0))
+                                    .gap(px(6.0))
+                                    .whitespace_nowrap()
                                     .cursor_pointer()
-                                    .hover(|s| s.bg(palette.plate))
-                                    .on_mouse_down(
-                                        MouseButton::Right,
-                                        cx.listener(
-                                            move |shell, ev: &gpui::MouseDownEvent, _, cx| {
-                                                cx.stop_propagation();
-                                                shell.open_context_menu(
-                                                    ctx_item.clone(),
-                                                    ev.position,
-                                                    ContextMenuOrigin::Playlist(pl_id_ctx.clone()),
-                                                    None,
-                                                    cx,
-                                                );
-                                            },
-                                        ),
-                                    )
                                     .on_click(cx.listener(move |shell, _, _, cx| {
-                                        shell.play_item(play_item.clone(), mode, true, cx);
+                                        shell.play_playlist_tracks(tracks_play.clone(), false, cx);
                                     }))
-                                    .child(if is_audio {
-                                        div()
-                                            .w(px(40.0))
-                                            .h(px(40.0))
-                                            .flex_none()
-                                            .rounded_full()
-                                            .overflow_hidden()
-                                            .bg(palette.plate)
-                                            .border_1()
-                                            .border_color(palette.border_hairline)
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .child(if let Some(image) = thumb {
-                                                img(image)
-                                                    .size_full()
-                                                    .rounded_full()
-                                                    .object_fit(ObjectFit::Contain)
-                                                    .into_any_element()
-                                            } else {
-                                                render_icon(
-                                                    IconKind::Music,
-                                                    px(15.0),
-                                                    palette.text_muted,
-                                                )
-                                                .into_any_element()
-                                            })
-                                            .into_any_element()
-                                    } else {
-                                        div()
-                                            .w(px(64.0))
-                                            .h(px(36.0))
-                                            .flex_none()
-                                            .rounded(px(7.0))
-                                            .overflow_hidden()
-                                            .bg(palette.plate)
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .child(if let Some(image) = thumb {
-                                                img(image)
-                                                    .size_full()
-                                                    .rounded(px(7.0))
-                                                    .object_fit(ObjectFit::Cover)
-                                                    .into_any_element()
-                                            } else {
-                                                render_icon(
-                                                    IconKind::CinemaLens,
-                                                    px(15.0),
-                                                    palette.text_muted,
-                                                )
-                                                .into_any_element()
-                                            })
-                                            .into_any_element()
-                                    })
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .overflow_hidden()
-                                            .child(
-                                                div()
-                                                    .w_full()
-                                                    .min_w_0()
-                                                    .line_clamp(1)
-                                                    .text_size(px(13.0))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(palette.text_primary)
-                                                    .child(item.title.clone()),
-                                            )
-                                            .child(
-                                                div()
-                                                    .w_full()
-                                                    .min_w_0()
-                                                    .line_clamp(1)
-                                                    .text_size(px(11.5))
-                                                    .text_color(palette.text_muted)
-                                                    .child(item.channel.clone()),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .id(SharedString::from(format!("pl-rm-{item_id}")))
-                                            .px(px(6.0))
-                                            .text_size(px(12.0))
-                                            .text_color(palette.text_tertiary)
-                                            .tooltip(move |_, cx| {
-                                                zeflux_tooltip(s.tt_remove, None, pal_copy, cx)
-                                            })
-                                            .on_click(cx.listener(move |shell, _, _, cx| {
-                                                cx.stop_propagation();
-                                                shell.remove_item_from_playlist(&pl_id, &item_id, cx);
-                                            }))
-                                            .child("×"),
-                                    )
-                            },
-                        )
+                                    .child(render_icon(IconKind::Play, px(11.5), palette.cta_text))
+                                    .child(s.play_all),
+                            )
+                            .child(
+                                div()
+                                    .id("pl-act-shuffle")
+                                    .h(px(32.0))
+                                    .px(px(12.0))
+                                    .rounded_full()
+                                    .border_1()
+                                    .border_color(palette.border_strong)
+                                    .text_color(palette.text_primary)
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .whitespace_nowrap()
+                                    .cursor_pointer()
+                                    .hover(|st| st.bg(palette.plate))
+                                    .on_click(cx.listener(move |shell, _, _, cx| {
+                                        shell.play_playlist_tracks(
+                                            tracks_shuffle.clone(),
+                                            true,
+                                            cx,
+                                        );
+                                    }))
+                                    .child(render_icon(
+                                        IconKind::Shuffle,
+                                        px(12.0),
+                                        palette.text_secondary,
+                                    ))
+                                    .child(s.shuffle),
+                            )
+                            .child(
+                                div()
+                                    .id("pl-act-queue")
+                                    .h(px(32.0))
+                                    .px(px(12.0))
+                                    .rounded_full()
+                                    .border_1()
+                                    .border_color(palette.border_hairline)
+                                    .text_color(palette.text_primary)
+                                    .text_size(px(12.0))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .whitespace_nowrap()
+                                    .cursor_pointer()
+                                    .hover(|st| st.bg(palette.plate))
+                                    .on_click(cx.listener(move |shell, _, _, cx| {
+                                        shell.enqueue_playlist_tracks(&tracks_queue, cx);
+                                    }))
+                                    .child(render_icon(
+                                        IconKind::QueueAdd,
+                                        px(12.0),
+                                        palette.text_secondary,
+                                    ))
+                                    .child(s.add_to_queue),
+                            )
+                            .child(
+                                div()
+                                    .id("pl-act-download-all")
+                                    .h(px(32.0))
+                                    .px(px(12.0))
+                                    .rounded_full()
+                                    .border_1()
+                                    .border_color(palette.border_hairline)
+                                    .text_color(palette.text_primary)
+                                    .text_size(px(12.0))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .whitespace_nowrap()
+                                    .cursor_pointer()
+                                    .hover(|st| st.bg(palette.plate))
+                                    .on_click(cx.listener(move |shell, _, _, cx| {
+                                        shell.download_playlist_tracks(&tracks_dl, cx);
+                                    }))
+                                    .child(render_icon(
+                                        IconKind::Download,
+                                        px(12.0),
+                                        palette.text_secondary,
+                                    ))
+                                    .child(s.download_all),
+                            )
+                        })
+                        // Save to App OR Re-sync on Remote Preview
+                        .when(is_remote && has_tracks, |bar| {
+                            if let Some(existing_lid) = matching_local_id_for_remote.clone() {
+                                bar.child(
+                                    div()
+                                        .id("pl-act-remote-resync")
+                                        .h(px(32.0))
+                                        .px(px(12.0))
+                                        .rounded_full()
+                                        .border_1()
+                                        .border_color(palette.border_strong)
+                                        .text_color(palette.text_primary)
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .whitespace_nowrap()
+                                        .when(!resync_busy, |b| {
+                                            b.cursor_pointer()
+                                                .hover(|st| st.bg(palette.plate))
+                                                .on_click(cx.listener(move |shell, _, _, cx| {
+                                                    shell.resync_imported_playlist(
+                                                        &existing_lid,
+                                                        cx,
+                                                    );
+                                                }))
+                                        })
+                                        .child(render_icon(
+                                            IconKind::Refresh,
+                                            px(12.0),
+                                            palette.text_secondary,
+                                        ))
+                                        .child(if resync_busy { s.syncing } else { s.resync }),
+                                )
+                            } else if let Some(rid) = remote_id_opt.clone() {
+                                bar.child(
+                                    div()
+                                        .id("pl-act-save-to-app")
+                                        .h(px(32.0))
+                                        .px(px(12.0))
+                                        .rounded_full()
+                                        .border_1()
+                                        .border_color(palette.border_strong)
+                                        .text_color(palette.text_primary)
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .whitespace_nowrap()
+                                        .cursor_pointer()
+                                        .hover(|st| st.bg(palette.plate))
+                                        .on_click(cx.listener(move |shell, _, _, cx| {
+                                            shell.save_remote_playlist_to_app(&rid, cx);
+                                        }))
+                                        .child(render_icon(
+                                            IconKind::Plus,
+                                            px(12.0),
+                                            palette.text_secondary,
+                                        ))
+                                        .child(s.save_to_app),
+                                )
+                            } else {
+                                bar
+                            }
+                        })
+                        // 1-Click Re-sync on Local Imported Playlist
+                        .when(!is_remote && local_has_source, |bar| {
+                            if let Some(lid) = local_id_opt.clone() {
+                                bar.child(
+                                    div()
+                                        .id("pl-act-local-resync")
+                                        .h(px(32.0))
+                                        .px(px(12.0))
+                                        .rounded_full()
+                                        .border_1()
+                                        .border_color(palette.border_strong)
+                                        .text_color(palette.text_primary)
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .whitespace_nowrap()
+                                        .when(!resync_busy, |b| {
+                                            b.cursor_pointer()
+                                                .hover(|st| st.bg(palette.plate))
+                                                .on_click(cx.listener(move |shell, _, _, cx| {
+                                                    shell.resync_imported_playlist(&lid, cx);
+                                                }))
+                                        })
+                                        .child(render_icon(
+                                            IconKind::Refresh,
+                                            px(12.0),
+                                            palette.text_secondary,
+                                        ))
+                                        .child(if resync_busy { s.syncing } else { s.resync }),
+                                )
+                            } else {
+                                bar
+                            }
                         }),
-                )
-                .into_any_element()
+                ),
+        )
+        // Loading or Empty Body
+        .when(is_loading && tracks.is_empty(), |col| {
+            col.child(
+                div()
+                    .p(px(24.0))
+                    .text_size(px(13.0))
+                    .text_color(palette.text_muted)
+                    .child(s.loading_playlist),
+            )
         })
+        .when(!is_loading && tracks.is_empty(), |col| {
+            col.child(
+                div()
+                    .p(px(24.0))
+                    .text_size(px(13.0))
+                    .text_color(palette.text_muted)
+                    .child(s.no_tracks_in_playlist),
+            )
+        })
+        // Track Rows
+        .children({
+            let pl_len = tracks.len();
+            tracks
+                .iter()
+                .enumerate()
+                .map(|(idx, item)| {
+                    let play_item = item.clone();
+                    let ctx_item = item.clone();
+                    let item_id = item.id.clone();
+                    let local_id_for_row = local_id_opt.clone();
+                    let is_audio = item.is_music;
+                    let mode = if is_audio {
+                        PlaybackMode::AudioStudio
+                    } else {
+                        PlaybackMode::CinemaVideo
+                    };
+                    let thumb = if is_audio {
+                        shell.thumbnail_circle(item.thumbnail_url.as_deref())
+                    } else {
+                        shell.thumbnail_image(item.thumbnail_url.as_deref())
+                    };
+                    let sub = crate::state::format_queue_subtitle(&item.channel, item.duration_sec);
+
+                    div()
+                        .id(SharedString::from(format!("pl-item-{idx}-{item_id}")))
+                        .h(px(56.0))
+                        .px(px(14.0))
+                        .when(idx + 1 == pl_len && !has_more, |r| r.rounded_b(px(19.0)))
+                        .when(idx > 0, |r| {
+                            r.border_t_1().border_color(palette.border_hairline)
+                        })
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.0))
+                        .cursor_pointer()
+                        .hover(|st| st.bg(palette.plate))
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener({
+                                let pl_ctx = local_id_for_row.clone();
+                                move |shell, ev: &gpui::MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    let origin = match &pl_ctx {
+                                        Some(pid) => ContextMenuOrigin::Playlist(pid.clone()),
+                                        None => ContextMenuOrigin::General,
+                                    };
+                                    shell.open_context_menu(
+                                        ctx_item.clone(),
+                                        ev.position,
+                                        origin,
+                                        None,
+                                        cx,
+                                    );
+                                }
+                            }),
+                        )
+                        .on_click(cx.listener(move |shell, _, _, cx| {
+                            shell.play_item(play_item.clone(), mode, true, cx);
+                        }))
+                        .child(if is_audio {
+                            div()
+                                .w(px(38.0))
+                                .h(px(38.0))
+                                .flex_none()
+                                .rounded_full()
+                                .overflow_hidden()
+                                .bg(palette.plate)
+                                .border_1()
+                                .border_color(palette.border_hairline)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(if let Some(image) = thumb {
+                                    img(image)
+                                        .size_full()
+                                        .rounded_full()
+                                        .object_fit(ObjectFit::Contain)
+                                        .into_any_element()
+                                } else {
+                                    render_icon(IconKind::Music, px(15.0), palette.text_muted)
+                                        .into_any_element()
+                                })
+                                .into_any_element()
+                        } else {
+                            div()
+                                .w(px(64.0))
+                                .h(px(36.0))
+                                .flex_none()
+                                .rounded(px(7.0))
+                                .overflow_hidden()
+                                .bg(palette.plate)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(if let Some(image) = thumb {
+                                    img(image)
+                                        .size_full()
+                                        .rounded(px(7.0))
+                                        .object_fit(ObjectFit::Cover)
+                                        .into_any_element()
+                                } else {
+                                    render_icon(IconKind::CinemaLens, px(15.0), palette.text_muted)
+                                        .into_any_element()
+                                })
+                                .into_any_element()
+                        })
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .line_clamp(1)
+                                        .text_size(px(13.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(palette.text_primary)
+                                        .child(item.title.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .line_clamp(1)
+                                        .text_size(px(11.5))
+                                        .text_color(palette.text_muted)
+                                        .child(sub),
+                                ),
+                        )
+                        .when_some(local_id_for_row, |row, pid| {
+                            row.child(
+                                div()
+                                    .id(SharedString::from(format!("pl-rm-{idx}-{item_id}")))
+                                    .px(px(6.0))
+                                    .text_size(px(12.0))
+                                    .text_color(palette.text_tertiary)
+                                    .tooltip(move |_, cx| {
+                                        zeflux_tooltip(s.tt_remove, None, pal_copy, cx)
+                                    })
+                                    .on_click(cx.listener(move |shell, _, _, cx| {
+                                        cx.stop_propagation();
+                                        shell.remove_item_from_playlist(&pid, &item_id, cx);
+                                    }))
+                                    .child("×"),
+                            )
+                        })
+                })
+                .collect::<Vec<_>>()
+        })
+        // Bottom Pagination ("Load More" for playlists > 200 tracks)
+        .when(has_more || loading_more, |col| {
+            col.child(
+                div()
+                    .w_full()
+                    .py(px(14.0))
+                    .border_t_1()
+                    .border_color(palette.border_hairline)
+                    .flex()
+                    .justify_center()
+                    .child(
+                        div()
+                            .id("pl-load-more-btn")
+                            .h(px(32.0))
+                            .px(px(16.0))
+                            .rounded_full()
+                            .border_1()
+                            .border_color(palette.border_strong)
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(palette.text_primary)
+                            .flex()
+                            .items_center()
+                            .when(!loading_more, |b| {
+                                b.cursor_pointer()
+                                    .hover(|st| st.bg(palette.plate))
+                                    .on_click(cx.listener(|shell, _, _, cx| {
+                                        shell.load_more_active_playlist(cx);
+                                    }))
+                            })
+                            .child(if loading_more {
+                                s.loading_more
+                            } else {
+                                s.load_more
+                            }),
+                    ),
+            )
+        })
+        .into_any_element()
 }
 
 fn render_subscriptions_tab(

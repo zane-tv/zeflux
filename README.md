@@ -140,8 +140,8 @@
 - **Split Dual-Island Playbar:** Audio-reactive artwork aura, spinning circular vinyl halo with rotational inertia, and luminous Tactile Waveform Scrubber with optical lens magnifier, SponsorBlock markers, and chapter detents.
 - **6-Tab Expandable Inspector (`I`):** Dedicated **`Info`** tab featuring a full-bleed `16:9` HD thumbnail saver, collapsible smart description with clickable seek timestamps &amp; URLs, live `Geist Mono` stream telemetry &amp; clickable tags, and real YouTube comments (`Top` / `Newest`, expandable replies, and authenticated comment composer) alongside **Queue**, **Lyrics**, **Chapters**, **EQ**, and **Ambient**.
 - **Studio-Grade Audio DSP:** Lock-free 10-band `f64` parametric EQ with animated preset curves, `-14.0 LUFS` loudness normalization, `-0.5 dBFS` peak limiter, spatial width, procedural **Ambient Soundscape** mixer (*Vinyl Crackle*, *Warm Rain*, *Brown Noise*), cosine sleep timer, and live **Mic FFT** mode.
-- **Personal YouTube &amp; YouTube Music:** Multi-account login encrypted exclusively in **macOS Login Keychain** (Chrome, Arc, Brave, Safari, Firefox, Edge, `cookies.txt`, Device Code), personalized feeds with infinite scroll, activity-sorted **Subscriptions** &amp; **Channel Pages**, **Smart Inbox** (Shorts filter), two-way Likes/Playlists/Watch Later sync, **Auto-Mix Radio**, **SponsorBlock** (`Z` undo), **Incognito**, and concurrent **Offline Downloads** (`M4A`/`MP3`/`OPUS`/`FLAC` &amp; `720p`–`4K` MP4).
-- **Native Desktop Craft:** Command Palette (`⌘K`), Floating Settings (`⌘,`), Right-Click Glass Context Menu, drag-and-drop Queue &amp; local audio/video playback, Picture-in-Picture (`P`), macOS Menu Bar controller, and live **English / Vietnamese (`EN` / `VI`)** localization.
+- **Personal YouTube &amp; YouTube Music:** Multi-account login stored in **macOS Login Keychain** or your encrypted local vault (`Chrome`, `Arc`, `Brave`, `Safari` on macOS, `Firefox`, `Edge`, `cookies.txt`, 1-click **Paste Cookie / cURL**, Device Code), server-backed Watch filters (`All · Music · Live · Long`) with infinite scroll, activity-sorted **Subscriptions** &amp; **Channel Pages**, **Smart Inbox** (Shorts filter), **YouTube Playlist Import &amp; 1-Click Re-Sync** (`200/page` + pagination, `Play All`, `Shuffle`, `Download All`), two-way Likes/Watch Later sync, **Auto-Mix Radio**, **SponsorBlock** (`Z` undo), **Incognito**, and concurrent **Offline Downloads** (`M4A`/`MP3`/`OPUS`/`FLAC` &amp; `720p`–`4K` MP4).
+- **Native Desktop Craft &amp; Auto-Updates:** Command Palette (`⌘K`), Floating Settings (`⌘,`), **SHA-256 Verified In-App Auto-Updater** with release notes &amp; 1-click atomic upgrade, Right-Click Glass Context Menu, drag-and-drop Queue &amp; local audio/video playback, Picture-in-Picture (`P`), macOS Menu Bar controller, and live **English / Vietnamese (`EN` / `VI`)** localization.
 
 ---
 
@@ -196,7 +196,7 @@
 
 ### All-in-One Releases — Zero Setup ([GitHub Releases](https://github.com/zane-tv/zeflux/releases/latest))
 
-Every official release bundles static **`ffmpeg`**, **`ffprobe`**, and standalone **`yt-dlp`** directly inside the app package — just download, install, and press Play with **zero terminal setup**.
+Every official release bundles static **`ffmpeg`**, **`ffprobe`**, and standalone **`yt-dlp`** directly inside the app package — just download, install, and press Play with **zero terminal setup**. Future releases notify you quietly via a Top Bar pill and verify every download against `SHA256SUMS.txt` before updating in-app.
 
 | Platform | Artifacts | What's Bundled |
 |---|---|---|
@@ -233,6 +233,6 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for Linux &amp; Windows build dependencie
 
 ## Privacy &amp; License
 
-Account cookies and tokens are encrypted strictly inside **macOS Login Keychain** (`com.zeflux.auth`), history and preferences stay local in SQLite WAL with zero telemetry, and Incognito strips all auth headers from every request.
+Account cookies and tokens are stored strictly in **macOS Login Keychain** (`com.zeflux.auth`) on macOS or a private user-only local vault (`0o600` on Unix) on Windows and Linux. History and preferences stay local in SQLite WAL with zero telemetry, in-app updates require mandatory `SHA-256` verification, and Incognito strips all auth headers from every request.
 
 Released under the [MIT License](LICENSE) &copy; 2026 [zane-tv](https://github.com/zane-tv).

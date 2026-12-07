@@ -61,6 +61,9 @@ pub enum IconKind {
     ChevronUp,
     ThumbUp,
     Plus,
+    ArrowUp,
+    ShieldCheck,
+    Shuffle,
 }
 
 /// Render a vector icon at exact `icon_size` pixels in `color`.
@@ -936,6 +939,51 @@ pub fn paint_icon(window: &mut Window, bounds: Bounds<Pixels>, kind: IconKind, c
             b.line_to(pt(0.50, 0.78));
             b.move_to(pt(0.22, 0.50));
             b.line_to(pt(0.78, 0.50));
+            paint_stroke(window, b);
+        }
+        IconKind::ArrowUp => {
+            // Crisp upward arrow (Update available pill)
+            let mut b = PathBuilder::stroke(sw);
+            b.move_to(pt(0.50, 0.80));
+            b.line_to(pt(0.50, 0.22));
+            b.move_to(pt(0.28, 0.44));
+            b.line_to(pt(0.50, 0.20));
+            b.line_to(pt(0.72, 0.44));
+            paint_stroke(window, b);
+        }
+        IconKind::ShieldCheck => {
+            // Minimal geometric verification shield + check (SHA-256 verified)
+            let mut b = PathBuilder::stroke(sw);
+            b.move_to(pt(0.50, 0.14));
+            b.line_to(pt(0.80, 0.26));
+            b.line_to(pt(0.80, 0.52));
+            b.cubic_bezier_to(pt(0.50, 0.86), pt(0.80, 0.70), pt(0.65, 0.80));
+            b.cubic_bezier_to(pt(0.20, 0.52), pt(0.35, 0.80), pt(0.20, 0.70));
+            b.line_to(pt(0.20, 0.26));
+            b.close();
+            b.move_to(pt(0.36, 0.51));
+            b.line_to(pt(0.46, 0.61));
+            b.line_to(pt(0.66, 0.39));
+            paint_stroke(window, b);
+        }
+        IconKind::Shuffle => {
+            // Crisp minimalist crossed-arrows shuffle stroke
+            let mut b = PathBuilder::stroke(sw);
+            b.move_to(pt(0.16, 0.30));
+            b.line_to(pt(0.36, 0.30));
+            b.line_to(pt(0.64, 0.70));
+            b.line_to(pt(0.84, 0.70));
+            b.move_to(pt(0.73, 0.59));
+            b.line_to(pt(0.84, 0.70));
+            b.line_to(pt(0.73, 0.81));
+
+            b.move_to(pt(0.16, 0.70));
+            b.line_to(pt(0.36, 0.70));
+            b.line_to(pt(0.64, 0.30));
+            b.line_to(pt(0.84, 0.30));
+            b.move_to(pt(0.73, 0.19));
+            b.line_to(pt(0.84, 0.30));
+            b.line_to(pt(0.73, 0.41));
             paint_stroke(window, b);
         }
     }

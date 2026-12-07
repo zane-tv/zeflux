@@ -6,6 +6,20 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.5.0] — 2026-12-07
+
+### Added
+- **SHA-256 Verified In-App Auto-Updater:** Silent startup update check (configurable in Settings `⌘,` → *Updates*), frosted-Ember Top Bar pill (`↑ vX.Y.Z` / live `%`), smoked-glass Update Modal with scrollable release notes and `Skip This Version`, mandatory pure-Rust FIPS 180-4 `SHA-256` verification against `SHA256SUMS.txt` over trusted GitHub HTTPS hosts, and atomic install & relaunch on macOS (`.app`), Windows (Inno Setup), and Linux (user tarball / `.deb`).
+- **YouTube Playlist Import & 1-Click Re-Sync (`Library → Playlists`):** Fast InnerTube playlist fetcher (`200 tracks/page` + `Load More` pagination + `yt-dlp` fallback) accepting YouTube / YouTube Music URLs and bare IDs, 2-section sidebar (`Local Playlists` + `YouTube Playlists` with 2026 `lockupViewModel` support), unified header actions (`Play All`, `Shuffle`, `Add to Queue`, `Download All`, `Save to App` / `Re-sync` with order-preserving deduplication), and idempotent SQLite migration.
+- **Server-Backed Watch Filters (`All · Music · Live · Long`):** Dedicated InnerTube filter feeds with per-tab caching and infinite scroll, accurate live/music badge & duration parsing, and localized EN/VI empty states with `Refresh`, `Show All`, and `Re-sign in` actions.
+- **1-Click `Paste Cookie / cURL` Sign-In:** Instant clipboard sign-in supporting Netscape `cookies.txt`, raw `Cookie:` headers, and DevTools `Copy as cURL` (Bash & Windows CMD `^`-escaped) to bypass Windows Chrome SQLite file locks and Chrome 127+ App-Bound Encryption.
+
+### Fixed
+- **Expired-Session Watch Feed Recovery:** Automatically follows lazy continuation hops and falls back cleanly to live anonymous Watch discovery when expired cookies return empty HTTP 200 shells — preventing empty `All` feeds.
+- **Windows & Linux Sign-In Experience:** Gated `Safari` strictly to macOS, prioritized `Firefox` first on Windows with actionable `yt-dlp#7271` / DPAPI guidance, and updated non-macOS storage copy to reference the encrypted local vault.
+- **On-Video `CC` Subtitle Pill Width:** Removed `.line_clamp(2)` intrinsic-width collapse on centered GPUI caption pills so on-video subtitles render wide (`max 680px`), crisp, and legible over bright scenes.
+- **Linux Process-Group Reaping (`util-linux`):** Passed `/bin/kill -s KILL -- -<pid>` on POSIX systems so GNU `util-linux` reliably terminates nested subprocess trees on Linux.
+
 ## [0.4.0] — 2026-12-07
 
 ### Added

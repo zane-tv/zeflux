@@ -800,6 +800,15 @@ impl AuthManager {
             .await
     }
 
+    /// Sign in using pasted clipboard text: accepts Netscape `cookies.txt`, a raw `Cookie:` header
+    /// string, DevTools `Copy as cURL (bash)`, OR DevTools `Copy as cURL (cmd)` (with Windows `^`
+    /// escaping). Validates live via InnerTube `account_menu` and persists to Keychain / local vault.
+    pub async fn sign_in_with_cookie_text(&self, raw_input: &str) -> Result<AccountProfile> {
+        let netscape = parse_cookie_header_or_curl_to_netscape(raw_input)?;
+        self.complete_cookie_sign_in(&netscape, AuthMethod::CookiesFile, None)
+            .await
+    }
+
     async fn complete_cookie_sign_in(
         &self,
         raw_netscape_txt: &str,
@@ -1098,6 +1107,245 @@ fn has_cookie_entries(raw: &str) -> bool {
     })
 }
 
+/// Parse pasted authentication cookie input into Netscape `cookies.txt` format for `.youtube.com`.
+///
+/// Accepts ANY of:
+/// 1. Direct Netscape `cookies.txt` contents
+/// 2. Raw `Cookie:` header string (`SAPISID=...; __Secure-3PAPISID=...; SID=...`, with or without `Cookie:`)
+/// 3. DevTools `Copy as cURL (bash)` (`-H 'cookie: ...'` / `-b '...'`)
+/// 4. DevTools `Copy as cURL (cmd)` (`-H ^"cookie: ...^"` / `--cookie ^"...^"` with Windows `^` escaping)
+///
+/// Validates that at least one YouTube auth cookie (`SAPISID`, `__Secure-3PAPISID`, or
+/// `__Secure-1PAPISID`) is present.
+pub fn parse_cookie_header_or_curl_to_netscape(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("Clipboard is empty. Copy a Cookie header, cURL command, or Netscape cookies.txt from a logged-in youtube.com session.");
+    }
+
+    // 1. Direct Netscape `cookies.txt` passthrough (validated for YouTube auth cookies).
+    if has_cookie_entries(trimmed) {
+        let parsed = parse_netscape_cookies_txt(trimmed)?;
+        if parsed.sapisid.is_none()
+            && !has_youtube_auth_cookie_in_header(&parsed.cookie_header)
+        {
+            bail!(
+                "No YouTube login cookies found in pasted cookies.txt (missing SAPISID / __Secure-3PAPISID). Make sure you are signed in to youtube.com."
+            );
+        }
+        return Ok(parsed.filtered_netscape_txt);
+    }
+
+    // 2. Extract raw `Cookie:` value from cURL (bash or Windows cmd) or plain `Cookie: ...` line.
+    let cookie_header = extract_cookie_header_from_text(trimmed)?;
+
+    // 3. Parse `;`-separated `name=value` pairs (preserving `=` inside cookie values).
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    let mut has_auth_cookie = false;
+
+    for segment in cookie_header.split(';') {
+        let seg = segment.trim();
+        if seg.is_empty() {
+            continue;
+        }
+        let Some((raw_name, raw_val)) = seg.split_once('=') else {
+            continue;
+        };
+        let name = raw_name.trim();
+        let val = raw_val.trim();
+        if name.is_empty()
+            || val.is_empty()
+            || name.chars().any(|c| c.is_whitespace() || c.is_control())
+            || val.chars().any(|c| c.is_control() || c == '\t')
+        {
+            continue;
+        }
+        if matches!(name, "SAPISID" | "__Secure-3PAPISID" | "__Secure-1PAPISID") {
+            has_auth_cookie = true;
+        }
+        pairs.push((name.to_string(), val.to_string()));
+    }
+
+    if pairs.is_empty() || !has_auth_cookie {
+        bail!(
+            "No YouTube login cookies found (missing SAPISID / __Secure-3PAPISID). On youtube.com press F12 -> Network -> right-click a youtube.com request -> Copy as cURL (or copy the Cookie header)."
+        );
+    }
+
+    let mut out = String::from("# Netscape HTTP Cookie File\n");
+    for (name, val) in &pairs {
+        out.push_str(&format!(".youtube.com\tTRUE\t/\tTRUE\t0\t{name}\t{val}\n"));
+    }
+    Ok(out)
+}
+
+fn has_youtube_auth_cookie_in_header(header: &str) -> bool {
+    extract_cookie_value(header, "SAPISID").is_some()
+        || extract_cookie_value(header, "__Secure-3PAPISID").is_some()
+        || extract_cookie_value(header, "__Secure-1PAPISID").is_some()
+}
+
+fn unescape_windows_cmd_curl(input: &str) -> String {
+    let joined = input.replace("^\r\n", " ").replace("^\n", " ");
+    let mut out = String::with_capacity(joined.len());
+    let mut chars = joined.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '^' {
+            if let Some(next) = chars.next() {
+                out.push(next);
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn tokenize_shell_words(input: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = input.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            } else {
+                current.push(ch);
+            }
+        } else if in_double {
+            if ch == '"' {
+                in_double = false;
+            } else if ch == '\\' {
+                if let Some(&next) = chars.peek() {
+                    if matches!(next, '"' | '\\' | '$' | '`') {
+                        chars.next();
+                        current.push(next);
+                    } else {
+                        current.push(ch);
+                    }
+                }
+            } else {
+                current.push(ch);
+            }
+        } else {
+            match ch {
+                '\'' => in_single = true,
+                '"' => in_double = true,
+                '\\' => {
+                    if let Some(next) = chars.next() {
+                        if next != '\n' && next != '\r' {
+                            current.push(next);
+                        }
+                    }
+                }
+                c if c.is_whitespace() => {
+                    if !current.is_empty() {
+                        tokens.push(std::mem::take(&mut current));
+                    }
+                }
+                _ => current.push(ch),
+            }
+        }
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    tokens
+}
+
+fn strip_cookie_header_prefix(s: &str) -> Option<&str> {
+    let trimmed = s.trim();
+    let (head, tail) = trimmed.split_once(':')?;
+    if head.trim().eq_ignore_ascii_case("cookie") {
+        let v = tail.trim();
+        if !v.is_empty() {
+            return Some(v);
+        }
+    }
+    None
+}
+
+fn extract_cookie_header_from_text(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    let looks_like_cmd_curl =
+        trimmed.contains("^\"") || trimmed.contains("^\n") || trimmed.contains("^\r\n");
+    let normalized = if looks_like_cmd_curl {
+        unescape_windows_cmd_curl(trimmed)
+    } else {
+        trimmed.replace("\\\r\n", " ").replace("\\\n", " ")
+    };
+
+    let lower = normalized.to_ascii_lowercase();
+    let looks_like_curl = lower.starts_with("curl ")
+        || lower.starts_with("curl.exe ")
+        || normalized.contains(" -H ")
+        || normalized.contains(" --header ")
+        || normalized.contains(" -b ")
+        || normalized.contains(" --cookie ")
+        || normalized.starts_with("-H ")
+        || normalized.starts_with("--header ")
+        || normalized.starts_with("-b ")
+        || normalized.starts_with("--cookie ");
+
+    if looks_like_curl {
+        let tokens = tokenize_shell_words(&normalized);
+        let mut i = 0;
+        while i < tokens.len() {
+            let tok = tokens[i].as_str();
+            if tok == "-b" || tok == "--cookie" {
+                if let Some(val) = tokens.get(i + 1) {
+                    let clean = strip_cookie_header_prefix(val).unwrap_or(val.as_str()).trim();
+                    if !clean.is_empty() {
+                        return Ok(clean.to_string());
+                    }
+                }
+                i += 2;
+                continue;
+            }
+            if let Some(rest) = tok.strip_prefix("--cookie=") {
+                let clean = strip_cookie_header_prefix(rest).unwrap_or(rest).trim();
+                if !clean.is_empty() {
+                    return Ok(clean.to_string());
+                }
+            }
+            if tok == "-H" || tok == "--header" {
+                if let Some(val) = tokens.get(i + 1) {
+                    if let Some(cookie_val) = strip_cookie_header_prefix(val) {
+                        return Ok(cookie_val.to_string());
+                    }
+                }
+                i += 2;
+                continue;
+            }
+            if let Some(rest) = tok.strip_prefix("--header=") {
+                if let Some(cookie_val) = strip_cookie_header_prefix(rest) {
+                    return Ok(cookie_val.to_string());
+                }
+            }
+            i += 1;
+        }
+        bail!(
+            "Could not find a Cookie header (`-H 'cookie: ...'` or `-b '...'`) in the pasted cURL command."
+        );
+    }
+
+    // Raw Cookie header line(s), with or without leading `Cookie:` / surrounding quotes.
+    for line in normalized.lines() {
+        if let Some(val) = strip_cookie_header_prefix(line) {
+            return Ok(val.trim_matches(|c| c == '"' || c == '\'').to_string());
+        }
+    }
+
+    let cleaned = normalized
+        .trim()
+        .trim_matches(|c| c == '"' || c == '\'')
+        .to_string();
+    Ok(cleaned)
+}
+
 /// Convert raw `yt-dlp` / OS stderr errors into clean, actionable messages without leaking
 /// temporary file paths.
 pub fn format_browser_cookie_error(browser: BrowserKind, raw_stderr: &str) -> String {
@@ -1108,16 +1356,41 @@ pub fn format_browser_cookie_error(browser: BrowserKind, raw_stderr: &str) -> St
         && (lower.contains("cookies database") || lower.contains("profile"))
     {
         return format!(
-            "No {name} profile found on this Mac. Make sure {name} is installed and you have signed in to YouTube there."
+            "No {name} profile found on this device. Make sure {name} is installed and you have signed in to YouTube there."
+        );
+    }
+
+    if lower.contains("failed to decrypt")
+        || lower.contains("dpapi")
+        || lower.contains("app-bound")
+        || lower.contains("app_bound")
+        || lower.contains("v20")
+    {
+        return format!(
+            "{name} (Chrome 127+) uses Windows App-Bound Encryption, which blocks external cookie readers. Sign in instantly using Firefox, Paste Cookie / cURL, or cookies.txt."
+        );
+    }
+
+    if (lower.contains("operation not permitted") || lower.contains("permission denied"))
+        && browser == BrowserKind::Safari
+    {
+        return "macOS blocked access to Safari cookies. Grant Full Disk Access to Zeflux in System Settings -> Privacy & Security, or sign in with Edge, Chrome, or cookies.txt.".to_string();
+    }
+
+    if lower.contains("could not copy")
+        || lower.contains("issues/7271")
+        || lower.contains("winerror 32")
+        || lower.contains("being used by another process")
+        || (lower.contains("permissionerror") && !lower.contains("operation not permitted"))
+    {
+        return format!(
+            "{name} on Windows exclusively locks its cookie database while running (including background tray processes). Quit {name} completely and try again, or sign in instantly using Firefox, Paste Cookie / cURL, or cookies.txt."
         );
     }
 
     if lower.contains("operation not permitted") || lower.contains("permission denied") {
-        if browser == BrowserKind::Safari {
-            return "macOS blocked access to Safari cookies. Grant Full Disk Access to Zeflux in System Settings -> Privacy & Security, or sign in with Edge, Chrome, or cookies.txt.".to_string();
-        }
         return format!(
-            "macOS blocked access to {name} cookies. Check System Settings -> Privacy & Security or try cookies.txt."
+            "OS blocked access to {name} cookies. Check privacy settings or sign in using Paste Cookie / cURL or cookies.txt."
         );
     }
 
@@ -1134,7 +1407,7 @@ pub fn format_browser_cookie_error(browser: BrowserKind, raw_stderr: &str) -> St
 
     if lower.contains("database is locked") || lower.contains("busy") {
         return format!(
-            "{name}'s cookies database is momentarily busy. Try again or close and reopen {name}."
+            "{name}'s cookies database is momentarily busy. Quit {name} completely and retry, or use Firefox, Paste Cookie / cURL, or cookies.txt."
         );
     }
 
@@ -1221,6 +1494,12 @@ async fn extract_browser_cookies_netscape(browser: BrowserKind) -> Result<String
                     || lower.contains("permission denied")
                     || lower.contains("user canceled")
                     || lower.contains("user cancelled")
+                    || lower.contains("could not copy")
+                    || lower.contains("issues/7271")
+                    || lower.contains("winerror 32")
+                    || lower.contains("failed to decrypt")
+                    || lower.contains("dpapi")
+                    || lower.contains("app-bound")
                 {
                     bail!("{}", format_browser_cookie_error(browser, &last_stderr));
                 }
@@ -1564,5 +1843,62 @@ mod tests {
 
         let empty = format_browser_cookie_error(BrowserKind::Chrome, "");
         assert!(empty.contains("No signed-in YouTube session found in Chrome"));
+
+        let win_lock = format_browser_cookie_error(
+            BrowserKind::Chrome,
+            "ERROR: Could not copy Chrome cookie database. See https://github.com/yt-dlp/yt-dlp/issues/7271 for more info",
+        );
+        assert!(win_lock.contains("locks its cookie database"));
+        assert!(win_lock.contains("Firefox"));
+        assert!(win_lock.contains("Paste Cookie / cURL"));
+
+        let win_dpapi = format_browser_cookie_error(
+            BrowserKind::Chrome,
+            "ERROR: Failed to decrypt with DPAPI (Chrome 127+ App-Bound v20)",
+        );
+        assert!(win_dpapi.contains("App-Bound Encryption"));
+        assert!(win_dpapi.contains("Paste Cookie / cURL"));
+    }
+
+    #[test]
+    fn parses_cookie_header_bash_curl_windows_cmd_curl_and_netscape_passthrough() {
+        // 1. Raw Cookie header (with and without `Cookie:` prefix, preserving `=` in values)
+        let raw_hdr = "Cookie: SID=sid_val==; SAPISID=sap_123/abc; __Secure-3PAPISID=p3_xyz";
+        let ns1 = parse_cookie_header_or_curl_to_netscape(raw_hdr).unwrap();
+        let p1 = parse_netscape_cookies_txt(&ns1).unwrap();
+        assert_eq!(p1.sapisid.as_deref(), Some("sap_123/abc"));
+        assert!(p1.cookie_header.contains("SID=sid_val=="));
+        assert!(p1.cookie_header.contains("__Secure-3PAPISID=p3_xyz"));
+
+        // 2. DevTools `Copy as cURL (bash)` with `-b` and `-H 'cookie: ...'`
+        let bash_curl = "curl 'https://www.youtube.com/youtubei/v1/browse' \\\n  -H 'accept: */*' \\\n  -H 'cookie: SID=bash_sid; SAPISID=bash_sap; __Secure-1PAPISID=bash_1p' \\\n  --compressed";
+        let ns2 = parse_cookie_header_or_curl_to_netscape(bash_curl).unwrap();
+        let p2 = parse_netscape_cookies_txt(&ns2).unwrap();
+        assert_eq!(p2.sapisid.as_deref(), Some("bash_sap"));
+        assert!(p2.cookie_header.contains("SID=bash_sid"));
+        assert!(p2.cookie_header.contains("__Secure-1PAPISID=bash_1p"));
+
+        let bash_b = "curl 'https://www.youtube.com/' -b 'SID=b_sid; __Secure-3PAPISID=b_3p'";
+        let ns2b = parse_cookie_header_or_curl_to_netscape(bash_b).unwrap();
+        let p2b = parse_netscape_cookies_txt(&ns2b).unwrap();
+        assert_eq!(p2b.sapisid.as_deref(), Some("b_3p"));
+
+        // 3. DevTools `Copy as cURL (cmd)` on Windows with caret `^` escaping & `^\r\n` continuations
+        let win_cmd_curl = "curl ^\"https://www.youtube.com/youtubei/v1/browse^\" ^\r\n  -H ^\"accept: */*^\" ^\r\n  -H ^\"cookie: SID=win_sid^&v=1; SAPISID=win_sap^%2Fabc; __Secure-3PAPISID=win_3p^\"";
+        let ns3 = parse_cookie_header_or_curl_to_netscape(win_cmd_curl).unwrap();
+        let p3 = parse_netscape_cookies_txt(&ns3).unwrap();
+        assert_eq!(p3.sapisid.as_deref(), Some("win_sap%2Fabc"));
+        assert!(p3.cookie_header.contains("SID=win_sid&v=1"));
+        assert!(p3.cookie_header.contains("__Secure-3PAPISID=win_3p"));
+
+        // 4. Netscape `cookies.txt` passthrough
+        let netscape = "# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\tSAPISID\tns_sap\n.youtube.com\tTRUE\t/\tTRUE\t0\tSID\tns_sid\n";
+        let ns4 = parse_cookie_header_or_curl_to_netscape(netscape).unwrap();
+        let p4 = parse_netscape_cookies_txt(&ns4).unwrap();
+        assert_eq!(p4.sapisid.as_deref(), Some("ns_sap"));
+
+        // 5. Missing YouTube auth cookies must fail cleanly
+        assert!(parse_cookie_header_or_curl_to_netscape("Cookie: PREF=tz=UTC; VISITOR_INFO1_LIVE=xyz").is_err());
+        assert!(parse_cookie_header_or_curl_to_netscape("curl 'https://www.youtube.com/' -H 'accept: */*'").is_err());
     }
 }

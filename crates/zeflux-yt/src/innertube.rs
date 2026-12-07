@@ -32,6 +32,19 @@ pub struct UpNextPage {
     pub continuation: Option<String>,
 }
 
+/// Paginated YouTube / YouTube Music playlist batch returned by fast InnerTube `VL<id>` browse
+/// (with `continuation` for playlists exceeding `max_items` and `yt-dlp` fallback).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ResolvedPlaylistPage {
+    pub playlist_id: String,
+    pub title: String,
+    pub author: Option<String>,
+    pub thumbnail_url: Option<String>,
+    pub total_count_text: Option<String>,
+    pub items: Vec<MediaItem>,
+    pub continuation: Option<String>,
+}
+
 const WATCH_DISCOVERY_QUERIES: &[&str] = &[
     "4k documentary cinematography film",
     "live studio concert architecture design",
@@ -49,29 +62,81 @@ const LISTEN_DISCOVERY_QUERIES: &[&str] = &[
     "lofi chill beats instrumental",
 ];
 
+const WATCH_MUSIC_FILTER_QUERIES: &[&str] = &[
+    "official music video live session 4k",
+    "acoustic live performance studio session music",
+    "official mv new music release 4k",
+    "tiny desk concert live music performance",
+];
+
+const WATCH_LIVE_FILTER_QUERIES: &[&str] = &[
+    "live music radio lofi concert",
+    "live stream news world space earth cam",
+    "live acoustic jazz piano ambient",
+    "live",
+];
+
+const WATCH_LONG_FILTER_QUERIES: &[&str] = &[
+    "documentary 4k film full concert",
+    "architecture design science documentary 4k",
+    "live full set concert studio performance",
+    "history nature documentary full episode",
+];
+
+/// InnerTube WEB search `params` for Watch filter tabs:
+/// - `1` (`Music` / `Âm nhạc`): Videos (`EgIQAQ%3D%3D`)
+/// - `2` (`Live` / `Trực tiếp`): Live broadcasts (`EgJAAQ%3D%3D`)
+/// - `3` (`Long` / `Video dài`): Duration > 20 minutes (`EgIYAg%3D%3D`)
+pub fn watch_filter_search_spec(
+    filter_idx: usize,
+    page_idx: usize,
+) -> Option<(&'static str, &'static str)> {
+    match filter_idx {
+        1 => WATCH_MUSIC_FILTER_QUERIES
+            .get(page_idx)
+            .map(|&q| (q, "EgIQAQ%3D%3D")),
+        2 => WATCH_LIVE_FILTER_QUERIES
+            .get(page_idx)
+            .map(|&q| (q, "EgJAAQ%3D%3D")),
+        3 => WATCH_LONG_FILTER_QUERIES
+            .get(page_idx)
+            .map(|&q| (q, "EgIYAg%3D%3D")),
+        _ => None,
+    }
+}
+
+/// Returns `Some(token)` when an InnerTube browse shell came back with `0` items yet carries
+/// a lazy continuation token that should be followed for 1 hop before declaring empty.
+pub fn should_follow_lazy_continuation(page: &PagedFeed) -> Option<&str> {
+    if page.items.is_empty() {
+        page.continuation
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    } else {
+        None
+    }
+}
+
 /// Recursively extract the next InnerTube pagination continuation token from a `WEB`
-/// (`continuationItemRenderer.continuationEndpoint.continuationCommand.token`) or `WEB_REMIX`
+/// (`continuationItemRenderer`, 2026 `continuationItemViewModel`) or `WEB_REMIX`
 /// (`nextContinuationData.continuation`) JSON response.
 pub fn extract_continuation_token(root: &Value) -> Option<String> {
     match root {
         Value::Object(map) => {
-            if let Some(tok) = root
-                .pointer(
-                    "/continuationItemRenderer/continuationEndpoint/continuationCommand/token",
-                )
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                return Some(tok.to_string());
-            }
-            if let Some(tok) = root
-                .pointer("/nextContinuationData/continuation")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                return Some(tok.to_string());
+            for ptr in [
+                "/continuationItemRenderer/continuationEndpoint/continuationCommand/token",
+                "/continuationItemViewModel/continuationCommand/innertubeCommand/continuationCommand/token",
+                "/nextContinuationData/continuation",
+            ] {
+                if let Some(tok) = root
+                    .pointer(ptr)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    return Some(tok.to_string());
+                }
             }
             for child in map.values() {
                 if let Some(found) = extract_continuation_token(child) {
@@ -104,10 +169,73 @@ pub fn is_valid_video_id(id: &str) -> bool {
 
 fn is_valid_playlist_id(id: &str) -> bool {
     !id.is_empty()
-        && id.len() <= 128
+        && !id.starts_with('-')
+        && (2..=128).contains(&id.len())
         && id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Extract and validate a YouTube / YouTube Music playlist ID from:
+/// - `youtube.com/playlist?list=...`, `music.youtube.com/playlist?list=...`
+/// - `youtube.com/watch?v=...&list=...`, `youtu.be/...?list=...`
+/// - Bare playlist IDs (`PL...`, `OLAK5uy_...`, `RDCLAK...`, `UU...`, `LL`, `WL`, `LM`, or `VL...`)
+///
+/// Strictly validates `[A-Za-z0-9_-]{2,128}` and rejects flags, whitespace, or control chars.
+pub fn extract_playlist_id(input: &str) -> Option<String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+
+    if let Some(parsed) = parse_youtube_url(trimmed) {
+        if let Some(pid) = parsed.playlist_id {
+            let clean = pid.strip_prefix("VL").unwrap_or(&pid);
+            if is_valid_playlist_id(clean) {
+                return Some(clean.to_string());
+            }
+        }
+        return None;
+    }
+
+    // Handle other valid YouTube URL shapes containing `?list=...`
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        let url = Url::parse(trimmed).ok()?;
+        let host = url.host_str()?.to_ascii_lowercase();
+        let is_yt = host == "youtube.com" || host.ends_with(".youtube.com") || host == "youtu.be";
+        if !is_yt {
+            return None;
+        }
+        for (k, v) in url.query_pairs() {
+            if k == "list" {
+                let clean = v.trim().strip_prefix("VL").unwrap_or(v.trim());
+                if is_valid_playlist_id(clean) {
+                    return Some(clean.to_string());
+                }
+            }
+        }
+        return None;
+    }
+
+    // Bare playlist ID (`PL...`, `OLAK5uy_...`, `RDCLAK...`, `UU...`, `LL`, `WL`, `LM`, etc.)
+    let bare = trimmed.strip_prefix("VL").unwrap_or(trimmed);
+    if !is_valid_playlist_id(bare) {
+        return None;
+    }
+    let known_prefix = bare.starts_with("PL")
+        || bare.starts_with("OLAK5uy_")
+        || bare.starts_with("RDCLAK")
+        || bare.starts_with("RD")
+        || bare.starts_with("UU")
+        || bare.starts_with("FL")
+        || bare.starts_with("LP")
+        || bare.starts_with("EL");
+    let known_special = matches!(bare, "LL" | "WL" | "LM");
+    if known_prefix || known_special {
+        Some(bare.to_string())
+    } else {
+        None
+    }
 }
 
 /// Parse YouTube URL time parameters such as `90`, `90s`, `1m30s`, `1h2m3s`.
@@ -387,10 +515,20 @@ impl InnerTubeClient {
         query: &str,
         auth_headers: &HeaderMap,
     ) -> Result<PagedFeed> {
+        self.search_web_innertube_with_params(query, "EgIQAQ%3D%3D", auth_headers)
+            .await
+    }
+
+    async fn search_web_innertube_with_params(
+        &self,
+        query: &str,
+        params: &str,
+        auth_headers: &HeaderMap,
+    ) -> Result<PagedFeed> {
         let body = json!({
             "context": Self::web_context(),
             "query": query,
-            "params": "EgIQAQ%3D%3D"
+            "params": params
         });
 
         let resp = self
@@ -503,6 +641,29 @@ impl InnerTubeClient {
             items: parse_web_response_json(&val),
             continuation: extract_continuation_token(&val),
         })
+    }
+
+    /// Browse a WEB feed and automatically follow 1 lazy continuation hop if YouTube returned
+    /// an empty shell carrying a `continuationItemRenderer`.
+    async fn browse_web_innertube_paged_with_hop(
+        &self,
+        browse_id: &str,
+        auth_headers: &HeaderMap,
+    ) -> Result<PagedFeed> {
+        let page = self
+            .browse_web_innertube_paged(browse_id, auth_headers)
+            .await?;
+        if let Some(tok) = should_follow_lazy_continuation(&page) {
+            debug!(
+                "InnerTube WEB browse {browse_id} returned empty shell with continuation; following 1 lazy hop"
+            );
+            if let Ok(hopped) = self.browse_web_continuation(tok, auth_headers).await {
+                if !hopped.items.is_empty() {
+                    return Ok(hopped);
+                }
+            }
+        }
+        Ok(page)
     }
 
     /// Fetch paginated videos uploaded by a YouTube channel (`browseId: UC...`, Videos tab
@@ -884,6 +1045,152 @@ impl InnerTubeClient {
         Ok(parse_watch_next_up_next_json(&val, seed_vid, effective_limit))
     }
 
+    /// Fast InnerTube YouTube / YouTube Music playlist fetcher (`VL<playlist_id>` + continuation),
+    /// following up to 3 hops to fill `max_items` (e.g. `200` tracks in ~0.6s), with automatic
+    /// `yt-dlp` fallback if initial InnerTube browse yields 0 items.
+    pub async fn fetch_youtube_playlist_page_with_headers(
+        &self,
+        playlist_id_or_url: &str,
+        continuation: Option<&str>,
+        max_items: usize,
+        auth_headers: &HeaderMap,
+    ) -> Result<ResolvedPlaylistPage> {
+        let playlist_id = extract_playlist_id(playlist_id_or_url).ok_or_else(|| {
+            anyhow!(
+                "Invalid YouTube playlist URL or ID. Paste a youtube.com/playlist?list=... link or playlist ID (PL...)."
+            )
+        })?;
+        let is_music_hint = playlist_id_or_url
+            .to_ascii_lowercase()
+            .contains("music.youtube.com")
+            || playlist_id.starts_with("OLAK5uy_")
+            || playlist_id.starts_with("RDCLAK")
+            || playlist_id == "LM";
+
+        let cap = max_items.clamp(1, 500);
+        let initial_cont = continuation
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+
+        const MAX_HOPS: usize = 3;
+        let mut combined = ResolvedPlaylistPage {
+            playlist_id: playlist_id.clone(),
+            ..Default::default()
+        };
+        let mut seen = HashSet::new();
+        let mut next_cont = initial_cont.clone();
+        let empty_headers = HeaderMap::new();
+        let mut active_headers: &HeaderMap = auth_headers;
+        let mut tried_anon_fallback = false;
+        let mut hops_used = 0usize;
+
+        while hops_used < MAX_HOPS {
+            let val_res = match next_cont.as_deref() {
+                Some(tok) => {
+                    let body = json!({
+                        "context": Self::web_context(),
+                        "continuation": tok
+                    });
+                    self.post_web_browse_raw(&body, active_headers).await
+                }
+                None if hops_used == 0 => {
+                    let browse_id = format!("VL{playlist_id}");
+                    self.browse_web_innertube_raw_with_params(&browse_id, None, active_headers)
+                        .await
+                }
+                None => break,
+            };
+
+            let Ok(val) = val_res else {
+                // Retry once without auth headers in case expired cookies caused failure on a public playlist.
+                if hops_used == 0
+                    && initial_cont.is_none()
+                    && !active_headers.is_empty()
+                    && !tried_anon_fallback
+                {
+                    tried_anon_fallback = true;
+                    active_headers = &empty_headers;
+                    continue;
+                }
+                break;
+            };
+
+            let parsed = parse_youtube_playlist_page_json(&playlist_id, &val, is_music_hint);
+            if hops_used == 0
+                && initial_cont.is_none()
+                && parsed.items.is_empty()
+                && !active_headers.is_empty()
+                && !tried_anon_fallback
+            {
+                tried_anon_fallback = true;
+                active_headers = &empty_headers;
+                continue;
+            }
+
+            hops_used += 1;
+            let before = combined.items.len();
+            merge_playlist_page(&mut combined, parsed, &mut seen, cap);
+            next_cont = combined.continuation.clone();
+
+            if combined.items.len() >= cap || next_cont.is_none() || combined.items.len() == before
+            {
+                break;
+            }
+        }
+
+        // Fallback if initial InnerTube browse returned 0 items: fall back cleanly to `yt-dlp --flat-playlist`.
+
+        if initial_cont.is_none() && combined.items.is_empty() {
+            let canonical_url = format!("https://www.youtube.com/playlist?list={playlist_id}");
+            debug!(
+                "InnerTube VL{playlist_id} returned 0 items; falling back to yt-dlp resolve_playlist"
+            );
+            let fallback_items = self
+                .ytdlp
+                .resolve_playlist(&canonical_url, cap, is_music_hint)
+                .await?;
+            if combined.thumbnail_url.is_none() {
+                combined.thumbnail_url = fallback_items
+                    .first()
+                    .and_then(|i| i.thumbnail_url.clone());
+            }
+            combined.items = fallback_items;
+            combined.continuation = None;
+        }
+
+        if combined.title.is_empty() {
+            combined.title = format!("YouTube Playlist ({playlist_id})");
+        }
+        if combined.thumbnail_url.is_none() {
+            combined.thumbnail_url = combined.items.first().and_then(|i| i.thumbnail_url.clone());
+        }
+
+        Ok(combined)
+    }
+
+    async fn post_web_browse_raw(&self, body: &Value, auth_headers: &HeaderMap) -> Result<Value> {
+        let resp = self
+            .http
+            .post(YT_WEB_BROWSE_URL)
+            .header("Origin", "https://www.youtube.com")
+            .header("Referer", "https://www.youtube.com/")
+            .headers(auth_headers.clone())
+            .json(body)
+            .send()
+            .await
+            .context("InnerTube WEB browse continuation request failed")?;
+        if !resp.status().is_success() {
+            return Err(anyhow!(
+                "InnerTube WEB browse returned status {}",
+                resp.status()
+            ));
+        }
+        read_bounded_json(resp, MAX_RESPONSE_BYTES)
+            .await
+            .context("InnerTube WEB browse JSON decode failed")
+    }
+
     /// Fetch a live YouTube video Watch Home feed directly from InnerTube (with `yt-dlp` fallback).
     pub async fn fetch_watch_feed(&self) -> Result<Vec<MediaItem>> {
         self.fetch_watch_feed_with_headers(&HeaderMap::new()).await
@@ -960,11 +1267,14 @@ impl InnerTubeClient {
             });
         }
 
-        // First page when signed in: real personalized `FEwhat_to_watch` Home feed,
-        // falling back ONLY to the user's own `FEsubscriptions` (never anonymous wildlife search!).
+        // First page when signed in: real personalized `FEwhat_to_watch` Home feed (following
+        // 1 lazy continuation hop if YouTube returned a skeleton shell), then `FEsubscriptions`
+        // (with 1 lazy hop). If BOTH still return 0 items (e.g. rotated/expired cookies yielding
+        // a 200 OK logged-out empty shell), NEVER return `Ok(items: [])` — fall cleanly through
+        // to live anonymous Watch discovery using empty headers!
         if is_authenticated {
             match self
-                .browse_web_innertube_paged("FEwhat_to_watch", auth_headers)
+                .browse_web_innertube_paged_with_hop("FEwhat_to_watch", auth_headers)
                 .await
             {
                 Ok(home) if !home.items.is_empty() => {
@@ -981,20 +1291,37 @@ impl InnerTubeClient {
                 }
             }
 
-            let subs = self
-                .browse_web_innertube_paged("FEsubscriptions", auth_headers)
+            match self
+                .browse_web_innertube_paged_with_hop("FEsubscriptions", auth_headers)
                 .await
-                .context("Failed to load personalized YouTube Home and Subscriptions feed")?;
-            return Ok(PagedFeed {
-                items: subs.items.into_iter().take(24).collect(),
-                continuation: subs.continuation.map(|t| format!("browse:{t}")),
-            });
+            {
+                Ok(subs) if !subs.items.is_empty() => {
+                    return Ok(PagedFeed {
+                        items: subs.items.into_iter().take(24).collect(),
+                        continuation: subs.continuation.map(|t| format!("browse:{t}")),
+                    });
+                }
+                Ok(_) => {
+                    debug!("Authenticated FEsubscriptions returned 0 videos (session may be expired or empty); falling back to live Watch discovery");
+                }
+                Err(err) => {
+                    debug!("Authenticated FEsubscriptions failed ({err}); falling back to live Watch discovery");
+                }
+            }
         }
 
-        // Anonymous first page: merge first two live discovery topics and expose continuation.
+        // Anonymous / expired-session fallback first page: use empty headers when falling back
+        // from an empty authenticated session so stale cookies never poison discovery search.
+        let empty_headers = HeaderMap::new();
+        let discovery_headers = if is_authenticated {
+            &empty_headers
+        } else {
+            auth_headers
+        };
+
         let (batch_a, batch_b) = tokio::join!(
-            self.search_web_innertube_paged(WATCH_DISCOVERY_QUERIES[0], auth_headers),
-            self.search_web_innertube_paged(WATCH_DISCOVERY_QUERIES[1], auth_headers)
+            self.search_web_innertube_paged(WATCH_DISCOVERY_QUERIES[0], discovery_headers),
+            self.search_web_innertube_paged(WATCH_DISCOVERY_QUERIES[1], discovery_headers)
         );
 
         let mut combined = Vec::new();
@@ -1031,6 +1358,133 @@ impl InnerTubeClient {
         Ok(PagedFeed {
             items,
             continuation: None,
+        })
+    }
+
+    /// Dedicated server-backed Watch Filter feed so every Watch tab (`All`, `Music`, `Live`,
+    /// `Long`) always has rich live paginated videos instead of empty client-side filtering.
+    pub async fn fetch_watch_filter_feed_paged_with_headers(
+        &self,
+        filter_idx: usize,
+        continuation: Option<&str>,
+        auth_headers: &HeaderMap,
+    ) -> Result<PagedFeed> {
+        if filter_idx == 0 {
+            return self
+                .fetch_watch_feed_paged_with_headers(continuation, auth_headers)
+                .await;
+        }
+        if filter_idx > 3 {
+            return self
+                .fetch_watch_feed_paged_with_headers(continuation, auth_headers)
+                .await;
+        }
+
+        let tag_items = |items: &mut [MediaItem]| match filter_idx {
+            1 => {
+                for item in items.iter_mut() {
+                    item.is_music = true;
+                }
+            }
+            2 => {
+                for item in items.iter_mut() {
+                    item.is_live = true;
+                }
+            }
+            _ => {}
+        };
+
+        if let Some(tok) = continuation.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(rest) = tok.strip_prefix("fsearch:") {
+                if let Some((idx_s, raw_tok)) = rest.split_once(':') {
+                    let fidx = idx_s.parse::<usize>().unwrap_or(filter_idx);
+                    if let Ok(mut page) = self.search_web_continuation(raw_tok, auth_headers).await {
+                        if !page.items.is_empty() {
+                            tag_items(&mut page.items);
+                            return Ok(PagedFeed {
+                                items: page.items,
+                                continuation: page
+                                    .continuation
+                                    .map(|t| format!("fsearch:{fidx}:{t}"))
+                                    .or_else(|| {
+                                        watch_filter_search_spec(fidx, 1)
+                                            .map(|_| format!("fquery:{fidx}:1"))
+                                    }),
+                            });
+                        }
+                    }
+                    // Continuation exhausted or stale: rotate cleanly to next topic query.
+                    return self
+                        .fetch_watch_filter_query_page(fidx, 1, auth_headers)
+                        .await;
+                }
+            }
+            if let Some(rest) = tok.strip_prefix("fquery:") {
+                if let Some((idx_s, page_s)) = rest.split_once(':') {
+                    let fidx = idx_s.parse::<usize>().unwrap_or(filter_idx);
+                    let pidx = page_s.parse::<usize>().unwrap_or(1);
+                    return self
+                        .fetch_watch_filter_query_page(fidx, pidx, auth_headers)
+                        .await;
+                }
+            }
+        }
+
+        self.fetch_watch_filter_query_page(filter_idx, 0, auth_headers)
+            .await
+    }
+
+    async fn fetch_watch_filter_query_page(
+        &self,
+        filter_idx: usize,
+        page_idx: usize,
+        auth_headers: &HeaderMap,
+    ) -> Result<PagedFeed> {
+        let Some((query, params)) = watch_filter_search_spec(filter_idx, page_idx) else {
+            return Ok(PagedFeed::default());
+        };
+
+        let mut page = match self
+            .search_web_innertube_with_params(query, params, auth_headers)
+            .await
+        {
+            Ok(p) if !p.items.is_empty() => p,
+            _ if !auth_headers.is_empty() => {
+                // Retry cleanly without auth headers in case expired cookies caused an empty reply.
+                let empty = HeaderMap::new();
+                self.search_web_innertube_with_params(query, params, &empty)
+                    .await
+                    .unwrap_or_default()
+            }
+            Ok(p) => p,
+            Err(err) => return Err(err),
+        };
+
+        match filter_idx {
+            1 => {
+                for item in &mut page.items {
+                    item.is_music = true;
+                }
+            }
+            2 => {
+                for item in &mut page.items {
+                    item.is_live = true;
+                }
+            }
+            _ => {}
+        }
+
+        let next = page
+            .continuation
+            .map(|t| format!("fsearch:{filter_idx}:{t}"))
+            .or_else(|| {
+                watch_filter_search_spec(filter_idx, page_idx + 1)
+                    .map(|_| format!("fquery:{filter_idx}:{}", page_idx + 1))
+            });
+
+        Ok(PagedFeed {
+            items: page.items,
+            continuation: next,
         })
     }
 
@@ -1276,16 +1730,19 @@ fn extract_video_renderer(v: &Value) -> Option<MediaItem> {
         .and_then(parse_duration_text)
         .unwrap_or(0.0);
 
-    let is_live = (length_text
-        .as_deref()
-        .is_some_and(|s| s.trim().eq_ignore_ascii_case("live")))
-        || (length_text.is_none() && has_live_badge(v));
-
-    let view_count = v
+    let view_text = v
         .get("viewCountText")
         .or_else(|| v.get("shortViewCountText"))
-        .and_then(extract_text)
-        .and_then(|s| parse_view_count(&s));
+        .and_then(extract_text);
+    let watching_live = view_text
+        .as_deref()
+        .is_some_and(is_live_watching_text);
+
+    let is_live = length_text.as_deref().is_some_and(is_live_label)
+        || watching_live
+        || (length_text.is_none() && has_live_badge(v));
+
+    let view_count = view_text.as_deref().and_then(parse_view_count);
 
     let published_text = v.get("publishedTimeText").and_then(extract_text);
 
@@ -1297,18 +1754,18 @@ fn extract_video_renderer(v: &Value) -> Option<MediaItem> {
 
     let channel_avatar_url = extract_video_renderer_channel_avatar(v);
 
-    let mut item = MediaItem::from_youtube(
-        video_id,
-        sanitize_display_text(&title),
-        sanitize_display_text(&channel),
-    );
+    let clean_title = sanitize_display_text(&title);
+    let clean_channel = sanitize_display_text(&channel);
+    let is_music = has_music_badge(v) || is_likely_music_video(&clean_title, &clean_channel);
+
+    let mut item = MediaItem::from_youtube(video_id, clean_title, clean_channel);
     item.channel_id = channel_id;
     item.channel_avatar_url = channel_avatar_url;
     item.duration_sec = duration_sec;
     item.thumbnail_url = thumbnail_url;
     item.view_count = view_count;
     item.published_text = published_text.map(|s| sanitize_display_text(&s));
-    item.is_music = false;
+    item.is_music = is_music;
     item.is_live = is_live;
     Some(item)
 }
@@ -1339,6 +1796,8 @@ fn extract_lockup_view_model(lvm: &Value) -> Option<MediaItem> {
     let mut channel = String::new();
     let mut view_count: Option<u64> = None;
     let mut published_text: Option<String> = None;
+    let mut is_live = meta.pointer("/image/decoratedAvatarViewModel/liveBadge").is_some();
+    let mut is_music = false;
 
     if let Some(rows) = meta
         .pointer("/metadata/contentMetadataViewModel/metadataRows")
@@ -1357,11 +1816,20 @@ fn extract_lockup_view_model(lvm: &Value) -> Option<MediaItem> {
                 else {
                     continue;
                 };
-                let lower = text.to_ascii_lowercase();
+                if is_live_label(text) {
+                    is_live = true;
+                    continue;
+                }
+                let lower = text.to_lowercase();
+                if is_live_watching_text(text) {
+                    is_live = true;
+                    if view_count.is_none() {
+                        view_count = parse_view_count(text);
+                    }
+                    continue;
+                }
                 if view_count.is_none()
-                    && (lower.contains("view")
-                        || lower.contains("watching")
-                        || lower.contains("lượt xem"))
+                    && (lower.contains("view") || lower.contains("lượt xem"))
                 {
                     view_count = parse_view_count(text);
                     continue;
@@ -1427,23 +1895,25 @@ fn extract_lockup_view_model(lvm: &Value) -> Option<MediaItem> {
     ));
 
     let mut duration_sec = 0.0_f64;
-    let mut is_live = false;
     if let Some(overlays) = lvm.pointer("/contentImage/thumbnailViewModel/overlays") {
-        extract_lockup_overlay_badges(overlays, &mut duration_sec, &mut is_live);
+        extract_lockup_overlay_badges(overlays, &mut duration_sec, &mut is_live, &mut is_music);
+    }
+    extract_lockup_overlay_badges(meta, &mut duration_sec, &mut is_live, &mut is_music);
+
+    let clean_title = sanitize_display_text(&title);
+    let clean_channel = sanitize_display_text(&channel);
+    if !is_music {
+        is_music = is_likely_music_video(&clean_title, &clean_channel);
     }
 
-    let mut item = MediaItem::from_youtube(
-        video_id,
-        sanitize_display_text(&title),
-        sanitize_display_text(&channel),
-    );
+    let mut item = MediaItem::from_youtube(video_id, clean_title, clean_channel);
     item.channel_id = channel_id;
     item.channel_avatar_url = channel_avatar_url;
     item.duration_sec = duration_sec;
     item.thumbnail_url = thumbnail_url;
     item.view_count = view_count;
     item.published_text = published_text.map(|s| sanitize_display_text(&s));
-    item.is_music = false;
+    item.is_music = is_music;
     item.is_live = is_live;
     Some(item)
 }
@@ -1631,6 +2101,351 @@ pub fn parse_watch_next_up_next_json(
     }
 }
 
+/// Parse an InnerTube `/youtubei/v1/browse` (`VL<playlist_id>` or continuation) JSON payload
+/// into a `ResolvedPlaylistPage`, supporting BOTH modern 2026 (`pageHeaderViewModel` +
+/// `lockupViewModel` + `continuationItemViewModel`) AND legacy (`playlistHeaderRenderer` +
+/// `playlistVideoRenderer` + `continuationItemRenderer`), plus YT Music renderers.
+pub fn parse_youtube_playlist_page_json(
+    playlist_id: &str,
+    root: &Value,
+    is_music_hint: bool,
+) -> ResolvedPlaylistPage {
+    let mut page = ResolvedPlaylistPage {
+        playlist_id: playlist_id.trim().to_string(),
+        ..Default::default()
+    };
+
+    // 1. Metadata: 2026 `pageHeaderViewModel`, legacy `playlistHeaderRenderer`, `microformatDataRenderer`
+    extract_playlist_header_metadata(root, &mut page);
+
+    // 2. Track items (document order, deduplicated by video ID)
+    let mut seen = HashSet::new();
+    collect_playlist_tracks(root, is_music_hint, &mut page.items, &mut seen);
+
+    // 3. First playlist track-list continuation token (`continuationItemViewModel` / `continuationItemRenderer` / `nextContinuationData`)
+    page.continuation = root
+        .get("contents")
+        .and_then(extract_continuation_token)
+        .or_else(|| {
+            root.get("onResponseReceivedActions")
+                .and_then(extract_continuation_token)
+        })
+        .or_else(|| {
+            root.get("onResponseReceivedEndpoints")
+                .and_then(extract_continuation_token)
+        });
+
+    if page.thumbnail_url.is_none() {
+        page.thumbnail_url = page.items.first().and_then(|i| i.thumbnail_url.clone());
+    }
+
+    page
+}
+
+fn merge_playlist_page(
+    dst: &mut ResolvedPlaylistPage,
+    src: ResolvedPlaylistPage,
+    seen: &mut HashSet<String>,
+    cap: usize,
+) {
+    if dst.title.is_empty() && !src.title.is_empty() {
+        dst.title = src.title;
+    }
+    if dst.author.is_none() && src.author.is_some() {
+        dst.author = src.author;
+    }
+    if dst.thumbnail_url.is_none() && src.thumbnail_url.is_some() {
+        dst.thumbnail_url = src.thumbnail_url;
+    }
+    if dst.total_count_text.is_none() && src.total_count_text.is_some() {
+        dst.total_count_text = src.total_count_text;
+    }
+    for item in src.items {
+        if dst.items.len() >= cap {
+            break;
+        }
+        if seen.insert(item.id.clone()) {
+            dst.items.push(item);
+        }
+    }
+    dst.continuation = src.continuation;
+}
+
+fn extract_playlist_header_metadata(val: &Value, page: &mut ResolvedPlaylistPage) {
+    match val {
+        Value::Object(map) => {
+            if let Some(ph) = map.get("pageHeaderViewModel") {
+                if page.title.is_empty() {
+                    if let Some(t) = ph
+                        .pointer("/title/dynamicTextViewModel/text/content")
+                        .and_then(Value::as_str)
+                        .map(sanitize_display_text)
+                        .filter(|s| !s.is_empty())
+                    {
+                        page.title = t;
+                    }
+                }
+                if page.thumbnail_url.is_none() {
+                    if let Some(sources) = ph
+                        .pointer("/heroImage/contentPreviewImageViewModel/image/sources")
+                        .and_then(Value::as_array)
+                    {
+                        page.thumbnail_url = extract_best_avatar_from_array(sources);
+                    }
+                }
+                if let Some(rows) = ph
+                    .pointer("/metadata/contentMetadataViewModel/metadataRows")
+                    .and_then(Value::as_array)
+                {
+                    for row in rows {
+                        let Some(parts) = row.get("metadataParts").and_then(Value::as_array) else {
+                            continue;
+                        };
+                        for part in parts {
+                            if page.author.is_none() {
+                                if let Some(a) = part
+                                    .pointer("/avatarStack/avatarStackViewModel/text/content")
+                                    .and_then(Value::as_str)
+                                {
+                                    let clean = sanitize_display_text(a);
+                                    let stripped = clean
+                                        .strip_prefix("by ")
+                                        .or_else(|| clean.strip_prefix("By "))
+                                        .unwrap_or(&clean)
+                                        .trim();
+                                    if !stripped.is_empty() {
+                                        page.author = Some(stripped.to_string());
+                                    }
+                                }
+                            }
+                            if page.total_count_text.is_none() {
+                                if let Some(txt) =
+                                    part.pointer("/text/content").and_then(Value::as_str)
+                                {
+                                    let clean = sanitize_display_text(txt);
+                                    let lower = clean.to_lowercase();
+                                    if clean.chars().any(|c| c.is_ascii_digit())
+                                        && (lower.contains("video")
+                                            || lower.contains("track")
+                                            || lower.contains("song")
+                                            || lower.contains("bài"))
+                                    {
+                                        page.total_count_text = Some(clean);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let Some(phr) = map.get("playlistHeaderRenderer") {
+                if page.title.is_empty() {
+                    if let Some(t) = phr.get("title").and_then(extract_text) {
+                        page.title = sanitize_display_text(&t);
+                    }
+                }
+                if page.author.is_none() {
+                    if let Some(a) = phr.get("ownerText").and_then(extract_text) {
+                        let clean = sanitize_display_text(&a);
+                        if !clean.is_empty() {
+                            page.author = Some(clean);
+                        }
+                    }
+                }
+                if page.thumbnail_url.is_none() {
+                    if let Some(arr) = phr
+                        .pointer("/playlistHeaderBanner/heroPlaylistThumbnailRenderer/thumbnail/thumbnails")
+                        .and_then(Value::as_array)
+                    {
+                        page.thumbnail_url = extract_best_avatar_from_array(arr);
+                    }
+                }
+                if page.total_count_text.is_none() {
+                    let count = phr
+                        .get("numVideosText")
+                        .and_then(extract_text)
+                        .or_else(|| phr.pointer("/stats/0").and_then(extract_text))
+                        .map(|s| sanitize_display_text(&s))
+                        .filter(|s| !s.is_empty());
+                    if count.is_some() {
+                        page.total_count_text = count;
+                    }
+                }
+            }
+
+            if let Some(mf) = map.get("microformatDataRenderer") {
+                if page.title.is_empty() {
+                    if let Some(t) = mf.get("title").and_then(Value::as_str) {
+                        let clean = sanitize_display_text(t);
+                        if !clean.is_empty() {
+                            page.title = clean;
+                        }
+                    }
+                }
+                if page.thumbnail_url.is_none() {
+                    if let Some(arr) = mf.pointer("/thumbnail/thumbnails").and_then(Value::as_array)
+                    {
+                        page.thumbnail_url = extract_best_avatar_from_array(arr);
+                    }
+                }
+            }
+
+            if let Some(pm) = map.get("playlistMetadataRenderer") {
+                if page.title.is_empty() {
+                    if let Some(t) = pm.get("title").and_then(Value::as_str) {
+                        let clean = sanitize_display_text(t);
+                        if !clean.is_empty() {
+                            page.title = clean;
+                        }
+                    }
+                }
+            }
+
+            for child in map.values() {
+                extract_playlist_header_metadata(child, page);
+            }
+        }
+        Value::Array(arr) => {
+            for child in arr {
+                extract_playlist_header_metadata(child, page);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_playlist_tracks(
+    val: &Value,
+    is_music_hint: bool,
+    out: &mut Vec<MediaItem>,
+    seen: &mut HashSet<String>,
+) {
+    match val {
+        Value::Object(map) => {
+            if let Some(pvr) = map.get("playlistVideoRenderer") {
+                if let Some(mut item) = extract_playlist_video_renderer(pvr) {
+                    if is_music_hint {
+                        item.is_music = true;
+                    }
+                    if seen.insert(item.id.clone()) {
+                        out.push(item);
+                    }
+                }
+                return;
+            }
+            if let Some(lvm) = map.get("lockupViewModel") {
+                if let Some(mut item) = extract_lockup_view_model(lvm) {
+                    if is_music_hint {
+                        item.is_music = true;
+                    }
+                    if seen.insert(item.id.clone()) {
+                        out.push(item);
+                    }
+                }
+                return;
+            }
+            if let Some(mr) = map.get("musicResponsiveListItemRenderer") {
+                if let Some(mut item) = extract_music_list_item(mr) {
+                    item.is_music = true;
+                    if seen.insert(item.id.clone()) {
+                        out.push(item);
+                    }
+                }
+                return;
+            }
+            if let Some(ppvr) = map.get("playlistPanelVideoRenderer") {
+                if let Some(mut item) = extract_playlist_video_renderer(ppvr) {
+                    if is_music_hint {
+                        item.is_music = true;
+                    }
+                    if seen.insert(item.id.clone()) {
+                        out.push(item);
+                    }
+                }
+                return;
+            }
+            for child in map.values() {
+                collect_playlist_tracks(child, is_music_hint, out, seen);
+            }
+        }
+        Value::Array(arr) => {
+            for child in arr {
+                collect_playlist_tracks(child, is_music_hint, out, seen);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn extract_playlist_video_renderer(v: &Value) -> Option<MediaItem> {
+    if v.get("isPlayable").and_then(Value::as_bool) == Some(false) {
+        return None;
+    }
+    let video_id = v.get("videoId")?.as_str()?.trim();
+    if !is_valid_video_id(video_id) {
+        return None;
+    }
+    let title = extract_text(v.get("title")?)?;
+    if title.is_empty() {
+        return None;
+    }
+    let owner = v
+        .get("shortBylineText")
+        .or_else(|| v.get("longBylineText"))
+        .or_else(|| v.get("ownerText"));
+    let channel = owner
+        .and_then(extract_text)
+        .map(|s| s.split('•').next().unwrap_or(&s).trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "YouTube".to_string());
+    let channel_id = owner.and_then(extract_browse_id);
+
+    let duration_sec = v
+        .get("lengthSeconds")
+        .and_then(|n| match n {
+            Value::String(s) => s.trim().parse::<f64>().ok(),
+            Value::Number(num) => num.as_f64(),
+            _ => None,
+        })
+        .or_else(|| {
+            v.get("lengthText")
+                .and_then(extract_text)
+                .as_deref()
+                .and_then(parse_duration_text)
+        })
+        .or_else(|| {
+            extract_overlay_time_status_text(v)
+                .as_deref()
+                .and_then(parse_duration_text)
+        })
+        .unwrap_or(0.0);
+
+    let is_live = v
+        .get("lengthText")
+        .and_then(extract_text)
+        .as_deref()
+        .is_some_and(is_live_label)
+        || has_live_badge(v);
+
+    let thumbnail_url = Some(select_best_16_9_thumbnail_from_value(
+        v.get("thumbnail"),
+        video_id,
+        false,
+    ));
+    let clean_title = sanitize_display_text(&title);
+    let clean_channel = sanitize_display_text(&channel);
+    let is_music = has_music_badge(v) || is_likely_music_video(&clean_title, &clean_channel);
+
+    let mut item = MediaItem::from_youtube(video_id, clean_title, clean_channel);
+    item.channel_id = channel_id;
+    item.duration_sec = duration_sec;
+    item.thumbnail_url = thumbnail_url;
+    item.is_music = is_music;
+    item.is_live = is_live;
+    Some(item)
+}
+
 fn find_first_uc_browse_id(val: &Value) -> Option<String> {
     match val {
         Value::Object(map) => {
@@ -1649,18 +2464,82 @@ fn find_first_uc_browse_id(val: &Value) -> Option<String> {
     }
 }
 
-fn extract_lockup_overlay_badges(val: &Value, duration_sec: &mut f64, is_live: &mut bool) {
+fn is_live_label(raw: &str) -> bool {
+    let lower = sanitize_display_text(raw).to_lowercase();
+    matches!(
+        lower.as_str(),
+        "live" | "live now" | "trực tiếp" | "đang phát trực tiếp" | "en vivo" | "en direct"
+    )
+}
+
+fn is_live_watching_text(raw: &str) -> bool {
+    let lower = sanitize_display_text(raw).to_lowercase();
+    lower.contains("watching") || lower.contains("đang xem")
+}
+
+fn is_likely_music_video(title: &str, channel: &str) -> bool {
+    let ch_lower = channel.to_lowercase();
+    if ch_lower.ends_with(" - topic") || ch_lower.ends_with("vevo") {
+        return true;
+    }
+    let t_lower = title.to_lowercase();
+    t_lower.contains("official music video")
+        || t_lower.contains("official mv")
+        || t_lower.contains("official audio")
+        || t_lower.contains("(official video)")
+        || t_lower.contains("[official video]")
+        || t_lower.contains("lyric video")
+        || t_lower.contains("music video")
+}
+
+fn has_music_badge(v: &Value) -> bool {
+    if let Some(badges) = v.get("ownerBadges").and_then(Value::as_array) {
+        for b in badges {
+            if let Some(icon) = b
+                .pointer("/metadataBadgeRenderer/icon/iconType")
+                .and_then(Value::as_str)
+            {
+                if icon.contains("OFFICIAL_ARTIST") || icon == "MUSIC" {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn extract_lockup_overlay_badges(
+    val: &Value,
+    duration_sec: &mut f64,
+    is_live: &mut bool,
+    is_music: &mut bool,
+) {
     match val {
         Value::Object(map) => {
             if let Some(badge) = map.get("thumbnailBadgeViewModel") {
                 if let Some(style) = badge.get("badgeStyle").and_then(Value::as_str) {
-                    if style.contains("LIVE") {
+                    if style.contains("LIVE") || style.contains("RED") {
                         *is_live = true;
+                    }
+                }
+                if let Some(sources) = badge.pointer("/icon/sources").and_then(Value::as_array) {
+                    for src in sources {
+                        if let Some(name) = src
+                            .pointer("/clientResource/imageName")
+                            .and_then(Value::as_str)
+                        {
+                            let upper = name.to_ascii_uppercase();
+                            if upper == "MUSIC" || upper.contains("AUDIO_BADGE") || upper.contains("MUSIC_NOTE") {
+                                *is_music = true;
+                            } else if upper.contains("LIVE") {
+                                *is_live = true;
+                            }
+                        }
                     }
                 }
                 if let Some(text) = badge.get("text").and_then(Value::as_str) {
                     let trimmed = text.trim();
-                    if trimmed.eq_ignore_ascii_case("live") {
+                    if is_live_label(trimmed) {
                         *is_live = true;
                     } else if *duration_sec <= 0.0 {
                         if let Some(d) = parse_duration_text(trimmed) {
@@ -1669,13 +2548,58 @@ fn extract_lockup_overlay_badges(val: &Value, duration_sec: &mut f64, is_live: &
                     }
                 }
             }
+            if let Some(bvm) = map.get("badgeViewModel") {
+                if let Some(style) = bvm.get("badgeStyle").and_then(Value::as_str) {
+                    if style.contains("LIVE") {
+                        *is_live = true;
+                    }
+                }
+                if let Some(label) = bvm.get("label").and_then(Value::as_str) {
+                    if is_live_label(label) {
+                        *is_live = true;
+                    }
+                }
+            }
+            if let Some(mbr) = map.get("metadataBadgeRenderer") {
+                if let Some(style) = mbr.get("style").and_then(Value::as_str) {
+                    if style.contains("LIVE") {
+                        *is_live = true;
+                    }
+                }
+                if let Some(label) = mbr.get("label").and_then(Value::as_str) {
+                    if is_live_label(label) {
+                        *is_live = true;
+                    }
+                }
+                if let Some(icon) = mbr.pointer("/icon/iconType").and_then(Value::as_str) {
+                    if icon.contains("OFFICIAL_ARTIST") || icon == "MUSIC" {
+                        *is_music = true;
+                    }
+                }
+            }
+            if let Some(ts) = map.get("thumbnailOverlayTimeStatusRenderer") {
+                if let Some(style) = ts.get("style").and_then(Value::as_str) {
+                    if style.eq_ignore_ascii_case("LIVE") {
+                        *is_live = true;
+                    }
+                }
+                if let Some(txt) = ts.get("text").and_then(extract_text) {
+                    if is_live_label(&txt) {
+                        *is_live = true;
+                    } else if *duration_sec <= 0.0 {
+                        if let Some(d) = parse_duration_text(&txt) {
+                            *duration_sec = d;
+                        }
+                    }
+                }
+            }
             for child in map.values() {
-                extract_lockup_overlay_badges(child, duration_sec, is_live);
+                extract_lockup_overlay_badges(child, duration_sec, is_live, is_music);
             }
         }
         Value::Array(arr) => {
             for child in arr {
-                extract_lockup_overlay_badges(child, duration_sec, is_live);
+                extract_lockup_overlay_badges(child, duration_sec, is_live, is_music);
             }
         }
         _ => {}
@@ -2080,9 +3004,20 @@ fn has_live_badge(v: &Value) -> bool {
                 .pointer("/metadataBadgeRenderer/label")
                 .and_then(Value::as_str)
             {
-                if label.eq_ignore_ascii_case("live") {
+                if is_live_label(label) {
                     return true;
                 }
+            }
+        }
+    }
+    if let Some(overlays) = v.get("thumbnailOverlays").and_then(Value::as_array) {
+        for ov in overlays {
+            if ov
+                .pointer("/thumbnailOverlayTimeStatusRenderer/style")
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.eq_ignore_ascii_case("LIVE"))
+            {
+                return true;
             }
         }
     }
@@ -2685,5 +3620,292 @@ mod tests {
         assert_eq!(page2.items[0].id, "btPJPFnesV4");
         assert_eq!(page2.items[0].duration_sec, 245.0);
         assert_eq!(page2.continuation.as_deref(), Some("watch-next-cont-3"));
+    }
+
+    #[test]
+    fn lazy_continuation_hop_and_watch_filter_params() {
+        let empty_with_cont = PagedFeed {
+            items: Vec::new(),
+            continuation: Some("  cont-hop-1  ".into()),
+        };
+        assert_eq!(
+            should_follow_lazy_continuation(&empty_with_cont),
+            Some("cont-hop-1")
+        );
+
+        let populated = PagedFeed {
+            items: vec![MediaItem::from_youtube("dQw4w9WgXcQ", "Title", "Ch")],
+            continuation: Some("cont-page-2".into()),
+        };
+        assert_eq!(should_follow_lazy_continuation(&populated), None);
+        assert_eq!(should_follow_lazy_continuation(&PagedFeed::default()), None);
+
+        assert_eq!(watch_filter_search_spec(0, 0), None);
+        assert_eq!(
+            watch_filter_search_spec(1, 0).map(|(_, p)| p),
+            Some("EgIQAQ%3D%3D")
+        );
+        assert_eq!(
+            watch_filter_search_spec(2, 0).map(|(_, p)| p),
+            Some("EgJAAQ%3D%3D")
+        );
+        assert_eq!(
+            watch_filter_search_spec(3, 0).map(|(_, p)| p),
+            Some("EgIYAg%3D%3D")
+        );
+    }
+
+    #[test]
+    fn parses_lockup_live_vietnamese_and_music_badges_accurately() {
+        let sample = json!({
+            "contents": [
+                {
+                    "lockupViewModel": {
+                        "contentId": "liveVid0001",
+                        "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
+                        "contentImage": {
+                            "thumbnailViewModel": {
+                                "overlays": [{
+                                    "thumbnailBottomOverlayViewModel": {
+                                        "badges": [{
+                                            "thumbnailBadgeViewModel": {
+                                                "text": "Trực tiếp",
+                                                "badgeStyle": "THUMBNAIL_OVERLAY_BADGE_STYLE_LIVE"
+                                            }
+                                        }]
+                                    }
+                                }]
+                            }
+                        },
+                        "metadata": {
+                            "lockupMetadataViewModel": {
+                                "title": { "content": "Lofi Hip Hop Radio 24/7" },
+                                "metadata": {
+                                    "contentMetadataViewModel": {
+                                        "metadataRows": [
+                                            { "metadataParts": [{ "text": { "content": "Lofi Girl" } }] },
+                                            { "metadataParts": [{ "text": { "content": "24K đang xem" } }] }
+                                        ]
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+                {
+                    "lockupViewModel": {
+                        "contentId": "musicVid002",
+                        "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
+                        "contentImage": {
+                            "thumbnailViewModel": {
+                                "overlays": [{
+                                    "thumbnailBottomOverlayViewModel": {
+                                        "badges": [{
+                                            "thumbnailBadgeViewModel": {
+                                                "icon": {
+                                                    "sources": [{ "clientResource": { "imageName": "MUSIC" } }]
+                                                },
+                                                "text": "4:29",
+                                                "badgeStyle": "THUMBNAIL_OVERLAY_BADGE_STYLE_DEFAULT"
+                                            }
+                                        }]
+                                    }
+                                }]
+                            }
+                        },
+                        "metadata": {
+                            "lockupMetadataViewModel": {
+                                "title": { "content": "Acoustic Session" },
+                                "metadata": {
+                                    "contentMetadataViewModel": {
+                                        "metadataRows": [
+                                            { "metadataParts": [{ "text": { "content": "Studio Artist" } }] }
+                                        ]
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            ]
+        });
+
+        let items = parse_web_response_json(&sample);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].id, "liveVid0001");
+        assert!(items[0].is_live, "Vietnamese Trực tiếp + đang xem must set is_live=true");
+        assert_eq!(items[0].view_count, Some(24_000));
+
+        assert_eq!(items[1].id, "musicVid002");
+        assert!(items[1].is_music, "MUSIC badge icon must set is_music=true");
+        assert!(!items[1].is_live);
+        assert_eq!(items[1].duration_sec, 269.0);
+    }
+
+    #[test]
+    fn extracts_playlist_ids_from_all_url_and_bare_formats() {
+        assert_eq!(
+            extract_playlist_id("https://www.youtube.com/playlist?list=PL1234567890abcdef").as_deref(),
+            Some("PL1234567890abcdef")
+        );
+        assert_eq!(
+            extract_playlist_id("https://music.youtube.com/playlist?list=OLAK5uy_k1234567890").as_deref(),
+            Some("OLAK5uy_k1234567890")
+        );
+        assert_eq!(
+            extract_playlist_id("https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=PLHD44KRu8Ods&index=2").as_deref(),
+            Some("PLHD44KRu8Ods")
+        );
+        assert_eq!(
+            extract_playlist_id("https://youtu.be/dQw4w9WgXcQ?list=RDCLAK5uy_n9Fbdw7e6ap-98_A-8JYBmPv64v-Uaq1g").as_deref(),
+            Some("RDCLAK5uy_n9Fbdw7e6ap-98_A-8JYBmPv64v-Uaq1g")
+        );
+        assert_eq!(extract_playlist_id("PLHD44KRu8Ods").as_deref(), Some("PLHD44KRu8Ods"));
+        assert_eq!(extract_playlist_id("OLAK5uy_abc123").as_deref(), Some("OLAK5uy_abc123"));
+        assert_eq!(extract_playlist_id("UUuAXFkgsw1L7xaCfnd5JJOw").as_deref(), Some("UUuAXFkgsw1L7xaCfnd5JJOw"));
+        assert_eq!(extract_playlist_id("LL").as_deref(), Some("LL"));
+        assert_eq!(extract_playlist_id("WL").as_deref(), Some("WL"));
+
+        assert_eq!(extract_playlist_id("--exec=bad"), None);
+        assert_eq!(extract_playlist_id("PL123 bad"), None);
+        assert_eq!(extract_playlist_id("dQw4w9WgXcQ"), None);
+        assert_eq!(extract_playlist_id("https://example.com/playlist?list=PL123"), None);
+    }
+
+    #[test]
+    fn parses_modern_and_legacy_vl_playlist_json_with_continuation_and_cap() {
+        let modern_vl = json!({
+            "header": {
+                "pageHeaderRenderer": {
+                    "content": {
+                        "pageHeaderViewModel": {
+                            "title": { "dynamicTextViewModel": { "text": { "content": "Midnight Lofi &amp; Beats" } } },
+                            "heroImage": {
+                                "contentPreviewImageViewModel": {
+                                    "image": {
+                                        "sources": [
+                                            { "url": "//i.ytimg.com/pl_c/PLtest/s1.jpg", "width": 240 },
+                                            { "url": "https://i.ytimg.com/pl_c/PLtest/s2.jpg", "width": 720 }
+                                        ]
+                                    }
+                                }
+                            },
+                            "metadata": {
+                                "contentMetadataViewModel": {
+                                    "metadataRows": [
+                                        {
+                                            "metadataParts": [{
+                                                "avatarStack": {
+                                                    "avatarStackViewModel": {
+                                                        "text": { "content": "by Lofi Girl" }
+                                                    }
+                                                }
+                                            }]
+                                        },
+                                        {
+                                            "metadataParts": [
+                                                { "text": { "content": "Playlist" } },
+                                                { "text": { "content": "4,749 videos" } }
+                                            ]
+                                        }
+                                    ]
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "contents": {
+                "twoColumnBrowseResultsRenderer": {
+                    "tabs": [{
+                        "tabRenderer": {
+                            "content": {
+                                "sectionListRenderer": {
+                                    "contents": [{
+                                        "itemSectionRenderer": {
+                                            "contents": [
+                                                {
+                                                    "lockupViewModel": {
+                                                        "contentId": "trackOne001",
+                                                        "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
+                                                        "contentImage": {
+                                                            "thumbnailViewModel": {
+                                                                "overlays": [{
+                                                                    "thumbnailBottomOverlayViewModel": {
+                                                                        "badges": [{
+                                                                            "thumbnailBadgeViewModel": { "text": "3:42" }
+                                                                        }]
+                                                                    }
+                                                                }]
+                                                            }
+                                                        },
+                                                        "metadata": {
+                                                            "lockupMetadataViewModel": {
+                                                                "title": { "content": "Track One" },
+                                                                "metadata": {
+                                                                    "contentMetadataViewModel": {
+                                                                        "metadataRows": [{
+                                                                            "metadataParts": [{ "text": { "content": "Chillhop" } }]
+                                                                        }]
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                },
+                                                {
+                                                    "playlistVideoRenderer": {
+                                                        "videoId": "trackTwo002",
+                                                        "title": { "runs": [{ "text": "Track Two" }] },
+                                                        "shortBylineText": { "runs": [{ "text": "Nils Frahm" }] },
+                                                        "lengthSeconds": "265"
+                                                    }
+                                                },
+                                                {
+                                                    "continuationItemViewModel": {
+                                                        "continuationCommand": {
+                                                            "innertubeCommand": {
+                                                                "continuationCommand": { "token": "vl-cont-page-2" }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            ]
+                                        }
+                                    }]
+                                }
+                            }
+                        }
+                    }]
+                }
+            }
+        });
+
+        let page = parse_youtube_playlist_page_json("PLtest", &modern_vl, true);
+        assert_eq!(page.playlist_id, "PLtest");
+        assert_eq!(page.title, "Midnight Lofi & Beats");
+        assert_eq!(page.author.as_deref(), Some("Lofi Girl"));
+        assert_eq!(
+            page.thumbnail_url.as_deref(),
+            Some("https://i.ytimg.com/pl_c/PLtest/s2.jpg")
+        );
+        assert_eq!(page.total_count_text.as_deref(), Some("4,749 videos"));
+        assert_eq!(page.items.len(), 2);
+        assert_eq!(page.items[0].id, "trackOne001");
+        assert_eq!(page.items[0].duration_sec, 222.0);
+        assert!(page.items[0].is_music);
+        assert_eq!(page.items[1].id, "trackTwo002");
+        assert_eq!(page.items[1].duration_sec, 265.0);
+        assert_eq!(page.continuation.as_deref(), Some("vl-cont-page-2"));
+
+        // Verify cap enforcement in merge_playlist_page (e.g. cap = 1)
+        let mut capped = ResolvedPlaylistPage {
+            playlist_id: "PLtest".into(),
+            ..Default::default()
+        };
+        let mut seen = HashSet::new();
+        merge_playlist_page(&mut capped, page, &mut seen, 1);
+        assert_eq!(capped.items.len(), 1);
+        assert_eq!(capped.continuation.as_deref(), Some("vl-cont-page-2"));
     }
 }

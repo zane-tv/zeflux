@@ -1162,18 +1162,23 @@ fn render_cinema_video_stage(
                             .child(
                                 div()
                                     .max_w(px(680.0))
-                                    .px(px(18.0))
-                                    .py(px(7.0))
+                                    .px(px(20.0))
+                                    .py(px(8.0))
                                     .rounded(px(12.0))
-                                    .bg(rgba(0x0b0a09cc))
+                                    .bg(rgba(0x0b0a09d4))
                                     .border_1()
-                                    .border_color(rgba(0xffffff22))
+                                    .border_color(rgba(0xffffff24))
+                                    .shadow(vec![BoxShadow {
+                                        color: rgba(0x00000072).into(),
+                                        offset: point(px(0.0), px(6.0)),
+                                        blur_radius: px(18.0),
+                                        spread_radius: px(0.0),
+                                    }])
                                     .text_center()
                                     .text_size(px(16.5))
-                                    .line_height(px(23.0))
+                                    .line_height(px(24.0))
                                     .font_weight(FontWeight::NORMAL)
                                     .text_color(rgba(0xfdfcfcff))
-                                    .line_clamp(2)
                                     .child(cap_text),
                             ),
                     )

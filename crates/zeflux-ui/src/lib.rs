@@ -17,6 +17,7 @@ pub mod settings_modal;
 pub mod state;
 pub mod text;
 pub mod tooltip;
+pub mod update_modal;
 pub mod views;
 
 pub use actions::{register_keybindings, SEARCH_KEY_CONTEXT, SHELL_KEY_CONTEXT};
@@ -138,12 +139,14 @@ impl Render for ZefluxAppShell {
                 } else if shell.command_palette_open
                     || shell.about_open
                     || shell.settings_open
+                    || shell.update_modal_open
                     || shell.sign_in_modal_open
                     || shell.account_popover_open
                     || shell.download_menu_item.is_some()
                     || shell.playlist_picker_item.is_some()
                     || shell.eq_preset_input_open
                     || shell.new_playlist_input_open
+                    || shell.playlist_import_input_active
                     || shell.comment_input_active
                 {
                     shell.dismiss_modals(window, cx);
@@ -423,6 +426,13 @@ impl Render for ZefluxAppShell {
         }
         if self.about_open {
             root = root.child(command_palette::render_about_modal(self, &palette, cx));
+        }
+        if let Some(upd_modal) = self
+            .update_modal_open
+            .then(|| update_modal::render_update_modal(self, &palette, cx))
+            .flatten()
+        {
+            root = root.child(upd_modal);
         }
         if let Some(ctx_menu) = context_menu::render_context_menu(self, &palette, window, cx) {
             root = root.child(ctx_menu);

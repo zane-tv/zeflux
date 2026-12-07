@@ -120,16 +120,7 @@ pub fn render_watch_view(
                                             }
                                         })
                                         .on_click(cx.listener(move |shell, _, _, cx| {
-                                            shell.watch_filter = idx;
-                                            shell.watch_hero_index = 0;
-                                            if idx == 4
-                                                && shell.inbox_items.is_empty()
-                                                && !shell.inbox_loading
-                                            {
-                                                shell.refresh_subscription_inbox(cx);
-                                            } else {
-                                                cx.notify();
-                                            }
+                                            shell.select_watch_filter(idx, cx);
                                         }))
                                         .child(label)
                                 }))
@@ -153,7 +144,10 @@ pub fn render_watch_view(
                                             if shell.watch_filter == 4 {
                                                 shell.refresh_subscription_inbox(cx);
                                             } else {
-                                                shell.refresh_watch_feed(cx);
+                                                shell.refresh_watch_filter_feed(
+                                                    shell.watch_filter,
+                                                    cx,
+                                                );
                                             }
                                         }))
                                         .child(render_icon(
@@ -168,12 +162,13 @@ pub fn render_watch_view(
                 .child(if active_filter == 4 {
                     render_subscription_inbox_section(shell, inner_w, palette, cx).into_any_element()
                 } else {
-                    match &shell.watch_feed {
+                    match shell.active_watch_feed() {
                         FeedState::Loading => {
                             render_watch_shimmer(inner_w, palette).into_any_element()
                         }
                         FeedState::Error(err) => {
                             let err_msg = err.clone();
+                            let signed_in = shell.active_account.is_some();
                             div()
                                 .w_full()
                                 .min_w_0()
@@ -191,7 +186,7 @@ pub fn render_watch_view(
                                         .text_size(px(18.0))
                                         .font_weight(FontWeight::LIGHT)
                                         .text_color(palette.text_primary)
-                                        .child("Unable to load feed"),
+                                        .child(s.unable_to_load_feed),
                                 )
                                 .child(
                                     div()
@@ -205,6 +200,7 @@ pub fn render_watch_view(
                                     div()
                                         .flex()
                                         .flex_row()
+                                        .flex_wrap()
                                         .gap(px(8.0))
                                         .child(
                                             div()
@@ -219,11 +215,58 @@ pub fn render_watch_view(
                                                 .flex()
                                                 .items_center()
                                                 .cursor_pointer()
-                                                .on_click(cx.listener(|shell, _, _, cx| {
-                                                    shell.refresh_watch_feed(cx);
+                                                .on_click(cx.listener(move |shell, _, _, cx| {
+                                                    shell.refresh_watch_filter_feed(
+                                                        active_filter,
+                                                        cx,
+                                                    );
                                                 }))
                                                 .child(s.retry),
                                         )
+                                        .when(active_filter != 0, |row| {
+                                            row.child(
+                                                div()
+                                                    .id("watch-error-show-all")
+                                                    .h(px(36.0))
+                                                    .px(px(18.0))
+                                                    .rounded_full()
+                                                    .border_1()
+                                                    .border_color(palette.border_strong)
+                                                    .text_color(palette.text_primary)
+                                                    .text_size(px(13.0))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .flex()
+                                                    .items_center()
+                                                    .cursor_pointer()
+                                                    .hover(|st| st.bg(palette.plate))
+                                                    .on_click(cx.listener(|shell, _, _, cx| {
+                                                        shell.select_watch_filter(0, cx);
+                                                    }))
+                                                    .child(s.show_all),
+                                            )
+                                        })
+                                        .when(signed_in, |row| {
+                                            row.child(
+                                                div()
+                                                    .id("watch-error-resignin")
+                                                    .h(px(36.0))
+                                                    .px(px(18.0))
+                                                    .rounded_full()
+                                                    .border_1()
+                                                    .border_color(palette.border_strong)
+                                                    .text_color(palette.text_primary)
+                                                    .text_size(px(13.0))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .flex()
+                                                    .items_center()
+                                                    .cursor_pointer()
+                                                    .hover(|st| st.bg(palette.plate))
+                                                    .on_click(cx.listener(|shell, _, _, cx| {
+                                                        shell.open_sign_in_modal(cx);
+                                                    }))
+                                                    .child(s.re_sign_in),
+                                            )
+                                        })
                                         .child(
                                             div()
                                                 .id("watch-error-local")
@@ -247,30 +290,118 @@ pub fn render_watch_view(
                                 )
                                 .into_any_element()
                         }
-                        FeedState::Loaded(all_items) => {
-                            let items: Vec<MediaItem> = all_items
-                                .iter()
-                                .filter(|item| match active_filter {
-                                    1 => item.is_music,
-                                    2 => item.is_live,
-                                    3 => item.duration_sec >= 600.0,
-                                    _ => true,
-                                })
-                                .cloned()
-                                .collect();
-
+                        FeedState::Loaded(items) => {
                             if items.is_empty() {
+                                let signed_in = shell.active_account.is_some();
                                 div()
                                     .w_full()
                                     .min_w_0()
                                     .p(px(28.0))
-                                    .rounded(px(20.0))
+                                    .rounded(px(22.0))
                                     .bg(palette.panel)
                                     .border_1()
                                     .border_color(palette.border_hairline)
-                                    .text_size(px(14.0))
-                                    .text_color(palette.text_muted)
-                                    .child("No items match this filter")
+                                    .flex()
+                                    .flex_col()
+                                    .items_start()
+                                    .gap(px(12.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(16.0))
+                                            .font_weight(FontWeight::LIGHT)
+                                            .text_color(palette.text_primary)
+                                            .child(if active_filter == 0 {
+                                                s.watch_empty_feed
+                                            } else {
+                                                s.watch_empty_filter
+                                            }),
+                                    )
+                                    .when(signed_in, |col| {
+                                        col.child(
+                                            div()
+                                                .text_size(px(12.5))
+                                                .text_color(palette.text_muted)
+                                                .child(s.watch_empty_signed_in_hint),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .flex_wrap()
+                                            .gap(px(8.0))
+                                            .child(
+                                                div()
+                                                    .id("watch-empty-refresh")
+                                                    .h(px(34.0))
+                                                    .px(px(16.0))
+                                                    .rounded_full()
+                                                    .bg(palette.cta_fill)
+                                                    .text_color(palette.cta_text)
+                                                    .text_size(px(12.5))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .flex()
+                                                    .items_center()
+                                                    .cursor_pointer()
+                                                    .on_click(cx.listener(
+                                                        move |shell, _, _, cx| {
+                                                            shell.refresh_watch_filter_feed(
+                                                                active_filter,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    ))
+                                                    .child(s.refresh),
+                                            )
+                                            .when(active_filter != 0, |row| {
+                                                row.child(
+                                                    div()
+                                                        .id("watch-empty-show-all")
+                                                        .h(px(34.0))
+                                                        .px(px(16.0))
+                                                        .rounded_full()
+                                                        .border_1()
+                                                        .border_color(palette.border_strong)
+                                                        .text_color(palette.text_primary)
+                                                        .text_size(px(12.5))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .flex()
+                                                        .items_center()
+                                                        .cursor_pointer()
+                                                        .hover(|st| st.bg(palette.plate))
+                                                        .on_click(cx.listener(
+                                                            |shell, _, _, cx| {
+                                                                shell.select_watch_filter(0, cx);
+                                                            },
+                                                        ))
+                                                        .child(s.show_all),
+                                                )
+                                            })
+                                            .when(signed_in, |row| {
+                                                row.child(
+                                                    div()
+                                                        .id("watch-empty-resignin")
+                                                        .h(px(34.0))
+                                                        .px(px(16.0))
+                                                        .rounded_full()
+                                                        .border_1()
+                                                        .border_color(palette.border_strong)
+                                                        .text_color(palette.text_primary)
+                                                        .text_size(px(12.5))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .flex()
+                                                        .items_center()
+                                                        .cursor_pointer()
+                                                        .hover(|st| st.bg(palette.plate))
+                                                        .on_click(cx.listener(
+                                                            |shell, _, _, cx| {
+                                                                shell.open_sign_in_modal(cx);
+                                                            },
+                                                        ))
+                                                        .child(s.re_sign_in),
+                                                )
+                                            }),
+                                    )
                                     .into_any_element()
                             } else {
                                 let featured_count = items.len().min(5);
@@ -484,10 +615,10 @@ pub fn render_watch_view(
                                     })
                                     // Quiet bottom Infinite Scroll footer pill
                                     .when(
-                                        shell.watch_loading_more
-                                            || shell.watch_continuation.is_some(),
+                                        shell.active_watch_loading_more()
+                                            || shell.active_watch_continuation().is_some(),
                                         |col| {
-                                            let loading = shell.watch_loading_more;
+                                            let loading = shell.active_watch_loading_more();
                                             col.child(
                                                 div()
                                                     .w_full()

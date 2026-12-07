@@ -4,8 +4,8 @@
 
 | Version | Supported |
 |---|---|
-| `0.4.x` (`main`) | Yes |
-| `< 0.4.0` | No |
+| `0.5.x` (`main`) | Yes |
+| `< 0.5.0` | No |
 
 ## Security Architecture
 
@@ -15,6 +15,7 @@ Zeflux is designed as a local-first desktop instrument with strict credential is
 - **Strict TLS & Bounded Network Reads:** All InnerTube, LRCLIB, SponsorBlock, and thumbnail HTTP requests enforce `https_only(true)` with TLS 1.2+ (`rustls`), explicit connect (`8s`) and request (`18s`) timeouts, and streaming `10 MiB` response body caps.
 - **Incognito Isolation:** When Incognito mode is active, Zeflux strips all authentication cookies and `Authorization` headers from every InnerTube and `yt-dlp` request, suspends local playback history writes, and strictly refuses mutating actions (liking, subscribing, playlist edits, and comment posting).
 - **Subprocess & External Link Hardening:** All `yt-dlp` and `ffmpeg` invocations validate target IDs/URLs, pass `--` argument separators to prevent flag injection, enforce hard execution timeouts with deterministic child reaping, and write ephemeral `0o600` cookie files that are deleted immediately on drop. External browser launches strictly allow `http://` and `https://` schemes only.
+- **SHA-256 Verified Auto-Updates:** Update checks query GitHub Releases over strict HTTPS (`github.com` / `*.githubusercontent.com` only), reject draft and prerelease builds, require a matching `SHA256SUMS.txt` digest verified via streaming pure-Rust FIPS 180-4 SHA-256 (immediately deleting `.part` files on mismatch), and stage platform upgrades using injection-free, environment-only `0o700` helper scripts.
 - **Local Storage Permissions & Sanitized Crash Logs:** App data directories enforce `0o700` permissions and local SQLite WAL databases enforce `0o600` permissions on Unix. Production release logs default to `warn` and the crash handler strips credentials before writing to the local `crash.log` (capped and rotated at `1 MiB`).
 
 ## Reporting a Vulnerability

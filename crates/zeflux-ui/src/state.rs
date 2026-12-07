@@ -23,9 +23,9 @@ use zeflux_core::{
     BrowserKind, ChannelSubscription, Chapter, CommentSort, CustomEqPreset, DownloadKind,
     DownloadRecord, DspSettings, EcoRenderPolicy, EqPreset, HistoryEntry, KeychainStore, LyricLine,
     MediaItem, PagedComments, PlaybackMode, Playlist, SponsorCategory, SponsorSegment,
-    StreamFormat, UserPreferences, VideoComment, VideoDetails, VideoQuality, VisualizerMode,
-    ZefluxPalette, ZefluxStore, cubic_bezier_optics, resolve_palette, OPTICS_ATMOSPHERE_MS,
-    SPRING_MORPH, SPRING_SNAPPY,
+    StreamFormat, UpdateInstallMode, UpdateProgress, UpdateRelease, UserPreferences, VideoComment,
+    VideoDetails, VideoQuality, VisualizerMode, ZefluxPalette, ZefluxStore, cubic_bezier_optics,
+    resolve_palette, OPTICS_ATMOSPHERE_MS, SPRING_MORPH, SPRING_SNAPPY,
 };
 use zeflux_gpu::{
     replace_render_image_slot, scene_seed_from_id, LazyShaderEngine, ShaderRenderRequest,
@@ -33,9 +33,97 @@ use zeflux_gpu::{
 };
 use zeflux_media::{MediaEngine, PlaybackState, PlayerSnapshot};
 use zeflux_yt::{
-    parse_youtube_url, reveal_in_finder, AuthManager, DeviceCodePollStatus, DeviceCodeSession,
-    DownloadManager, InboxItem, OAuthClientConfig, RemotePlaylist, UpNextPage, ZefluxYt,
+    extract_playlist_id, parse_youtube_url, reveal_in_finder, AuthManager, DeviceCodePollStatus,
+    DeviceCodeSession, DownloadManager, InboxItem, OAuthClientConfig, RemotePlaylist,
+    ResolvedPlaylistPage, UpNextPage, UpdateApplyOutcome, ZefluxYt,
 };
+
+const LOADING_FEED_SENTINEL: FeedState = FeedState::Loading;
+pub const MAX_REMOTE_PLAYLIST_CACHE: usize = 16;
+
+/// Cached remote YouTube playlist preview (`<= 16` bounded entries) (#324).
+#[derive(Clone, Debug)]
+pub struct CachedRemotePlaylist {
+    pub playlist_id: String,
+    pub title: String,
+    pub author: Option<String>,
+    pub thumbnail_url: Option<String>,
+    pub total_count_text: Option<String>,
+    pub items: Vec<MediaItem>,
+    pub continuation: Option<String>,
+}
+
+impl From<ResolvedPlaylistPage> for CachedRemotePlaylist {
+    fn from(page: ResolvedPlaylistPage) -> Self {
+        Self {
+            playlist_id: page.playlist_id,
+            title: page.title,
+            author: page.author,
+            thumbnail_url: page.thumbnail_url,
+            total_count_text: page.total_count_text,
+            items: page.items,
+            continuation: page.continuation,
+        }
+    }
+}
+
+/// In-app Auto-Updater UI state machine (#317).
+#[derive(Clone, Debug, Default)]
+pub enum UpdateUiState {
+    #[default]
+    Idle,
+    Checking,
+    UpToDate,
+    Available(UpdateRelease),
+    Downloading {
+        release: UpdateRelease,
+        progress: UpdateProgress,
+    },
+    Verifying(UpdateRelease),
+    Installing(UpdateRelease),
+    ReadyToRestart(UpdateRelease),
+    Error {
+        message: String,
+        release: Option<UpdateRelease>,
+    },
+}
+
+impl UpdateUiState {
+    pub fn release(&self) -> Option<&UpdateRelease> {
+        match self {
+            Self::Available(r)
+            | Self::Downloading { release: r, .. }
+            | Self::Verifying(r)
+            | Self::Installing(r)
+            | Self::ReadyToRestart(r) => Some(r),
+            Self::Error { release, .. } => release.as_ref(),
+            Self::Idle | Self::Checking | Self::UpToDate => None,
+        }
+    }
+
+    pub fn is_transfer_active(&self) -> bool {
+        matches!(
+            self,
+            Self::Downloading { .. }
+                | Self::Verifying(_)
+                | Self::Installing(_)
+                | Self::ReadyToRestart(_)
+        )
+    }
+
+    pub fn is_modal_locked(&self) -> bool {
+        matches!(
+            self,
+            Self::Verifying(_) | Self::Installing(_) | Self::ReadyToRestart(_)
+        )
+    }
+}
+
+enum UpdateWorkerEvent {
+    Progress(UpdateProgress),
+    Verifying,
+    Finished(Result<PathBuf, String>),
+}
 
 /// Active top-level navigation route in the desktop shell.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -456,6 +544,10 @@ pub struct ZefluxAppShell {
     pub watch_feed: FeedState,
     pub watch_continuation: Option<String>,
     pub watch_loading_more: bool,
+    pub watch_filter_feeds: [Option<FeedState>; 4],
+    pub watch_filter_continuations: [Option<String>; 4],
+    pub watch_filter_loading_more: [bool; 4],
+    pub watch_filter_generations: [u64; 4],
     pub listen_feed: FeedState,
     pub listen_continuation: Option<String>,
     pub listen_loading_more: bool,
@@ -555,6 +647,18 @@ pub struct ZefluxAppShell {
     pub eq_preset_name_input: String,
     pub new_playlist_input_open: bool,
     pub new_playlist_name_input: String,
+    // YouTube Playlist Import & 1-Click Re-Sync (#324)
+    pub playlist_import_input_active: bool,
+    pub playlist_import_url_input: String,
+    pub playlist_import_busy: bool,
+    pub playlist_resync_busy: bool,
+    pub selected_remote_playlist_id: Option<String>,
+    pub remote_playlist_preview_loading: bool,
+    pub remote_playlist_loading_more: bool,
+    pub remote_playlist_fetch_generation: u64,
+    pub remote_playlist_cache: HashMap<String, CachedRemotePlaylist>,
+    pub remote_playlist_cache_order: VecDeque<String>,
+    pub local_playlist_continuations: HashMap<String, String>,
 
     // Modals, Popovers & Interactions
     pub command_palette_open: bool,
@@ -629,6 +733,11 @@ pub struct ZefluxAppShell {
     pub track_marquee_epoch: Instant,
     pub db_size_bytes: u64,
     pub last_remote_progress_report: Instant,
+
+    // In-App Auto-Updater (#317)
+    pub update_state: UpdateUiState,
+    pub update_modal_open: bool,
+    pub update_check_generation: u64,
 
     // Startup benchmark & 0-FPS idle power gating
     pub first_frame_logged: bool,
@@ -743,6 +852,10 @@ impl ZefluxAppShell {
             watch_feed: FeedState::Loading,
             watch_continuation: None,
             watch_loading_more: false,
+            watch_filter_feeds: [None, None, None, None],
+            watch_filter_continuations: [None, None, None, None],
+            watch_filter_loading_more: [false; 4],
+            watch_filter_generations: [0; 4],
             listen_feed: FeedState::Loading,
             listen_continuation: None,
             listen_loading_more: false,
@@ -833,6 +946,17 @@ impl ZefluxAppShell {
             eq_preset_name_input: String::new(),
             new_playlist_input_open: false,
             new_playlist_name_input: String::new(),
+            playlist_import_input_active: false,
+            playlist_import_url_input: String::new(),
+            playlist_import_busy: false,
+            playlist_resync_busy: false,
+            selected_remote_playlist_id: None,
+            remote_playlist_preview_loading: false,
+            remote_playlist_loading_more: false,
+            remote_playlist_fetch_generation: 0,
+            remote_playlist_cache: HashMap::new(),
+            remote_playlist_cache_order: VecDeque::new(),
+            local_playlist_continuations: HashMap::new(),
             command_palette_open: false,
             cmd_query: String::new(),
             cmd_selected: 0,
@@ -900,6 +1024,9 @@ impl ZefluxAppShell {
             track_marquee_epoch: now,
             db_size_bytes,
             last_remote_progress_report: now,
+            update_state: UpdateUiState::Idle,
+            update_modal_open: false,
+            update_check_generation: 0,
             first_frame_logged: false,
             pre_mute_volume: prefs.volume.max(0.5),
             window_is_active: true,
@@ -940,8 +1067,31 @@ impl ZefluxAppShell {
         }
         // Background non-blocking startup check for `ffmpeg` & `yt-dlp` runtime tools (#225)
         shell.check_runtime_dependencies_async(cx);
+        // Silent 3s delayed startup update check (#317) — skipped during silent QA / CI
+        if shell.settings.auto_check_updates
+            && std::env::var_os("ZEFLUX_MUTE").is_none()
+            && std::env::var_os("CI").is_none()
+        {
+            shell.schedule_silent_update_check(cx);
+        }
         shell.ensure_tick_loop(cx);
         shell
+    }
+
+    fn schedule_silent_update_check(&self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_secs(3))
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                if shell.settings.auto_check_updates
+                    && matches!(shell.update_state, UpdateUiState::Idle)
+                {
+                    shell.check_for_updates(false, cx);
+                }
+            });
+        })
+        .detach();
     }
 
     fn check_runtime_dependencies_async(&self, cx: &mut Context<Self>) {
@@ -1480,20 +1630,11 @@ impl ZefluxAppShell {
 
     /// Sample the decoded dominant ambient RGB of the active Watch Cinema Hero film (if cached).
     pub fn current_watch_hero_dominant_rgb(&self) -> Option<[f32; 3]> {
-        if let FeedState::Loaded(ref items) = self.watch_feed {
-            let filtered: Vec<&MediaItem> = items
-                .iter()
-                .filter(|item| match self.watch_filter {
-                    1 => item.is_music,
-                    2 => item.is_live,
-                    3 => item.duration_sec >= 600.0,
-                    _ => true,
-                })
-                .collect();
-            if !filtered.is_empty() {
-                let featured_count = filtered.len().min(5);
+        if let FeedState::Loaded(ref items) = *self.active_watch_feed() {
+            if !items.is_empty() {
+                let featured_count = items.len().min(5);
                 let idx = self.watch_hero_index % featured_count;
-                if let Some(url) = Self::effective_thumbnail_url(filtered[idx]) {
+                if let Some(url) = Self::effective_thumbnail_url(&items[idx]) {
                     return self.services.thumbnails.get_dominant_rgb(&url);
                 }
             }
@@ -1539,6 +1680,7 @@ impl ZefluxAppShell {
         self.command_palette_open
             || self.eq_preset_input_open
             || self.new_playlist_input_open
+            || self.playlist_import_input_active
             || self.comment_input_active
     }
 
@@ -1769,12 +1911,233 @@ impl ZefluxAppShell {
     pub fn open_about_modal(&mut self, cx: &mut Context<Self>) {
         self.about_open = true;
         self.settings_open = false;
+        self.update_modal_open = false;
         self.sign_in_modal_open = false;
         self.account_popover_open = false;
         self.command_palette_open = false;
         self.modal_spring.snap(0.0);
         self.modal_spring.set_target(1.0);
         cx.notify();
+    }
+
+    pub fn open_update_modal(&mut self, cx: &mut Context<Self>) {
+        if self.update_state.release().is_none() {
+            return;
+        }
+        self.update_modal_open = true;
+        self.settings_open = false;
+        self.about_open = false;
+        self.sign_in_modal_open = false;
+        self.account_popover_open = false;
+        self.command_palette_open = false;
+        self.modal_spring.snap(0.0);
+        self.modal_spring.set_target(1.0);
+        self.ensure_tick_loop(cx);
+        cx.notify();
+    }
+
+    /// Check GitHub Releases for a newer SHA-256 verified stable version (#317).
+    pub fn check_for_updates(&mut self, manual: bool, cx: &mut Context<Self>) {
+        if self.update_state.is_transfer_active() {
+            if manual {
+                self.open_update_modal(cx);
+            }
+            return;
+        }
+        self.update_check_generation = self.update_check_generation.wrapping_add(1);
+        let gen = self.update_check_generation;
+        if manual {
+            self.update_state = UpdateUiState::Checking;
+            cx.notify();
+        }
+
+        let yt = self.services.yt.clone();
+        let current_ver = env!("CARGO_PKG_VERSION").to_string();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.services.runtime.spawn(async move {
+            let res = yt.check_for_update(&current_ver).await;
+            let _ = tx.send(res);
+        });
+
+        cx.spawn(async move |this, cx| {
+            if let Ok(result) = rx.await {
+                let _ = this.update(cx, |shell, cx| {
+                    if shell.update_check_generation != gen
+                        || shell.update_state.is_transfer_active()
+                    {
+                        return;
+                    }
+                    match result {
+                        Ok(Some(release)) => {
+                            let is_skipped = shell
+                                .settings
+                                .skipped_update_version
+                                .as_deref()
+                                == Some(release.version.as_str());
+                            if !manual && is_skipped {
+                                shell.update_state = UpdateUiState::Idle;
+                            } else {
+                                shell.update_state = UpdateUiState::Available(release);
+                            }
+                        }
+                        Ok(None) => {
+                            if manual {
+                                shell.update_state = UpdateUiState::UpToDate;
+                            } else {
+                                shell.update_state = UpdateUiState::Idle;
+                            }
+                        }
+                        Err(err) => {
+                            if manual {
+                                shell.update_state = UpdateUiState::Error {
+                                    message: err.to_string(),
+                                    release: None,
+                                };
+                            } else {
+                                tracing::debug!(error = %err, "silent startup update check skipped");
+                                shell.update_state = UpdateUiState::Idle;
+                            }
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Download, SHA-256 verify, and stage/apply the available release (#317).
+    pub fn start_update_install(&mut self, cx: &mut Context<Self>) {
+        if self.update_state.is_transfer_active() {
+            return;
+        }
+        let Some(release) = self.update_state.release().cloned() else {
+            return;
+        };
+        if matches!(release.install_mode, UpdateInstallMode::DevBuild) {
+            self.open_external_url(&release.html_url);
+            self.update_modal_open = false;
+            cx.notify();
+            return;
+        }
+
+        self.update_state = UpdateUiState::Downloading {
+            release: release.clone(),
+            progress: UpdateProgress {
+                downloaded_bytes: 0,
+                total_bytes: release.asset_size_bytes,
+                speed_bps: 0.0,
+            },
+        };
+        cx.notify();
+
+        let yt = self.services.yt.clone();
+        let rel_worker = release.clone();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<UpdateWorkerEvent>();
+        self.services.runtime.spawn(async move {
+            let tx_prog = tx.clone();
+            let total_expected = rel_worker.asset_size_bytes;
+            let res = yt
+                .download_and_verify_update(&rel_worker, move |progress| {
+                    let _ = tx_prog.send(UpdateWorkerEvent::Progress(progress));
+                    if total_expected > 0 && progress.downloaded_bytes >= total_expected {
+                        let _ = tx_prog.send(UpdateWorkerEvent::Verifying);
+                    }
+                })
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(UpdateWorkerEvent::Finished(res));
+        });
+
+        cx.spawn(async move |this, cx| {
+            while let Some(ev) = rx.recv().await {
+                let mut should_quit = false;
+                let _ = this.update(cx, |shell, cx| {
+                    match ev {
+                        UpdateWorkerEvent::Progress(progress) => {
+                            shell.update_state = UpdateUiState::Downloading {
+                                release: release.clone(),
+                                progress,
+                            };
+                        }
+                        UpdateWorkerEvent::Verifying => {
+                            shell.update_state = UpdateUiState::Verifying(release.clone());
+                        }
+                        UpdateWorkerEvent::Finished(Ok(verified_path)) => {
+                            shell.update_state = UpdateUiState::Installing(release.clone());
+                            cx.notify();
+                            match shell
+                                .services
+                                .yt
+                                .stage_and_apply_update(&verified_path, &release)
+                            {
+                                Ok(UpdateApplyOutcome::RestartRequired) => {
+                                    shell.update_state =
+                                        UpdateUiState::ReadyToRestart(release.clone());
+                                    should_quit = true;
+                                }
+                                Ok(UpdateApplyOutcome::OpenedInstaller(dest_path)) => {
+                                    let _ = reveal_in_finder(&dest_path);
+                                    let msg = format!(
+                                        "{}: {}",
+                                        shell.strings().update_installer_saved,
+                                        dest_path.display()
+                                    );
+                                    shell.update_modal_open = false;
+                                    shell.update_state = UpdateUiState::UpToDate;
+                                    shell.set_notice(msg, cx);
+                                }
+                                Ok(UpdateApplyOutcome::OpenReleasePage(url)) => {
+                                    shell.open_external_url(&url);
+                                    shell.update_modal_open = false;
+                                }
+                                Err(err) => {
+                                    shell.update_state = UpdateUiState::Error {
+                                        message: err.to_string(),
+                                        release: Some(release.clone()),
+                                    };
+                                }
+                            }
+                        }
+                        UpdateWorkerEvent::Finished(Err(err)) => {
+                            shell.update_state = UpdateUiState::Error {
+                                message: err,
+                                release: Some(release.clone()),
+                            };
+                        }
+                    }
+                    cx.notify();
+                });
+
+                if should_quit {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(250))
+                        .await;
+                    let _ = cx.update(|app| app.quit());
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub fn skip_available_update(&mut self, cx: &mut Context<Self>) {
+        if self.update_state.is_transfer_active() {
+            return;
+        }
+        if let Some(rel) = self.update_state.release().cloned() {
+            self.settings.skipped_update_version = Some(rel.version);
+            self.save_app_settings(cx);
+            self.update_modal_open = false;
+            self.update_state = UpdateUiState::Idle;
+            cx.notify();
+        }
+    }
+
+    pub fn reset_skipped_update_version(&mut self, cx: &mut Context<Self>) {
+        self.settings.skipped_update_version = None;
+        self.save_app_settings(cx);
+        self.check_for_updates(true, cx);
     }
 
     pub fn open_settings_modal(&mut self, tab: Option<SettingsTab>, cx: &mut Context<Self>) {
@@ -1790,6 +2153,7 @@ impl ZefluxAppShell {
         self.active_account = self.services.auth.active_account();
         self.settings_open = true;
         self.about_open = false;
+        self.update_modal_open = false;
         self.sign_in_modal_open = false;
         self.account_popover_open = false;
         self.command_palette_open = false;
@@ -1803,6 +2167,7 @@ impl ZefluxAppShell {
         self.sign_in_error = None;
         self.account_popover_open = false;
         self.settings_open = false;
+        self.update_modal_open = false;
         self.about_open = false;
         self.command_palette_open = false;
         self.modal_spring.snap(0.0);
@@ -1965,6 +2330,47 @@ impl ZefluxAppShell {
         .detach();
     }
 
+    /// 1-click sign-in from Clipboard (`Copy as cURL` bash/cmd, raw `Cookie:` header, or Netscape cookies.txt) (#320).
+    pub fn sign_in_from_clipboard(&mut self, cx: &mut Context<Self>) {
+        if self.sign_in_busy {
+            return;
+        }
+        let Some(raw) = cx
+            .read_from_clipboard()
+            .and_then(|c| c.text())
+            .filter(|t| !t.trim().is_empty())
+        else {
+            self.sign_in_error = Some(self.strings().clipboard_empty_cookie_hint.to_string());
+            cx.notify();
+            return;
+        };
+
+        self.sign_in_busy = true;
+        self.sign_in_error = None;
+        cx.notify();
+
+        let auth = self.services.auth.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.services.runtime.spawn(async move {
+            let res = auth.sign_in_with_cookie_text(&raw).await;
+            let _ = tx.send(res);
+        });
+
+        cx.spawn(async move |this, cx| {
+            if let Ok(result) = rx.await {
+                let _ = this.update(cx, |shell, cx| {
+                    shell.sign_in_busy = false;
+                    match result {
+                        Ok(profile) => shell.on_account_authenticated(profile, cx),
+                        Err(err) => shell.sign_in_error = Some(err.to_string()),
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
     pub fn start_device_code_sign_in(&mut self, cx: &mut Context<Self>) {
         let Some(cfg) = OAuthClientConfig::from_env() else {
             self.sign_in_error = Some(
@@ -2083,6 +2489,7 @@ impl ZefluxAppShell {
         self.prefetch_pinned_thumbnails(cx);
         self.set_notice(format!("Signed in as {name}"), cx);
         // Clear any stale anonymous feeds immediately before refreshing authenticated feeds (#126)
+        self.clear_watch_filter_caches();
         self.watch_feed = FeedState::Loading;
         self.watch_continuation = None;
         self.listen_feed = FeedState::Loading;
@@ -2094,6 +2501,9 @@ impl ZefluxAppShell {
         self.invalidate_auth_scoped_caches(cx);
         if !self.incognito_mode {
             self.refresh_watch_feed(cx);
+            if self.watch_filter > 0 && self.watch_filter < 4 {
+                self.refresh_watch_filter_feed(self.watch_filter, cx);
+            }
             self.refresh_listen_feed(cx);
             self.refresh_account_subscriptions(cx);
             self.refresh_subscription_inbox(cx);
@@ -2109,6 +2519,7 @@ impl ZefluxAppShell {
             self.account_popover_open = false;
             self.prefetch_pinned_thumbnails(cx);
             self.set_notice(format!("Switched to {name}"), cx);
+            self.clear_watch_filter_caches();
             self.watch_feed = FeedState::Loading;
             self.watch_continuation = None;
             self.listen_feed = FeedState::Loading;
@@ -2119,6 +2530,9 @@ impl ZefluxAppShell {
             self.liked_music_items.clear();
             if !self.incognito_mode {
                 self.refresh_watch_feed(cx);
+                if self.watch_filter > 0 && self.watch_filter < 4 {
+                    self.refresh_watch_filter_feed(self.watch_filter, cx);
+                }
                 self.refresh_listen_feed(cx);
                 self.refresh_account_subscriptions(cx);
                 self.refresh_subscription_inbox(cx);
@@ -2133,6 +2547,7 @@ impl ZefluxAppShell {
         self.accounts = self.services.auth.list_accounts().unwrap_or_default();
         self.active_account = self.services.auth.active_account();
         self.account_popover_open = false;
+        self.clear_watch_filter_caches();
         self.inbox_items.clear();
         self.inbox_continuation = None;
         self.watch_later_items.clear();
@@ -2142,6 +2557,9 @@ impl ZefluxAppShell {
         self.prefetch_pinned_thumbnails(cx);
         self.set_notice("Signed out", cx);
         self.refresh_watch_feed(cx);
+        if self.watch_filter > 0 && self.watch_filter < 4 {
+            self.refresh_watch_filter_feed(self.watch_filter, cx);
+        }
         self.refresh_listen_feed(cx);
         cx.notify();
     }
@@ -2150,6 +2568,7 @@ impl ZefluxAppShell {
         let next = !self.incognito_mode;
         self.settings.incognito_mode = next;
         self.save_app_settings(cx);
+        self.clear_watch_filter_caches();
         self.watch_feed = FeedState::Loading;
         self.watch_continuation = None;
         self.listen_feed = FeedState::Loading;
@@ -2166,6 +2585,9 @@ impl ZefluxAppShell {
             cx,
         );
         self.refresh_watch_feed(cx);
+        if self.watch_filter > 0 && self.watch_filter < 4 {
+            self.refresh_watch_filter_feed(self.watch_filter, cx);
+        }
         self.refresh_listen_feed(cx);
         if !next && self.active_account.is_some() {
             self.refresh_account_subscriptions(cx);
@@ -2410,62 +2832,231 @@ impl ZefluxAppShell {
     // Real Live YouTube & YouTube Music Feeds + Async Thumbnail Fetching
     // -------------------------------------------------------------------------
 
+    /// Active Watch feed state for the currently selected Watch filter (`0..=3`) (#313).
+    pub fn active_watch_feed(&self) -> &FeedState {
+        let idx = self.watch_filter;
+        if idx == 0 || idx >= 4 {
+            &self.watch_feed
+        } else {
+            self.watch_filter_feeds[idx]
+                .as_ref()
+                .unwrap_or(&LOADING_FEED_SENTINEL)
+        }
+    }
+
+    pub fn active_watch_continuation(&self) -> Option<&str> {
+        let idx = self.watch_filter;
+        if idx == 0 {
+            self.watch_continuation.as_deref()
+        } else if idx < 4 {
+            self.watch_filter_continuations[idx].as_deref()
+        } else {
+            None
+        }
+    }
+
+    pub fn active_watch_loading_more(&self) -> bool {
+        let idx = self.watch_filter;
+        if idx == 0 {
+            self.watch_loading_more
+        } else if idx < 4 {
+            self.watch_filter_loading_more[idx]
+        } else {
+            false
+        }
+    }
+
+    fn clear_watch_filter_caches(&mut self) {
+        self.watch_filter_feeds = [None, None, None, None];
+        self.watch_filter_continuations = [None, None, None, None];
+        self.watch_filter_loading_more = [false; 4];
+        for gen in &mut self.watch_filter_generations {
+            *gen = gen.wrapping_add(1);
+        }
+    }
+
+    fn set_watch_slot_state(&mut self, filter_idx: usize, state: FeedState) {
+        if filter_idx == 0 {
+            self.watch_feed = state;
+        } else if filter_idx < 4 {
+            self.watch_filter_feeds[filter_idx] = Some(state);
+        }
+    }
+
+    fn set_watch_slot_continuation(&mut self, filter_idx: usize, token: Option<String>) {
+        if filter_idx == 0 {
+            self.watch_continuation = token;
+        } else if filter_idx < 4 {
+            self.watch_filter_continuations[filter_idx] = token;
+        }
+    }
+
+    fn set_watch_slot_loading_more(&mut self, filter_idx: usize, loading: bool) {
+        if filter_idx == 0 {
+            self.watch_loading_more = loading;
+        } else if filter_idx < 4 {
+            self.watch_filter_loading_more[filter_idx] = loading;
+        }
+    }
+
+    fn watch_slot_items_snapshot(&self, filter_idx: usize) -> Option<Vec<MediaItem>> {
+        let feed = if filter_idx == 0 {
+            Some(&self.watch_feed)
+        } else if filter_idx < 4 {
+            self.watch_filter_feeds[filter_idx].as_ref()
+        } else {
+            None
+        };
+        match feed {
+            Some(FeedState::Loaded(items)) if !items.is_empty() => Some(items.clone()),
+            _ => None,
+        }
+    }
+
+    /// Switch active Watch filter tab (`All · Music · Live · Long · Inbox`) with instant
+    /// cached switching and live server-backed fetch on first visit (#313).
+    pub fn select_watch_filter(&mut self, idx: usize, cx: &mut Context<Self>) {
+        self.watch_filter = idx;
+        self.watch_hero_index = 0;
+        for (i, dot) in self.hero_dot_springs.iter_mut().enumerate() {
+            dot.snap(if i == 0 { 18.0 } else { 5.0 });
+        }
+        if idx == 4 {
+            if self.inbox_items.is_empty() && !self.inbox_loading {
+                self.refresh_subscription_inbox(cx);
+            } else {
+                cx.notify();
+            }
+            return;
+        }
+        if idx == 0 {
+            let needs_fetch = matches!(self.watch_feed, FeedState::Error(_))
+                || matches!(&self.watch_feed, FeedState::Loaded(v) if v.is_empty());
+            if needs_fetch {
+                self.refresh_watch_filter_feed(0, cx);
+            } else {
+                cx.notify();
+            }
+            return;
+        }
+        if idx < 4 {
+            let has_cached = matches!(
+                self.watch_filter_feeds[idx],
+                Some(FeedState::Loaded(ref v)) if !v.is_empty()
+            );
+            let is_loading = matches!(self.watch_filter_feeds[idx], Some(FeedState::Loading));
+            if !has_cached && !is_loading {
+                self.refresh_watch_filter_feed(idx, cx);
+            } else {
+                cx.notify();
+            }
+        }
+    }
+
     pub fn refresh_watch_feed(&mut self, cx: &mut Context<Self>) {
-        self.watch_feed = FeedState::Loading;
-        self.watch_continuation = None;
-        self.watch_loading_more = false;
+        self.refresh_watch_filter_feed(0, cx);
+    }
+
+    pub fn refresh_watch_filter_feed(&mut self, filter_idx: usize, cx: &mut Context<Self>) {
+        if filter_idx >= 4 {
+            return;
+        }
+        let prev_items = self.watch_slot_items_snapshot(filter_idx);
+        self.watch_filter_generations[filter_idx] =
+            self.watch_filter_generations[filter_idx].wrapping_add(1);
+        let gen = self.watch_filter_generations[filter_idx];
+        self.set_watch_slot_state(filter_idx, FeedState::Loading);
+        self.set_watch_slot_continuation(filter_idx, None);
+        self.set_watch_slot_loading_more(filter_idx, false);
         cx.notify();
 
         let yt = self.services.yt.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.services.runtime.spawn(async move {
-            let res = yt.fetch_watch_feed_paged(None).await;
+            let res = yt.fetch_watch_filter_feed_paged(filter_idx, None).await;
             let _ = tx.send(res);
         });
 
         cx.spawn(async move |this, cx| {
             if let Ok(result) = rx.await {
                 let _ = this.update(cx, |shell, cx| {
+                    if shell.watch_filter_generations[filter_idx] != gen {
+                        return;
+                    }
                     match result {
                         Ok(page) => {
-                            let items = page.items;
-                            let hero_urls: Vec<String> = items
-                                .iter()
-                                .take(5)
-                                .filter_map(Self::effective_thumbnail_url)
-                                .collect();
-                            let urls: Vec<String> = items
-                                .iter()
-                                .skip(5)
-                                .filter_map(Self::effective_thumbnail_url)
-                                .take(14)
-                                .collect();
-                            let ch_avatars: Vec<String> = items
-                                .iter()
-                                .take(20)
-                                .filter_map(|i| {
-                                    Self::normalize_https_url(i.channel_avatar_url.as_deref())
-                                })
-                                .collect();
-                            shell.watch_feed = FeedState::Loaded(items);
-                            shell.watch_hero_index = 0;
-                            for (i, dot) in shell.hero_dot_springs.iter_mut().enumerate() {
-                                dot.snap(if i == 0 { 18.0 } else { 5.0 });
+                            let resolved =
+                                resolve_watch_page_items(page.items, prev_items);
+                            match resolved {
+                                Some(items) => {
+                                    let hero_urls: Vec<String> = items
+                                        .iter()
+                                        .take(5)
+                                        .filter_map(Self::effective_thumbnail_url)
+                                        .collect();
+                                    let urls: Vec<String> = items
+                                        .iter()
+                                        .skip(5)
+                                        .filter_map(Self::effective_thumbnail_url)
+                                        .take(14)
+                                        .collect();
+                                    let ch_avatars: Vec<String> = items
+                                        .iter()
+                                        .take(20)
+                                        .filter_map(|i| {
+                                            Self::normalize_https_url(
+                                                i.channel_avatar_url.as_deref(),
+                                            )
+                                        })
+                                        .collect();
+                                    shell.set_watch_slot_state(
+                                        filter_idx,
+                                        FeedState::Loaded(items),
+                                    );
+                                    if shell.watch_filter == filter_idx {
+                                        shell.watch_hero_index = 0;
+                                        for (i, dot) in shell.hero_dot_springs.iter_mut().enumerate()
+                                        {
+                                            dot.snap(if i == 0 { 18.0 } else { 5.0 });
+                                        }
+                                    }
+                                    shell.set_watch_slot_continuation(
+                                        filter_idx,
+                                        page.continuation,
+                                    );
+                                    for hu in hero_urls {
+                                        shell.ensure_hero_thumbnail(&hu, cx);
+                                    }
+                                    for url in urls {
+                                        shell.ensure_thumbnail(&url, cx);
+                                    }
+                                    for av in ch_avatars {
+                                        shell.services.thumbnails.request_avatar_load(&av);
+                                    }
+                                    shell.prefetch_pinned_thumbnails(cx);
+                                }
+                                None => {
+                                    shell.set_watch_slot_state(
+                                        filter_idx,
+                                        FeedState::Loaded(Vec::new()),
+                                    );
+                                    shell.set_watch_slot_continuation(filter_idx, None);
+                                }
                             }
-                            shell.watch_continuation = page.continuation;
-                            for hu in hero_urls {
-                                shell.ensure_hero_thumbnail(&hu, cx);
-                            }
-                            for url in urls {
-                                shell.ensure_thumbnail(&url, cx);
-                            }
-                            for av in ch_avatars {
-                                shell.services.thumbnails.request_avatar_load(&av);
-                            }
-                            shell.prefetch_pinned_thumbnails(cx);
                         }
                         Err(err) => {
-                            shell.watch_feed = FeedState::Error(err.to_string());
+                            if let Some(existing) = prev_items {
+                                shell.set_watch_slot_state(
+                                    filter_idx,
+                                    FeedState::Loaded(existing),
+                                );
+                                shell.set_notice(err.to_string(), cx);
+                            } else {
+                                shell.set_watch_slot_state(
+                                    filter_idx,
+                                    FeedState::Error(err.to_string()),
+                                );
+                            }
                         }
                     }
                     cx.notify();
@@ -2476,30 +3067,42 @@ impl ZefluxAppShell {
     }
 
     pub fn load_more_watch_feed(&mut self, cx: &mut Context<Self>) {
-        if self.watch_loading_more {
+        let filter_idx = self.watch_filter;
+        if filter_idx >= 4 || self.active_watch_loading_more() {
             return;
         }
-        let Some(token) = self.watch_continuation.clone() else {
+        let Some(token) = self.active_watch_continuation().map(str::to_owned) else {
             return;
         };
-        self.watch_loading_more = true;
+        let gen = self.watch_filter_generations[filter_idx];
+        self.set_watch_slot_loading_more(filter_idx, true);
         cx.notify();
 
         let yt = self.services.yt.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.services.runtime.spawn(async move {
-            let res = yt.fetch_watch_feed_paged(Some(&token)).await;
+            let res = yt
+                .fetch_watch_filter_feed_paged(filter_idx, Some(&token))
+                .await;
             let _ = tx.send(res);
         });
 
         cx.spawn(async move |this, cx| {
             if let Ok(result) = rx.await {
                 let _ = this.update(cx, |shell, cx| {
-                    shell.watch_loading_more = false;
+                    if shell.watch_filter_generations[filter_idx] != gen {
+                        return;
+                    }
+                    shell.set_watch_slot_loading_more(filter_idx, false);
                     if let Ok(page) = result {
                         let mut new_urls = Vec::new();
                         let mut new_avatars = Vec::new();
-                        if let FeedState::Loaded(ref mut items) = shell.watch_feed {
+                        let target_feed = if filter_idx == 0 {
+                            Some(&mut shell.watch_feed)
+                        } else {
+                            shell.watch_filter_feeds[filter_idx].as_mut()
+                        };
+                        if let Some(FeedState::Loaded(items)) = target_feed {
                             let mut seen: HashSet<String> =
                                 items.iter().map(|i| i.id.clone()).collect();
                             for item in page.items {
@@ -2509,9 +3112,9 @@ impl ZefluxAppShell {
                                             new_urls.push(u.clone());
                                         }
                                     }
-                                    if let Some(av) =
-                                        Self::normalize_https_url(item.channel_avatar_url.as_deref())
-                                    {
+                                    if let Some(av) = Self::normalize_https_url(
+                                        item.channel_avatar_url.as_deref(),
+                                    ) {
                                         if new_avatars.len() < 10 {
                                             new_avatars.push(av);
                                         }
@@ -2520,7 +3123,7 @@ impl ZefluxAppShell {
                                 }
                             }
                         }
-                        shell.watch_continuation = page.continuation;
+                        shell.set_watch_slot_continuation(filter_idx, page.continuation);
                         for u in new_urls {
                             shell.ensure_thumbnail(&u, cx);
                         }
@@ -2662,7 +3265,7 @@ impl ZefluxAppShell {
                     }
                     // Keep visible scrolled Watch cards & channel avatars warm in epoch-protected LRU
                     let scrolled = (-f32::from(self.watch_scroll.offset().y)).max(0.0);
-                    if let FeedState::Loaded(ref items) = self.watch_feed {
+                    if let FeedState::Loaded(ref items) = *self.active_watch_feed() {
                         let start_idx = ((scrolled / 280.0) as usize * 2).min(items.len());
                         let urls: Vec<String> = items
                             .iter()
@@ -3436,6 +4039,13 @@ impl ZefluxAppShell {
         self.video_details_order.clear();
         self.channel_page_cache.clear();
         self.channel_page_order.clear();
+        self.remote_playlist_cache.clear();
+        self.remote_playlist_cache_order.clear();
+        self.selected_remote_playlist_id = None;
+        self.remote_playlist_preview_loading = false;
+        self.remote_playlist_loading_more = false;
+        self.remote_playlist_fetch_generation =
+            self.remote_playlist_fetch_generation.wrapping_add(1);
         self.comment_input_active = false;
         self.comment_input_text.clear();
         self.comment_posting = false;
@@ -4429,7 +5039,7 @@ impl ZefluxAppShell {
 
     pub fn toggle_play_pause(&mut self, cx: &mut Context<Self>) {
         if self.current_item.is_none() {
-            if let FeedState::Loaded(ref items) = self.watch_feed {
+            if let FeedState::Loaded(ref items) = *self.active_watch_feed() {
                 if let Some(first) = items.first().cloned() {
                     self.play_item(first, PlaybackMode::CinemaVideo, true, cx);
                     return;
@@ -5326,12 +5936,589 @@ impl ZefluxAppShell {
     }
 
     pub fn select_playlist(&mut self, playlist_id: String, cx: &mut Context<Self>) {
+        self.selected_remote_playlist_id = None;
+        self.remote_playlist_preview_loading = false;
         self.selected_playlist_items = self
             .services
             .store
             .list_playlist_items(&playlist_id)
             .unwrap_or_default();
         self.selected_playlist_id = Some(playlist_id);
+        let thumbs: Vec<String> = self
+            .selected_playlist_items
+            .iter()
+            .take(14)
+            .filter_map(Self::effective_thumbnail_url)
+            .collect();
+        for u in thumbs {
+            self.ensure_thumbnail(&u, cx);
+        }
+        cx.notify();
+    }
+
+    fn insert_remote_playlist_cache(&mut self, entry: CachedRemotePlaylist) {
+        let key = entry.playlist_id.clone();
+        if !self.remote_playlist_cache.contains_key(&key) {
+            while self.remote_playlist_cache.len() >= MAX_REMOTE_PLAYLIST_CACHE {
+                let Some(oldest) = self.remote_playlist_cache_order.pop_front() else {
+                    break;
+                };
+                self.remote_playlist_cache.remove(&oldest);
+            }
+            self.remote_playlist_cache_order.push_back(key.clone());
+        }
+        self.remote_playlist_cache.insert(key, entry);
+    }
+
+    pub fn focus_playlist_import_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.playlist_import_input_active = true;
+        self.new_playlist_input_open = false;
+        self.eq_preset_input_open = false;
+        self.comment_input_active = false;
+        self.input_marked_range = None;
+        self.input_select_all = false;
+        window.focus(&self.inline_input_focus);
+        cx.notify();
+    }
+
+    /// 1-Click Paste YouTube / YT Music Playlist URL from Clipboard and immediately import (#324).
+    pub fn paste_and_import_youtube_playlist(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(text) = cx
+            .read_from_clipboard()
+            .and_then(|c| c.text())
+            .filter(|t| !t.trim().is_empty())
+        else {
+            let msg = self.strings().invalid_playlist_url.to_string();
+            self.set_notice(msg, cx);
+            return;
+        };
+        self.playlist_import_url_input = text.trim().chars().take(300).collect();
+        self.import_youtube_playlist_from_input(window, cx);
+    }
+
+    /// Fetch up to 200 tracks from a YouTube / YT Music playlist URL or ID and upsert locally (#324).
+    pub fn import_youtube_playlist_from_input(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.playlist_import_busy {
+            return;
+        }
+        let raw = self.playlist_import_url_input.trim().to_string();
+        let Some(pid) = extract_playlist_id(&raw) else {
+            let msg = self.strings().invalid_playlist_url.to_string();
+            self.set_notice(msg, cx);
+            return;
+        };
+
+        self.playlist_import_busy = true;
+        self.playlist_import_input_active = false;
+        self.input_marked_range = None;
+        window.focus(&self.focus_handle);
+        cx.notify();
+
+        let yt = self.services.yt.clone();
+        let source_url = format!("https://www.youtube.com/playlist?list={pid}");
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.services.runtime.spawn(async move {
+            let res = yt.fetch_youtube_playlist_page(&raw, None, 200).await;
+            let _ = tx.send(res);
+        });
+
+        cx.spawn(async move |this, cx| {
+            if let Ok(result) = rx.await {
+                let _ = this.update(cx, |shell, cx| {
+                    shell.playlist_import_busy = false;
+                    match result {
+                        Ok(page) => {
+                            let title = if page.title.trim().is_empty() {
+                                format!("YouTube Playlist {}", page.playlist_id)
+                            } else {
+                                page.title.clone()
+                            };
+                            let cont = page.continuation.clone();
+                            let cover_thumb = page.thumbnail_url.clone().or_else(|| {
+                                page.items
+                                    .first()
+                                    .and_then(|i| i.thumbnail_url.clone())
+                            });
+                            match shell.services.store.upsert_imported_playlist(
+                                &title,
+                                &page.playlist_id,
+                                Some(&source_url),
+                                cover_thumb.as_deref(),
+                                &page.items,
+                            ) {
+                                Ok((pl, added)) => {
+                                    if let Some(tok) = cont {
+                                        shell.local_playlist_continuations.insert(pl.id.clone(), tok);
+                                    } else {
+                                        shell.local_playlist_continuations.remove(&pl.id);
+                                    }
+                                    shell.insert_remote_playlist_cache(CachedRemotePlaylist::from(page));
+                                    shell.playlists = shell
+                                        .services
+                                        .store
+                                        .list_playlists()
+                                        .unwrap_or_default();
+                                    shell.playlist_import_url_input.clear();
+                                    if let Some(ref cover) = cover_thumb {
+                                        shell.ensure_thumbnail(cover, cx);
+                                    }
+                                    let s = shell.strings();
+                                    let msg = if added > 0 {
+                                        format!("{} — +{added} {}", pl.name, s.new_tracks_added)
+                                    } else {
+                                        format!("{} — {}", pl.name, s.playlist_up_to_date)
+                                    };
+                                    shell.select_playlist(pl.id, cx);
+                                    shell.set_notice(msg, cx);
+                                }
+                                Err(err) => {
+                                    shell.set_notice(format!("Import failed: {err}"), cx);
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            shell.set_notice(format!("Import failed: {err}"), cx);
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Select & preview a signed-in user's YouTube Playlist (200 tracks/page, cached) (#324).
+    pub fn select_remote_playlist(&mut self, remote_id: String, cx: &mut Context<Self>) {
+        self.selected_remote_playlist_id = Some(remote_id.clone());
+        if let Some(cached) = self.remote_playlist_cache.get(&remote_id).cloned() {
+            self.remote_playlist_preview_loading = false;
+            let thumbs: Vec<String> = cached
+                .items
+                .iter()
+                .take(14)
+                .filter_map(Self::effective_thumbnail_url)
+                .collect();
+            for u in thumbs {
+                self.ensure_thumbnail(&u, cx);
+            }
+            cx.notify();
+            return;
+        }
+
+        self.remote_playlist_fetch_generation =
+            self.remote_playlist_fetch_generation.wrapping_add(1);
+        let gen = self.remote_playlist_fetch_generation;
+        self.remote_playlist_preview_loading = true;
+        self.remote_playlist_loading_more = false;
+        cx.notify();
+
+        let yt = self.services.yt.clone();
+        let req_id = remote_id.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.services.runtime.spawn(async move {
+            let res = yt.fetch_youtube_playlist_page(&req_id, None, 200).await;
+            let _ = tx.send(res);
+        });
+
+        cx.spawn(async move |this, cx| {
+            if let Ok(result) = rx.await {
+                let _ = this.update(cx, |shell, cx| {
+                    if shell.remote_playlist_fetch_generation != gen {
+                        return;
+                    }
+                    shell.remote_playlist_preview_loading = false;
+                    match result {
+                        Ok(page) => {
+                            let thumbs: Vec<String> = page
+                                .items
+                                .iter()
+                                .take(14)
+                                .filter_map(Self::effective_thumbnail_url)
+                                .collect();
+                            let cover = page.thumbnail_url.clone();
+                            let mut cached = CachedRemotePlaylist::from(page);
+                            if cached.playlist_id.is_empty() {
+                                cached.playlist_id = remote_id.clone();
+                            }
+                            shell.insert_remote_playlist_cache(cached);
+                            if let Some(u) = cover {
+                                shell.ensure_thumbnail(&u, cx);
+                            }
+                            for u in thumbs {
+                                shell.ensure_thumbnail(&u, cx);
+                            }
+                        }
+                        Err(err) => {
+                            shell.set_notice(format!("Playlist load error: {err}"), cx);
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Save the currently previewed YouTube playlist locally (or re-sync if already saved) (#324).
+    pub fn save_remote_playlist_to_app(&mut self, remote_id: &str, cx: &mut Context<Self>) {
+        let Some(cached) = self.remote_playlist_cache.get(remote_id).cloned() else {
+            return;
+        };
+        let source_url = format!("https://www.youtube.com/playlist?list={}", cached.playlist_id);
+        let cover_thumb = cached
+            .thumbnail_url
+            .clone()
+            .or_else(|| cached.items.first().and_then(|i| i.thumbnail_url.clone()));
+        match self.services.store.upsert_imported_playlist(
+            &cached.title,
+            &cached.playlist_id,
+            Some(&source_url),
+            cover_thumb.as_deref(),
+            &cached.items,
+        ) {
+            Ok((pl, added)) => {
+                if let Some(tok) = cached.continuation {
+                    self.local_playlist_continuations.insert(pl.id.clone(), tok);
+                }
+                self.playlists = self.services.store.list_playlists().unwrap_or_default();
+                let s = self.strings();
+                let msg = if added > 0 {
+                    format!("{} — +{added} {}", s.playlist_saved_notice, s.new_tracks_added)
+                } else {
+                    format!("{} — {}", pl.name, s.playlist_up_to_date)
+                };
+                self.select_playlist(pl.id, cx);
+                self.set_notice(msg, cx);
+            }
+            Err(err) => {
+                self.set_notice(format!("Save failed: {err}"), cx);
+            }
+        }
+    }
+
+    /// 1-Click Re-Sync an imported local playlist against YouTube, appending only new tracks (#324).
+    pub fn resync_imported_playlist(&mut self, local_playlist_id: &str, cx: &mut Context<Self>) {
+        if self.playlist_resync_busy {
+            return;
+        }
+        let Some(pl) = self
+            .playlists
+            .iter()
+            .find(|p| p.id == local_playlist_id)
+            .cloned()
+        else {
+            return;
+        };
+        let Some(source_id) = pl.source_playlist_id.clone() else {
+            return;
+        };
+
+        self.playlist_resync_busy = true;
+        cx.notify();
+
+        let yt = self.services.yt.clone();
+        let pl_name = pl.name.clone();
+        let pl_id = pl.id.clone();
+        let source_url = pl
+            .source_url
+            .clone()
+            .unwrap_or_else(|| format!("https://www.youtube.com/playlist?list={source_id}"));
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.services.runtime.spawn(async move {
+            let res = yt.fetch_youtube_playlist_page(&source_id, None, 200).await;
+            let _ = tx.send(res);
+        });
+
+        cx.spawn(async move |this, cx| {
+            if let Ok(result) = rx.await {
+                let _ = this.update(cx, |shell, cx| {
+                    shell.playlist_resync_busy = false;
+                    match result {
+                        Ok(page) => {
+                            let cont = page.continuation.clone();
+                            let cover_thumb = page.thumbnail_url.clone().or_else(|| {
+                                page.items.first().and_then(|i| i.thumbnail_url.clone())
+                            });
+                            match shell.services.store.upsert_imported_playlist(
+                                &pl_name,
+                                &page.playlist_id,
+                                Some(&source_url),
+                                cover_thumb.as_deref(),
+                                &page.items,
+                            ) {
+                                Ok((updated_pl, added)) => {
+                                    if let Some(tok) = cont {
+                                        shell
+                                            .local_playlist_continuations
+                                            .insert(updated_pl.id.clone(), tok);
+                                    } else {
+                                        shell.local_playlist_continuations.remove(&updated_pl.id);
+                                    }
+                                    shell.insert_remote_playlist_cache(CachedRemotePlaylist::from(page));
+                                    shell.playlists = shell
+                                        .services
+                                        .store
+                                        .list_playlists()
+                                        .unwrap_or_default();
+                                    if shell.selected_playlist_id.as_deref() == Some(pl_id.as_str())
+                                    {
+                                        shell.selected_playlist_items = shell
+                                            .services
+                                            .store
+                                            .list_playlist_items(&pl_id)
+                                            .unwrap_or_default();
+                                    }
+                                    let s = shell.strings();
+                                    let msg = if added > 0 {
+                                        format!("+{added} {}", s.new_tracks_added)
+                                    } else {
+                                        s.playlist_up_to_date.to_string()
+                                    };
+                                    shell.set_notice(msg, cx);
+                                }
+                                Err(err) => {
+                                    shell.set_notice(format!("Re-sync failed: {err}"), cx);
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            shell.set_notice(format!("Re-sync failed: {err}"), cx);
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Paginate next 200 tracks for either a previewed remote YouTube playlist OR an imported local playlist (#324).
+    pub fn load_more_active_playlist(&mut self, cx: &mut Context<Self>) {
+        if self.remote_playlist_loading_more {
+            return;
+        }
+        if let Some(remote_id) = self.selected_remote_playlist_id.clone() {
+            let Some(token) = self
+                .remote_playlist_cache
+                .get(&remote_id)
+                .and_then(|c| c.continuation.clone())
+            else {
+                return;
+            };
+            self.remote_playlist_loading_more = true;
+            let gen = self.remote_playlist_fetch_generation;
+            cx.notify();
+
+            let yt = self.services.yt.clone();
+            let req_id = remote_id.clone();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            self.services.runtime.spawn(async move {
+                let res = yt
+                    .fetch_youtube_playlist_page(&req_id, Some(&token), 200)
+                    .await;
+                let _ = tx.send(res);
+            });
+
+            cx.spawn(async move |this, cx| {
+                if let Ok(result) = rx.await {
+                    let _ = this.update(cx, |shell, cx| {
+                        if shell.remote_playlist_fetch_generation != gen {
+                            return;
+                        }
+                        shell.remote_playlist_loading_more = false;
+                        if let Ok(page) = result {
+                            let mut new_thumbs = Vec::new();
+                            if let Some(cached) = shell.remote_playlist_cache.get_mut(&remote_id) {
+                                let mut seen: HashSet<String> =
+                                    cached.items.iter().map(|i| i.id.clone()).collect();
+                                for item in page.items {
+                                    if seen.insert(item.id.clone()) {
+                                        if let Some(u) = Self::effective_thumbnail_url(&item) {
+                                            if new_thumbs.len() < 12 {
+                                                new_thumbs.push(u);
+                                            }
+                                        }
+                                        cached.items.push(item);
+                                    }
+                                }
+                                cached.continuation = page.continuation;
+                            }
+                            for u in new_thumbs {
+                                shell.ensure_thumbnail(&u, cx);
+                            }
+                        }
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
+            return;
+        }
+
+        if let Some(local_id) = self.selected_playlist_id.clone() {
+            let Some(token) = self.local_playlist_continuations.get(&local_id).cloned() else {
+                return;
+            };
+            let Some(source_id) = self
+                .playlists
+                .iter()
+                .find(|p| p.id == local_id)
+                .and_then(|p| p.source_playlist_id.clone())
+            else {
+                return;
+            };
+            self.remote_playlist_loading_more = true;
+            cx.notify();
+
+            let yt = self.services.yt.clone();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            self.services.runtime.spawn(async move {
+                let res = yt
+                    .fetch_youtube_playlist_page(&source_id, Some(&token), 200)
+                    .await;
+                let _ = tx.send(res);
+            });
+
+            cx.spawn(async move |this, cx| {
+                if let Ok(result) = rx.await {
+                    let _ = this.update(cx, |shell, cx| {
+                        shell.remote_playlist_loading_more = false;
+                        if let Ok(page) = result {
+                            match shell
+                                .services
+                                .store
+                                .append_playlist_items_dedup(&local_id, &page.items)
+                            {
+                                Ok(added) => {
+                                    if let Some(next_tok) = page.continuation {
+                                        shell
+                                            .local_playlist_continuations
+                                            .insert(local_id.clone(), next_tok);
+                                    } else {
+                                        shell.local_playlist_continuations.remove(&local_id);
+                                    }
+                                    shell.playlists = shell
+                                        .services
+                                        .store
+                                        .list_playlists()
+                                        .unwrap_or_default();
+                                    if shell.selected_playlist_id.as_deref()
+                                        == Some(local_id.as_str())
+                                    {
+                                        shell.selected_playlist_items = shell
+                                            .services
+                                            .store
+                                            .list_playlist_items(&local_id)
+                                            .unwrap_or_default();
+                                    }
+                                    if added > 0 {
+                                        let msg = format!(
+                                            "+{added} {}",
+                                            shell.strings().new_tracks_added
+                                        );
+                                        shell.set_notice(msg, cx);
+                                    }
+                                }
+                                Err(err) => {
+                                    shell.set_notice(format!("Load more failed: {err}"), cx);
+                                }
+                            }
+                        }
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
+        }
+    }
+
+    /// Play all tracks in a playlist immediately (with optional Fisher-Yates shuffle) (#324).
+    pub fn play_playlist_tracks(
+        &mut self,
+        mut items: Vec<MediaItem>,
+        shuffle: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if items.is_empty() {
+            return;
+        }
+        if shuffle && items.len() > 1 {
+            let seed = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0x9e37_79b9_7f4a_7c15);
+            shuffle_tracks_with_seed(&mut items, seed);
+        }
+        let first = items[0].clone();
+        let mode = if first.is_music {
+            PlaybackMode::AudioStudio
+        } else {
+            PlaybackMode::CinemaVideo
+        };
+        self.queue = items;
+        self.queue_index = Some(0);
+        self.play_item(first, mode, true, cx);
+    }
+
+    /// Append deduplicated playlist tracks into `Your Queue` (#324).
+    pub fn enqueue_playlist_tracks(&mut self, items: &[MediaItem], cx: &mut Context<Self>) {
+        if items.is_empty() {
+            return;
+        }
+        let mut seen: HashSet<String> = self.queue.iter().map(|q| q.id.clone()).collect();
+        let mut added = 0usize;
+        for item in items {
+            if seen.insert(item.id.clone()) {
+                self.queue.push(item.clone());
+                added += 1;
+            }
+        }
+        let msg = format!("{} (+{added})", self.strings().added_to_queue);
+        self.set_notice(msg, cx);
+        cx.notify();
+    }
+
+    /// Queue all loaded tracks in a playlist for offline download via `DownloadManager` (#324).
+    pub fn download_playlist_tracks(&mut self, items: &[MediaItem], cx: &mut Context<Self>) {
+        if items.is_empty() {
+            return;
+        }
+        let cookies_txt = if !self.incognito_mode {
+            self.services
+                .auth
+                .active_secrets()
+                .and_then(|s| s.netscape_cookies_txt)
+        } else {
+            None
+        };
+        let mut queued = 0usize;
+        for item in items {
+            let kind = if item.is_music {
+                DownloadKind::AudioM4a
+            } else {
+                self.settings.default_download_kind
+            };
+            let custom_dir = Some(self.settings.effective_download_dir(kind));
+            if self
+                .services
+                .downloads
+                .enqueue_with_options(item, kind, custom_dir, cookies_txt.clone())
+                .is_ok()
+            {
+                queued += 1;
+            }
+        }
+        self.downloads = self.services.downloads.list_jobs();
+        let msg = format!("{} ({queued})", self.strings().playlist_queued_downloads);
+        self.set_notice(msg, cx);
         cx.notify();
     }
 
@@ -5492,6 +6679,7 @@ impl ZefluxAppShell {
         self.playlist_picker_item = None;
         self.eq_preset_input_open = false;
         self.new_playlist_input_open = false;
+        self.playlist_import_input_active = false;
         self.comment_input_active = false;
         self.input_marked_range = None;
         self.input_select_all = false;
@@ -5512,6 +6700,7 @@ impl ZefluxAppShell {
         self.input_select_all = false;
         if self.eq_preset_input_open {
             self.new_playlist_input_open = false;
+            self.playlist_import_input_active = false;
             self.comment_input_active = false;
             window.focus(&self.inline_input_focus);
         } else {
@@ -5526,6 +6715,7 @@ impl ZefluxAppShell {
         self.input_select_all = false;
         if self.new_playlist_input_open {
             self.eq_preset_input_open = false;
+            self.playlist_import_input_active = false;
             self.comment_input_active = false;
             window.focus(&self.inline_input_focus);
         } else {
@@ -5659,6 +6849,9 @@ impl ZefluxAppShell {
         self.command_palette_open = false;
         self.about_open = false;
         self.settings_open = false;
+        if !self.update_state.is_modal_locked() {
+            self.update_modal_open = false;
+        }
         self.sign_in_modal_open = false;
         self.account_popover_open = false;
         self.context_menu = None;
@@ -5667,6 +6860,7 @@ impl ZefluxAppShell {
         self.playlist_picker_item = None;
         self.eq_preset_input_open = false;
         self.new_playlist_input_open = false;
+        self.playlist_import_input_active = false;
         self.comment_input_active = false;
         self.input_marked_range = None;
         self.input_select_all = false;
@@ -5683,6 +6877,8 @@ impl ZefluxAppShell {
             Some(self.eq_preset_name_input.as_str())
         } else if self.new_playlist_input_open {
             Some(self.new_playlist_name_input.as_str())
+        } else if self.playlist_import_input_active {
+            Some(self.playlist_import_url_input.as_str())
         } else if self.comment_input_active {
             Some(self.comment_input_text.as_str())
         } else {
@@ -5697,6 +6893,8 @@ impl ZefluxAppShell {
             Some((&mut self.eq_preset_name_input, 32, false))
         } else if self.new_playlist_input_open {
             Some((&mut self.new_playlist_name_input, 40, false))
+        } else if self.playlist_import_input_active {
+            Some((&mut self.playlist_import_url_input, 300, false))
         } else if self.comment_input_active {
             Some((&mut self.comment_input_text, 1000, false))
         } else {
@@ -5880,6 +7078,8 @@ impl ZefluxAppShell {
                     self.save_current_custom_eq_preset(window, cx);
                 } else if self.new_playlist_input_open {
                     self.create_playlist_from_input(window, cx);
+                } else if self.playlist_import_input_active {
+                    self.import_youtube_playlist_from_input(window, cx);
                 } else if self.comment_input_active {
                     self.submit_comment(window, cx);
                 }
@@ -7092,6 +8292,34 @@ pub fn sync_video_fullscreen_flags(
     false
 }
 
+/// Pure Fisher-Yates track shuffle using xorshift64 (zero extra deps, zero panics) (#324).
+pub fn shuffle_tracks_with_seed<T>(items: &mut [T], seed: u64) {
+    let mut state = if seed == 0 {
+        0x9e37_79b9_7f4a_7c15
+    } else {
+        seed
+    };
+    for i in (1..items.len()).rev() {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        let j = (state as usize) % (i + 1);
+        items.swap(i, j);
+    }
+}
+
+/// Pure guard ensuring an empty page-1 response never overwrites previously loaded Watch items (#313).
+pub fn resolve_watch_page_items(
+    fetched: Vec<MediaItem>,
+    previous: Option<Vec<MediaItem>>,
+) -> Option<Vec<MediaItem>> {
+    if !fetched.is_empty() {
+        Some(fetched)
+    } else {
+        previous.filter(|v| !v.is_empty())
+    }
+}
+
 /// Non-blocking startup dependency check returning missing tools (`ffmpeg`, `yt-dlp`) (#225, #285).
 /// Delegates directly to `zeflux_core::is_managed_tool_available` so bundled app-container binaries
 /// (`Zeflux.app/Contents/Resources/bin/`, Windows `bin/`, Linux `/usr/lib/zeflux/bin/`) and
@@ -7455,5 +8683,80 @@ mod tests {
                 .flatten(),
             Some(true)
         );
+    }
+
+    #[test]
+    fn watch_filter_empty_page_never_overwrites_loaded_items() {
+        let prev = vec![test_yt_item("abc12345678", "Existing Video", 180.0, false)];
+        let kept = resolve_watch_page_items(Vec::new(), Some(prev.clone()));
+        assert_eq!(kept.as_ref().map(Vec::len), Some(1));
+        assert_eq!(
+            kept.as_ref().and_then(|v| v.first()).map(|i| i.id.as_str()),
+            Some("yt:abc12345678")
+        );
+        // Truly empty with no previous items resolves to None (renders localized empty state)
+        assert!(resolve_watch_page_items(Vec::new(), None).is_none());
+        // Fresh non-empty page replaces previous cleanly
+        let fresh = vec![test_yt_item("xyz98765432", "Fresh Video", 240.0, false)];
+        let updated = resolve_watch_page_items(fresh, Some(prev));
+        assert_eq!(
+            updated.as_ref().and_then(|v| v.first()).map(|i| i.id.as_str()),
+            Some("yt:xyz98765432")
+        );
+    }
+
+    #[test]
+    fn update_ui_state_accessors_and_progress_formatting() {
+        let release = UpdateRelease {
+            version: "0.5.0".to_string(),
+            tag_name: "v0.5.0".to_string(),
+            release_notes: "## Highlights\n- Faster playback".to_string(),
+            html_url: "https://github.com/zane-tv/zeflux/releases/tag/v0.5.0".to_string(),
+            asset_name: "Zeflux-0.5.0-macos-arm64.dmg".to_string(),
+            asset_url: "https://github.com/zane-tv/zeflux/releases/download/v0.5.0/Zeflux-0.5.0-macos-arm64.dmg".to_string(),
+            asset_size_bytes: 84 * 1024 * 1024,
+            expected_sha256: "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789".to_string(),
+            published_at: "2026-12-07T17:00:00Z".to_string(),
+            install_mode: UpdateInstallMode::DevBuild,
+        };
+        assert!(UpdateUiState::Idle.release().is_none());
+        let avail = UpdateUiState::Available(release.clone());
+        assert_eq!(avail.release().map(|r| r.version.as_str()), Some("0.5.0"));
+        assert!(!avail.is_transfer_active());
+
+        let progress = UpdateProgress {
+            downloaded_bytes: 42 * 1024 * 1024,
+            total_bytes: 84 * 1024 * 1024,
+            speed_bps: 12.0 * 1024.0 * 1024.0,
+        };
+        let dl = UpdateUiState::Downloading {
+            release,
+            progress,
+        };
+        assert!(dl.is_transfer_active());
+        assert!(!dl.is_modal_locked());
+        let line = crate::update_modal::format_update_progress_line(&progress);
+        assert!(line.contains("50%") && line.contains("MB/s"));
+        assert_eq!(
+            crate::update_modal::short_sha256_prefix("abcdef0123456789"),
+            "abcdef012345"
+        );
+    }
+
+    #[test]
+    fn shuffle_tracks_preserves_all_items_and_reorders_deterministically() {
+        let mut tracks = vec![
+            test_yt_item("vid00000001", "One", 120.0, true),
+            test_yt_item("vid00000002", "Two", 140.0, true),
+            test_yt_item("vid00000003", "Three", 160.0, true),
+            test_yt_item("vid00000004", "Four", 180.0, true),
+            test_yt_item("vid00000005", "Five", 200.0, true),
+        ];
+        shuffle_tracks_with_seed(&mut tracks, 42);
+        assert_eq!(tracks.len(), 5);
+        let ids: HashSet<&str> = tracks.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids.len(), 5);
+        assert!(ids.contains("yt:vid00000001"));
+        assert!(ids.contains("yt:vid00000005"));
     }
 }

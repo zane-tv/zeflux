@@ -8,6 +8,7 @@ pub mod lyrics;
 pub mod sponsorblock;
 pub mod sync;
 pub mod text;
+pub mod updater;
 pub mod ytdlp;
 
 use anyhow::Result;
@@ -18,16 +19,17 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use zeflux_core::{
-    ChannelSubscription, LyricLine, MediaItem, MediaSource, PagedComments, SponsorSegment,
-    VideoComment, VideoDetails, VideoQuality,
+    AccountProfile, ChannelSubscription, LyricLine, MediaItem, MediaSource, PagedComments,
+    SponsorSegment, UpdateProgress, UpdateRelease, VideoComment, VideoDetails, VideoQuality,
 };
 
 pub use auth::{
     build_full_sapisid_authorization, build_innertube_auth_headers, build_sapisidhash,
     detect_ytdlp_python_interpreter, format_browser_cookie_error, parse_account_menu_json,
-    parse_netscape_cookies_txt, parse_shebang_python_line, sha1_hex, split_browser_spec,
-    AccountIdentity, AuthManager, DeviceCodePollStatus, DeviceCodeSession, OAuthClientConfig,
-    ParsedNetscapeCookies, TempCookieFile, YOUTUBE_MUSIC_ORIGIN, YOUTUBE_ORIGIN,
+    parse_cookie_header_or_curl_to_netscape, parse_netscape_cookies_txt, parse_shebang_python_line,
+    sha1_hex, split_browser_spec, AccountIdentity, AuthManager, DeviceCodePollStatus,
+    DeviceCodeSession, OAuthClientConfig, ParsedNetscapeCookies, TempCookieFile,
+    YOUTUBE_MUSIC_ORIGIN, YOUTUBE_ORIGIN,
 };
 pub use details::{
     build_thumbnail_hd_candidates, is_valid_image_bytes, merge_player_details_json,
@@ -45,10 +47,12 @@ pub use http::{
     HTTP_REQUEST_TIMEOUT, MAX_RESPONSE_BYTES, MAX_SUBPROCESS_STDOUT_BYTES,
 };
 pub use innertube::{
-    canonical_16_9_thumbnail, extract_continuation_token, is_letterboxed_4_3_thumbnail,
-    is_valid_video_id, parse_duration_text, parse_view_count, parse_watch_next_up_next_json,
-    parse_youtube_url, select_best_16_9_thumbnail, upgrade_thumbnail_url, InnerTubeClient,
-    PagedFeed, ParsedYouTubeUrl, UpNextPage,
+    canonical_16_9_thumbnail, extract_continuation_token, extract_playlist_id,
+    is_letterboxed_4_3_thumbnail, is_valid_video_id, parse_duration_text, parse_view_count,
+    parse_watch_next_up_next_json, parse_youtube_playlist_page_json, parse_youtube_url,
+    select_best_16_9_thumbnail, should_follow_lazy_continuation, upgrade_thumbnail_url,
+    watch_filter_search_spec, InnerTubeClient, PagedFeed, ParsedYouTubeUrl, ResolvedPlaylistPage,
+    UpNextPage,
 };
 pub use local::{
     is_audio_file, is_supported_media_file, is_video_file, local_item_from_path_fallback,
@@ -69,6 +73,12 @@ pub use sync::{
     AccountSyncClient, InboxItem, RemotePlaylist,
 };
 pub use text::{decode_html_entities, sanitize_display_text, sanitize_multiline_text};
+pub use updater::{
+    is_trusted_github_url, sanitize_update_filename, select_update_candidate_from_json,
+    write_and_verify_chunks, ParsedUpdateCandidate, UpdateApplyOutcome, UpdaterClient,
+    GITHUB_LATEST_RELEASE_URL, LINUX_APPLY_SCRIPT, MACOS_APPLY_SCRIPT, MAX_UPDATE_ASSET_BYTES,
+    UPDATE_DOWNLOAD_TIMEOUT,
+};
 pub use ytdlp::{
     build_resolve_attempt_plan, ffmpeg_location_dir, find_ffmpeg_binary, find_ffprobe_binary,
     find_ytdlp_binary, format_ytdlp_error, is_tool_available, parse_ytdlp_info_json,
@@ -94,6 +104,7 @@ pub struct ZefluxYt {
     lyrics: LyricsClient,
     sync: AccountSyncClient,
     details: VideoDetailsClient,
+    updater: UpdaterClient,
     auth: Arc<RwLock<Option<AuthManager>>>,
     stream_cache: Arc<RwLock<HashMap<String, CachedStream>>>,
 }
@@ -115,7 +126,8 @@ impl ZefluxYt {
             sponsorblock: SponsorBlockClient::with_client(shared_http.clone()),
             lyrics: LyricsClient::with_client(shared_http.clone()),
             sync: AccountSyncClient::new(shared_http.clone()),
-            details: VideoDetailsClient::new(shared_http),
+            details: VideoDetailsClient::new(shared_http.clone()),
+            updater: UpdaterClient::new(shared_http),
             auth: Arc::new(RwLock::new(None)),
             stream_cache: Arc::new(RwLock::new(HashMap::new())),
         }
@@ -140,6 +152,17 @@ impl ZefluxYt {
         self.auth.read().clone()
     }
 
+    /// Sign in using pasted cookie text (`cookies.txt`, raw `Cookie:` header, Bash cURL, or
+    /// Windows CMD cURL) via the attached `AuthManager`.
+    pub async fn sign_in_with_cookie_text(&self, raw_input: &str) -> Result<AccountProfile> {
+        let auth = self
+            .auth
+            .read()
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("No AuthManager configured"))?;
+        auth.sign_in_with_cookie_text(raw_input).await
+    }
+
     pub fn innertube(&self) -> &InnerTubeClient {
         &self.innertube
     }
@@ -162,6 +185,10 @@ impl ZefluxYt {
 
     pub fn details_client(&self) -> &VideoDetailsClient {
         &self.details
+    }
+
+    pub fn updater_client(&self) -> &UpdaterClient {
+        &self.updater
     }
 
     fn auth_headers(&self, origin: &str) -> HeaderMap {
@@ -214,6 +241,22 @@ impl ZefluxYt {
         let headers = self.auth_headers(YOUTUBE_ORIGIN);
         self.innertube
             .fetch_watch_feed_paged_with_headers(continuation, &headers)
+            .await
+    }
+
+    /// Paginated server-backed Watch Filter feed:
+    /// - `0` (`All` / `Tất cả`): `fetch_watch_feed_paged(continuation)`
+    /// - `1` (`Music` / `Âm nhạc`): live YouTube Music / official MV video feed (`is_music = true`)
+    /// - `2` (`Live` / `Trực tiếp`): live YouTube broadcasts (`params: "EgJAAQ%3D%3D"`, `is_live = true`)
+    /// - `3` (`Long` / `Video dài`): live long-form videos `> 20 min` (`params: "EgIYAg%3D%3D"`)
+    pub async fn fetch_watch_filter_feed_paged(
+        &self,
+        filter_idx: usize,
+        continuation: Option<&str>,
+    ) -> Result<PagedFeed> {
+        let headers = self.auth_headers(YOUTUBE_ORIGIN);
+        self.innertube
+            .fetch_watch_filter_feed_paged_with_headers(filter_idx, continuation, &headers)
             .await
     }
 
@@ -533,6 +576,26 @@ impl ZefluxYt {
             .await
     }
 
+    /// Fast InnerTube YouTube / YouTube Music playlist page fetcher (`VL<playlist_id>` +
+    /// continuation hops up to `max_items`, e.g. `200/page`, with authenticated headers when
+    /// signed in & `!incognito` and automatic `yt-dlp` fallback).
+    pub async fn fetch_youtube_playlist_page(
+        &self,
+        playlist_id_or_url: &str,
+        continuation: Option<&str>,
+        max_items: usize,
+    ) -> Result<ResolvedPlaylistPage> {
+        let headers = self.auth_headers(YOUTUBE_ORIGIN);
+        self.innertube
+            .fetch_youtube_playlist_page_with_headers(
+                playlist_id_or_url,
+                continuation,
+                max_items,
+                &headers,
+            )
+            .await
+    }
+
     /// Resolve playable stream formats and chapters for any `MediaItem` (YouTube or LocalFile).
     pub async fn resolve_media_item(&self, item: &MediaItem) -> Result<MediaItem> {
         match &item.source {
@@ -608,6 +671,37 @@ impl ZefluxYt {
         self.details
             .download_thumbnail_hd(video_id, fallback_url, dest)
             .await
+    }
+
+    /// Check GitHub Releases (`/releases/latest`) for a newer stable Zeflux release and
+    /// validate its mandatory `SHA256SUMS.txt` digest.
+    pub async fn check_for_update(&self, current_version: &str) -> Result<Option<UpdateRelease>> {
+        self.updater.check_for_update(current_version).await
+    }
+
+    /// Stream-download a verified release package into `<app_data_dir>/updates/<asset>.part`,
+    /// check SHA-256 against `release.expected_sha256` (deleting `.part` on mismatch), and
+    /// atomically rename to the verified destination path.
+    pub async fn download_and_verify_update<F>(
+        &self,
+        release: &UpdateRelease,
+        on_progress: F,
+    ) -> Result<PathBuf>
+    where
+        F: Fn(UpdateProgress) + Send + Sync + 'static,
+    {
+        self.updater
+            .download_and_verify_update(release, on_progress)
+            .await
+    }
+
+    /// Stage and launch the platform-appropriate updater for a SHA-256 verified release package.
+    pub fn stage_and_apply_update(
+        &self,
+        verified_path: &Path,
+        release: &UpdateRelease,
+    ) -> Result<UpdateApplyOutcome> {
+        self.updater.stage_and_apply_update(verified_path, release)
     }
 
     /// Fetch synced LRC lyrics from LRCLIB (empty Vec if unavailable/offline).
@@ -1352,5 +1446,142 @@ mod tests {
                 vstream.badge_label()
             );
         }
+    }
+
+    #[tokio::test]
+    #[ignore = "live read-only expired-auth fallback & all 4 Watch filter feeds smoke test"]
+    async fn live_expired_auth_watch_fallback_and_filter_feeds() {
+        let yt = ZefluxYt::new();
+
+        // 1. Expired/stale synthetic cookies MUST NEVER return empty page 1 on Watch Home!
+        let mut stale_headers = HeaderMap::new();
+        stale_headers.insert(
+            reqwest::header::COOKIE,
+            reqwest::header::HeaderValue::from_static("SID=expired_dummy; SAPISID=expired_dummy"),
+        );
+        stale_headers.insert(
+            reqwest::header::AUTHORIZATION,
+            reqwest::header::HeaderValue::from_static(
+                "SAPISIDHASH 1700000000_0000000000000000000000000000000000000000",
+            ),
+        );
+        let recovered = yt
+            .innertube()
+            .fetch_watch_feed_paged_with_headers(None, &stale_headers)
+            .await
+            .expect("stale auth watch feed must recover via discovery");
+        assert!(
+            !recovered.items.is_empty(),
+            "Watch Home page 1 must NEVER return empty on expired auth cookies"
+        );
+        println!(
+            "Expired-auth recovery OK: {} items, has_next={}",
+            recovered.items.len(),
+            recovered.continuation.is_some()
+        );
+
+        // 2. All 4 dedicated server-backed Watch filter tabs return live paginated videos!
+        let f_music = yt
+            .fetch_watch_filter_feed_paged(1, None)
+            .await
+            .expect("filter 1 Music");
+        assert!(!f_music.items.is_empty());
+        assert!(f_music.items.iter().all(|i| i.is_music));
+
+        let f_live = yt
+            .fetch_watch_filter_feed_paged(2, None)
+            .await
+            .expect("filter 2 Live");
+        assert!(!f_live.items.is_empty());
+        assert!(f_live.items.iter().all(|i| i.is_live));
+
+        let f_long = yt
+            .fetch_watch_filter_feed_paged(3, None)
+            .await
+            .expect("filter 3 Long");
+        assert!(!f_long.items.is_empty());
+        assert!(
+            f_long.items.iter().any(|i| i.duration_sec >= 1200.0),
+            "expected >20m long-form videos"
+        );
+        let f_long_p2 = yt
+            .fetch_watch_filter_feed_paged(3, f_long.continuation.as_deref())
+            .await
+            .expect("filter 3 Long p2");
+        assert!(!f_long_p2.items.is_empty());
+
+        println!(
+            "Watch Filters OK: Music={}, Live={}, Long p1={} / p2={}",
+            f_music.items.len(),
+            f_live.items.len(),
+            f_long.items.len(),
+            f_long_p2.items.len()
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "live read-only GitHub Releases updater check against zane-tv/zeflux"]
+    async fn live_github_updater_check_readonly() {
+        let yt = ZefluxYt::new();
+        let newer = yt
+            .check_for_update("0.3.0")
+            .await
+            .expect("check_for_update(0.3.0)");
+        let rel = newer.expect("expected live v0.4.0+ release newer than 0.3.0");
+        assert_eq!(rel.expected_sha256.len(), 64);
+        assert!(is_trusted_github_url(&rel.asset_url));
+        assert!(rel.asset_size_bytes > 10_000_000);
+        println!(
+            "Live Updater Check OK: {} -> asset='{}' ({} B), sha256={}..., mode={:?}",
+            rel.tag_name,
+            rel.asset_name,
+            rel.asset_size_bytes,
+            &rel.expected_sha256[..12],
+            rel.install_mode
+        );
+
+        let same = yt
+            .check_for_update(&rel.version)
+            .await
+            .expect("check_for_update(latest)");
+        assert!(same.is_none(), "current == latest must return Ok(None)");
+    }
+
+    #[tokio::test]
+    #[ignore = "live read-only YouTube Playlist InnerTube VL fetcher smoke test"]
+    async fn live_youtube_playlist_page_fetcher_readonly() {
+        let yt = ZefluxYt::new();
+        let page1 = yt
+            .fetch_youtube_playlist_page(
+                "https://www.youtube.com/playlist?list=PLHD44KRu8Ods",
+                None,
+                200,
+            )
+            .await
+            .expect("fetch_youtube_playlist_page p1");
+        assert_eq!(page1.playlist_id, "PLHD44KRu8Ods");
+        assert!(!page1.title.is_empty());
+        assert_eq!(page1.items.len(), 200, "expected 200 tracks in 2 fast InnerTube hops");
+        assert!(page1.continuation.is_some(), "expected Load More continuation token");
+
+        let page2 = yt
+            .fetch_youtube_playlist_page(
+                "PLHD44KRu8Ods",
+                page1.continuation.as_deref(),
+                100,
+            )
+            .await
+            .expect("fetch_youtube_playlist_page p2");
+        assert!(!page2.items.is_empty());
+        assert_ne!(page1.items[0].id, page2.items[0].id);
+        println!(
+            "Live Playlist OK: title='{}', author={:?}, count={:?}, p1={}, p2={}, has_more={}",
+            page1.title,
+            page1.author,
+            page1.total_count_text,
+            page1.items.len(),
+            page2.items.len(),
+            page2.continuation.is_some()
+        );
     }
 }

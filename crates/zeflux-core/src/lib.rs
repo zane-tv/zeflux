@@ -5,6 +5,7 @@ pub mod rich_text;
 pub mod store;
 pub mod theme;
 pub mod tools;
+pub mod updater;
 
 pub use auth::{
     AccountProfile, AuthMethod, AuthSecrets, BrowserKind, KeychainStore, KEYCHAIN_SERVICE,
@@ -34,4 +35,9 @@ pub use theme::{
 pub use tools::{
     bundled_bin_dirs, bundled_bin_dirs_for, is_managed_tool_available, managed_override_bin_dir,
     normalized_tool_filename, resolve_managed_tool, resolve_managed_tool_with_dirs,
+};
+pub use updater::{
+    detect_current_install_mode, detect_install_mode_for_exe, detect_install_mode_for_platform,
+    expected_linux_deb_asset_name, expected_release_asset_name, is_newer_version, parse_sha256sums,
+    SemVer, Sha256Hasher, UpdateInstallMode, UpdateProgress, UpdateRelease,
 };

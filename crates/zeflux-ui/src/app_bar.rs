@@ -1,6 +1,6 @@
 use crate::icons::{render_icon, IconKind};
 use crate::macos_window;
-use crate::state::{ActiveRoute, LibraryTab, ZefluxAppShell};
+use crate::state::{ActiveRoute, LibraryTab, UpdateUiState, ZefluxAppShell};
 use crate::tooltip::zeflux_tooltip;
 use gpui::{
     canvas, div, point, prelude::*, px, quad, rgb, rgba, size, BorderStyle, Bounds, Context,
@@ -440,6 +440,58 @@ pub fn render_app_bar(
                             ),
                     )
                 })
+                .when_some(
+                    match &shell.update_state {
+                        UpdateUiState::Available(r) => Some(format!("v{}", r.version)),
+                        UpdateUiState::Downloading { progress, .. } => {
+                            let pct = (progress.fraction() * 100.0).clamp(0.0, 100.0);
+                            Some(format!("{pct:.0}%"))
+                        }
+                        UpdateUiState::Verifying(_) => Some("SHA…".to_string()),
+                        UpdateUiState::Installing(_) | UpdateUiState::ReadyToRestart(_) => {
+                            Some("…".to_string())
+                        }
+                        _ => None,
+                    },
+                    |d, label| {
+                        let ember = rgb(0xff4704);
+                        d.child(
+                            div()
+                                .id("appbar-update-pill")
+                                .h(px(28.0))
+                                .px(px(10.0))
+                                .rounded_full()
+                                .bg(rgba(0xff47041f))
+                                .border_1()
+                                .border_color(rgba(0xff470466))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(5.0))
+                                .cursor_pointer()
+                                .hover(|st| {
+                                    st.bg(rgba(0xff470430))
+                                        .border_color(rgba(0xff470499))
+                                })
+                                .tooltip(move |_, cx| {
+                                    zeflux_tooltip(s.update_available, None, pal_copy, cx)
+                                })
+                                .on_click(cx.listener(|shell, _, _, cx| {
+                                    shell.open_update_modal(cx);
+                                }))
+                                .child(render_icon(IconKind::ArrowUp, px(11.5), ember.into()))
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .font_family("Geist Mono")
+                                        .text_color(ember)
+                                        .whitespace_nowrap()
+                                        .child(label),
+                                ),
+                        )
+                    },
+                )
                 .when(active_downloads > 0, |d| {
                     d.child(
                         div()

@@ -1,5 +1,5 @@
 use crate::i18n::format_bytes;
-use crate::state::{SettingsTab, ZefluxAppShell};
+use crate::state::{SettingsTab, UpdateUiState, ZefluxAppShell};
 use crate::tooltip::zeflux_tooltip;
 use crate::text::clean_clamp;
 use gpui::{
@@ -189,7 +189,7 @@ pub fn render_settings_modal(
                                 .pb(px(2.0))
                                 .text_size(px(11.0))
                                 .text_color(palette.text_tertiary)
-                                .child("Zeflux · ⌘,"),
+                                .child(format!("Zeflux v{} · ⌘,", env!("CARGO_PKG_VERSION"))),
                         ),
                 )
                 // RIGHT SCROLLABLE CONTENT PANE
@@ -462,6 +462,244 @@ fn render_appearance_pane(
                     )
                 })),
         ))
+        // Updates (In-App Auto-Updater #317)
+        .child(render_updates_section(shell, palette, cx))
+}
+
+fn render_updates_section(
+    shell: &ZefluxAppShell,
+    palette: &ZefluxPalette,
+    cx: &mut Context<ZefluxAppShell>,
+) -> impl IntoElement {
+    let s = shell.strings();
+    let current_ver = env!("CARGO_PKG_VERSION");
+    let skipped = shell.settings.skipped_update_version.clone();
+    let is_checking = matches!(shell.update_state, UpdateUiState::Checking);
+    let available_ver: Option<String> = shell
+        .update_state
+        .release()
+        .map(|r| r.version.clone());
+
+    let status_pill = match &shell.update_state {
+        UpdateUiState::Checking => Some((s.checking_updates.to_string(), palette.text_muted, false)),
+        UpdateUiState::UpToDate => Some((
+            format!("{} ✓", s.up_to_date),
+            palette.semantic_sponsor,
+            false,
+        )),
+        UpdateUiState::Available(r) => Some((
+            format!("v{} — {}", r.version, s.update_view),
+            gpui::rgb(0xff4704).into(),
+            true,
+        )),
+        UpdateUiState::Downloading { progress, .. } => {
+            let pct = (progress.fraction() * 100.0).clamp(0.0, 100.0);
+            Some((
+                format!("{pct:.0}% — {}", s.update_view),
+                gpui::rgb(0xff4704).into(),
+                true,
+            ))
+        }
+        UpdateUiState::Verifying(_) => Some((
+            s.update_verifying.to_string(),
+            gpui::rgb(0xff4704).into(),
+            true,
+        )),
+        UpdateUiState::Installing(_) | UpdateUiState::ReadyToRestart(_) => Some((
+            s.update_installing.to_string(),
+            gpui::rgb(0xff4704).into(),
+            true,
+        )),
+        UpdateUiState::Error { message, .. } => Some((
+            clean_clamp(message, 44),
+            gpui::rgb(0xff4704).into(),
+            available_ver.is_some(),
+        )),
+        UpdateUiState::Idle => None,
+    };
+
+    div()
+        .w_full()
+        .p(px(14.0))
+        .rounded(px(16.0))
+        .bg(palette.panel)
+        .border_1()
+        .border_color(palette.border_hairline)
+        .flex()
+        .flex_col()
+        .gap(px(12.0))
+        // Row 1: Updates header + current version + Check for Updates button
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .text_size(px(13.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(palette.text_primary)
+                                        .child(s.updates),
+                                )
+                                .child(
+                                    div()
+                                        .px(px(7.0))
+                                        .py(px(1.0))
+                                        .rounded_full()
+                                        .bg(palette.plate)
+                                        .text_size(px(10.5))
+                                        .font_family("Geist Mono")
+                                        .text_color(palette.text_secondary)
+                                        .whitespace_nowrap()
+                                        .child(format!("Zeflux v{current_ver}")),
+                                ),
+                        )
+                        .when_some(status_pill, |col, (txt, color, clickable)| {
+                            col.child(
+                                div()
+                                    .id("set-update-status-inline")
+                                    .text_size(px(11.5))
+                                    .text_color(color)
+                                    .when(clickable, |d| {
+                                        d.cursor_pointer().on_click(cx.listener(
+                                            |shell, _, _, cx| {
+                                                shell.open_update_modal(cx);
+                                            },
+                                        ))
+                                    })
+                                    .child(txt),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .id("set-check-updates-btn")
+                        .h(px(30.0))
+                        .px(px(12.0))
+                        .flex_none()
+                        .rounded_full()
+                        .bg(if is_checking {
+                            palette.plate
+                        } else {
+                            palette.cta_fill
+                        })
+                        .text_color(if is_checking {
+                            palette.text_muted
+                        } else {
+                            palette.cta_text
+                        })
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .flex()
+                        .items_center()
+                        .whitespace_nowrap()
+                        .when(!is_checking, |b| {
+                            b.cursor_pointer().on_click(cx.listener(|shell, _, _, cx| {
+                                shell.check_for_updates(true, cx);
+                            }))
+                        })
+                        .child(if is_checking {
+                            s.checking_updates
+                        } else {
+                            s.check_for_updates
+                        }),
+                ),
+        )
+        // Hairline
+        .child(div().w_full().h(px(1.0)).bg(palette.border_hairline))
+        // Row 2: Automatically check for updates toggle
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(palette.text_primary)
+                                .child(s.auto_check_updates),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(palette.text_muted)
+                                .child(s.auto_check_updates_hint),
+                        ),
+                )
+                .child(toggle_pill(
+                    "set-auto-check-updates",
+                    shell.settings.auto_check_updates,
+                    palette,
+                    cx.listener(|shell, _, _, cx| {
+                        shell.settings.auto_check_updates = !shell.settings.auto_check_updates;
+                        shell.save_app_settings(cx);
+                    }),
+                )),
+        )
+        // Row 3 (conditional): Reset skipped version link
+        .when_some(skipped, |card, ver| {
+            card.child(
+                div()
+                    .w_full()
+                    .pt(px(2.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .font_family("Geist Mono")
+                            .text_color(palette.text_tertiary)
+                            .child(format!("Skipped v{ver}")),
+                    )
+                    .child(
+                        div()
+                            .id("set-reset-skipped-update")
+                            .px(px(8.0))
+                            .py(px(2.0))
+                            .rounded_full()
+                            .border_1()
+                            .border_color(palette.border_hairline)
+                            .text_size(px(11.0))
+                            .text_color(palette.text_secondary)
+                            .cursor_pointer()
+                            .hover(|st| st.bg(palette.plate))
+                            .on_click(cx.listener(|shell, _, _, cx| {
+                                shell.reset_skipped_update_version(cx);
+                            }))
+                            .child(s.reset_skipped_version),
+                    ),
+            )
+        })
 }
 
 fn render_playback_pane(
