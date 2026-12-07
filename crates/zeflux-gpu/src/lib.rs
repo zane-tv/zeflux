@@ -213,10 +213,23 @@ mod tests {
         for (i, pt) in pts.iter_mut().enumerate() {
             *pt = (i as f32 * 30.0, 50.0 + (i as f32 % 3.0) * 10.0);
         }
-        let sampled = canvas::sample_catmull_rom_eq(&pts, 8);
-        assert_eq!(sampled.len(), 9 * 8 + 1);
-        assert_eq!(sampled[0], pts[0]);
-        assert_eq!(*sampled.last().unwrap(), pts[9]);
+        let sampled = canvas::sample_catmull_rom_eq(&pts, 10);
+        let stack = canvas::sample_catmull_rom_eq_stack(&pts);
+        assert_eq!(sampled.len(), canvas::EQ_SPLINE_POINTS);
+        assert_eq!(stack[0], pts[0]);
+        assert_eq!(stack[canvas::EQ_SPLINE_POINTS - 1], pts[9]);
+        for (a, b) in sampled.iter().zip(stack.iter()) {
+            assert!((a.0 - b.0).abs() < 1e-4 && (a.1 - b.1).abs() < 1e-4);
+        }
+
+        // Verify precomputed Pulse wave envelope & unit-circle LUTs match analytical math
+        let env = canvas::pulse_wave_envelope_lut();
+        assert!(env[0].abs() < 1e-6 && env[64].abs() < 1e-5);
+        assert!((env[32] - 1.0).abs() < 1e-5);
+        let unit64 = canvas::pulse_crown_unit_lut();
+        for &(c, s) in unit64 {
+            assert!(((c * c + s * s) - 1.0).abs() < 1e-5);
+        }
     }
 
     #[test]

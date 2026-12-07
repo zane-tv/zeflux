@@ -14,14 +14,14 @@ use crate::waveform::{
     configure_background_command, resolve_ffmpeg_bin, resolve_ffprobe_bin,
     run_command_with_timeout,
 };
-use parking_lot::{Mutex, RwLock};
+use parking_lot::{Condvar, Mutex, RwLock};
 use ringbuf::traits::{Observer, Producer};
 use ringbuf::HeapProd;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -46,6 +46,32 @@ pub enum PlaybackState {
     Paused,
     Ended,
     Error,
+}
+
+impl PlaybackState {
+    #[inline]
+    const fn as_u8(self) -> u8 {
+        match self {
+            Self::Stopped => 0,
+            Self::Buffering => 1,
+            Self::Playing => 2,
+            Self::Paused => 3,
+            Self::Ended => 4,
+            Self::Error => 5,
+        }
+    }
+
+    #[inline]
+    const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Buffering,
+            2 => Self::Playing,
+            3 => Self::Paused,
+            4 => Self::Ended,
+            5 => Self::Error,
+            _ => Self::Stopped,
+        }
+    }
 }
 
 /// Immutable snapshot of current player state for UI / telemetry inspection.
@@ -101,6 +127,123 @@ impl Default for DecoderStatus {
     }
 }
 
+/// Lock-free hot-path decoder status shared between `zeflux-audio-dec` and 120Hz `MediaEngine::snapshot()`.
+///
+/// State and duration are pure atomics; the `RwLock<Option<String>>` error slot is guarded by
+/// `has_error` so normal playback snapshots take ZERO locks on decoder status.
+struct AtomicDecoderStatus {
+    state: AtomicU8,
+    duration_bits: AtomicU64,
+    has_error: AtomicBool,
+    error: RwLock<Option<String>>,
+}
+
+impl AtomicDecoderStatus {
+    fn new() -> Self {
+        Self {
+            state: AtomicU8::new(PlaybackState::Stopped.as_u8()),
+            duration_bits: AtomicU64::new(0.0_f64.to_bits()),
+            has_error: AtomicBool::new(false),
+            error: RwLock::new(None),
+        }
+    }
+
+    #[inline]
+    fn state(&self) -> PlaybackState {
+        PlaybackState::from_u8(self.state.load(Ordering::Acquire))
+    }
+
+    #[inline]
+    fn duration_sec(&self) -> f64 {
+        f64::from_bits(self.duration_bits.load(Ordering::Acquire))
+    }
+
+    #[inline]
+    fn set_state(&self, state: PlaybackState) {
+        self.state.store(state.as_u8(), Ordering::Release);
+    }
+
+    #[inline]
+    fn set_duration_sec(&self, dur: f64) {
+        let clamped = if dur.is_finite() { dur.max(0.0) } else { 0.0 };
+        self.duration_bits
+            .store(clamped.to_bits(), Ordering::Release);
+    }
+
+    fn clear_error(&self) {
+        if self.has_error.load(Ordering::Acquire) {
+            let mut guard = self.error.write();
+            *guard = None;
+            self.has_error.store(false, Ordering::Release);
+        }
+    }
+
+    fn reset_status(&self, state: PlaybackState, duration_sec: f64) {
+        self.clear_error();
+        self.set_duration_sec(duration_sec);
+        self.set_state(state);
+    }
+
+    fn set_error(&self, err: String) {
+        {
+            let mut guard = self.error.write();
+            *guard = Some(err);
+            self.has_error.store(true, Ordering::Release);
+        }
+        self.set_state(PlaybackState::Error);
+    }
+
+    /// Lock-free CAS update for play/pause toggle. Returns `true` iff playback was `Ended`
+    /// and the caller requested `playing == true` (signaling a replay from `0.0`).
+    fn apply_playing_toggle(&self, playing: bool) -> bool {
+        let mut cur = self.state.load(Ordering::Acquire);
+        loop {
+            let next = match PlaybackState::from_u8(cur) {
+                PlaybackState::Playing | PlaybackState::Paused | PlaybackState::Buffering => {
+                    if playing {
+                        PlaybackState::Playing
+                    } else {
+                        PlaybackState::Paused
+                    }
+                }
+                PlaybackState::Ended if playing => return true,
+                _ => return false,
+            };
+            match self.state.compare_exchange_weak(
+                cur,
+                next.as_u8(),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return false,
+                Err(observed) => cur = observed,
+            }
+        }
+    }
+
+    #[inline]
+    fn transition_from_ended(&self, next: PlaybackState) {
+        let _ = self.state.compare_exchange(
+            PlaybackState::Ended.as_u8(),
+            next.as_u8(),
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+
+    #[inline]
+    fn snapshot(&self) -> (PlaybackState, f64, Option<String>) {
+        let state = self.state();
+        let duration_sec = self.duration_sec();
+        let error = if self.has_error.load(Ordering::Acquire) {
+            self.error.read().clone()
+        } else {
+            None
+        };
+        (state, duration_sec, error)
+    }
+}
+
 /// Check if a local file extension typically carries a video stream.
 pub fn is_video_file_extension(path: &Path) -> bool {
     matches!(
@@ -115,8 +258,8 @@ pub fn is_video_file_extension(path: &Path) -> bool {
 /// Background audio decoder thread feeding the lock-free `HeapProd<TaggedStereoFrame>` SPSC PCM ringbuffer.
 pub struct AudioDecoderController {
     audio_state: Arc<AudioSharedState>,
-    status: Arc<RwLock<DecoderStatus>>,
-    command: Arc<Mutex<DecodeCommand>>,
+    status: Arc<AtomicDecoderStatus>,
+    command: Arc<(Mutex<DecodeCommand>, Condvar)>,
     command_seq: Arc<AtomicU64>,
     active_child: Arc<Mutex<Option<Child>>>,
     stop_flag: Arc<AtomicBool>,
@@ -125,14 +268,17 @@ pub struct AudioDecoderController {
 
 impl AudioDecoderController {
     pub fn spawn(pcm_prod: HeapProd<TaggedStereoFrame>, audio_state: Arc<AudioSharedState>) -> Self {
-        let status = Arc::new(RwLock::new(DecoderStatus::default()));
-        let command = Arc::new(Mutex::new(DecodeCommand {
-            source: None,
-            start_sec: 0.0,
-            speed: 1.0,
-            hint_duration_sec: None,
-            seq: 0,
-        }));
+        let status = Arc::new(AtomicDecoderStatus::new());
+        let command = Arc::new((
+            Mutex::new(DecodeCommand {
+                source: None,
+                start_sec: 0.0,
+                speed: 1.0,
+                hint_duration_sec: None,
+                seq: 0,
+            }),
+            Condvar::new(),
+        ));
         let command_seq = Arc::new(AtomicU64::new(0));
         let active_child = Arc::new(Mutex::new(None));
         let stop_flag = Arc::new(AtomicBool::new(false));
@@ -178,7 +324,12 @@ impl AudioDecoderController {
     pub fn shutdown(&self) {
         self.stop_flag.store(true, Ordering::Release);
         self.audio_state.is_playing.store(false, Ordering::Release);
-        self.command_seq.fetch_add(1, Ordering::AcqRel);
+        {
+            let (lock, cvar) = &*self.command;
+            let mut cmd = lock.lock();
+            cmd.seq = self.command_seq.fetch_add(1, Ordering::AcqRel) + 1;
+            cvar.notify_all();
+        }
         self.kill_active_child_now();
         if let Some(h) = self.handle.lock().take() {
             let _ = h.join();
@@ -194,19 +345,18 @@ impl AudioDecoderController {
     pub fn prepare_switch(&self) {
         self.audio_state.is_playing.store(false, Ordering::Release);
         {
-            let mut cmd = self.command.lock();
+            let (lock, cvar) = &*self.command;
+            let mut cmd = lock.lock();
             let next_seq = self.command_seq.fetch_add(1, Ordering::AcqRel) + 1;
             cmd.source = None;
             cmd.start_sec = 0.0;
             cmd.hint_duration_sec = None;
             cmd.seq = next_seq;
+            cvar.notify_all();
         }
         self.kill_active_child_now();
         let _ = self.audio_state.advance_playback_epoch(0.0);
-        let mut st = self.status.write();
-        st.state = PlaybackState::Buffering;
-        st.duration_sec = 0.0;
-        st.error = None;
+        self.status.reset_status(PlaybackState::Buffering, 0.0);
     }
 
     /// Start decoding a new source from `start_sec`.
@@ -217,20 +367,20 @@ impl AudioDecoderController {
         hint_duration_sec: Option<f64>,
     ) {
         let speed = self.audio_state.playback_speed();
+        self.status.reset_status(
+            PlaybackState::Buffering,
+            hint_duration_sec.unwrap_or(0.0).max(0.0),
+        );
         {
-            let mut st = self.status.write();
-            st.state = PlaybackState::Buffering;
-            st.duration_sec = hint_duration_sec.unwrap_or(0.0).max(0.0);
-            st.error = None;
-        }
-        {
-            let mut cmd = self.command.lock();
+            let (lock, cvar) = &*self.command;
+            let mut cmd = lock.lock();
             let next_seq = self.command_seq.fetch_add(1, Ordering::AcqRel) + 1;
             cmd.source = Some(source);
             cmd.start_sec = start_sec.max(0.0);
             cmd.speed = speed;
             cmd.hint_duration_sec = hint_duration_sec;
             cmd.seq = next_seq;
+            cvar.notify_all();
         }
         self.kill_active_child_now();
         // Advance epoch immediately on caller thread so old samples stop instantly
@@ -243,12 +393,13 @@ impl AudioDecoderController {
     pub fn set_speed_and_reanchor(&self, speed: f32, current_pos_sec: f64) {
         let clamped = self.audio_state.set_playback_speed(speed);
         let should_restart = {
-            let mut cmd = self.command.lock();
+            let (lock, cvar) = &*self.command;
+            let mut cmd = lock.lock();
             cmd.speed = clamped;
             if cmd.source.is_none() {
                 false
             } else {
-                let dur = self.status.read().duration_sec;
+                let dur = self.status.duration_sec();
                 let anchor = if dur > 0.0 {
                     current_pos_sec.clamp(0.0, dur)
                 } else {
@@ -257,6 +408,7 @@ impl AudioDecoderController {
                 let next_seq = self.command_seq.fetch_add(1, Ordering::AcqRel) + 1;
                 cmd.start_sec = anchor;
                 cmd.seq = next_seq;
+                cvar.notify_all();
                 true
             }
         };
@@ -267,86 +419,72 @@ impl AudioDecoderController {
         }
     }
 
+    #[inline]
     pub fn is_finished(&self) -> bool {
-        self.status.read().state == PlaybackState::Ended
+        self.status.state() == PlaybackState::Ended
     }
 
     /// Seek current source to `sec` seconds (sample-accurate clock reset + immediate epoch flush).
     pub fn seek(&self, sec: f64) {
         let clamped = {
-            let mut cmd = self.command.lock();
+            let (lock, cvar) = &*self.command;
+            let mut cmd = lock.lock();
             if cmd.source.is_none() {
                 return;
             }
-            let clamped = {
-                let dur = self.status.read().duration_sec;
-                if dur > 0.0 {
-                    sec.clamp(0.0, dur)
-                } else {
-                    sec.max(0.0)
-                }
+            let dur = self.status.duration_sec();
+            let clamped = if dur > 0.0 {
+                sec.clamp(0.0, dur)
+            } else {
+                sec.max(0.0)
             };
             let next_seq = self.command_seq.fetch_add(1, Ordering::AcqRel) + 1;
             cmd.start_sec = clamped;
             cmd.seq = next_seq;
+            cvar.notify_all();
             clamped
         };
         self.kill_active_child_now();
         // Flush stale audio & reset clock synchronously on caller thread
         let _ = self.audio_state.advance_playback_epoch(clamped);
-        let mut st = self.status.write();
-        if st.state == PlaybackState::Ended {
-            st.state = if self.audio_state.is_playing.load(Ordering::Relaxed) {
-                PlaybackState::Playing
-            } else {
-                PlaybackState::Paused
-            };
-        }
+        let target_state = if self.audio_state.is_playing.load(Ordering::Relaxed) {
+            PlaybackState::Playing
+        } else {
+            PlaybackState::Paused
+        };
+        self.status.transition_from_ended(target_state);
     }
 
     /// Stop decoding immediately and advance epoch so buffered PCM is discarded.
     pub fn stop(&self) {
         self.audio_state.is_playing.store(false, Ordering::Release);
         {
-            let mut cmd = self.command.lock();
+            let (lock, cvar) = &*self.command;
+            let mut cmd = lock.lock();
             let next_seq = self.command_seq.fetch_add(1, Ordering::AcqRel) + 1;
             cmd.source = None;
             cmd.start_sec = 0.0;
             cmd.hint_duration_sec = None;
             cmd.seq = next_seq;
+            cvar.notify_all();
         }
         self.kill_active_child_now();
         let _ = self.audio_state.advance_playback_epoch(0.0);
-        let mut st = self.status.write();
-        st.state = PlaybackState::Stopped;
-        st.duration_sec = 0.0;
-        st.error = None;
+        self.status.reset_status(PlaybackState::Stopped, 0.0);
     }
 
     pub fn set_playing(&self, playing: bool) {
         self.audio_state
             .is_playing
             .store(playing, Ordering::Release);
-        let mut st = self.status.write();
-        match st.state {
-            PlaybackState::Playing | PlaybackState::Paused | PlaybackState::Buffering => {
-                st.state = if playing {
-                    PlaybackState::Playing
-                } else {
-                    PlaybackState::Paused
-                };
-            }
-            PlaybackState::Ended if playing => {
-                drop(st);
-                self.seek(0.0);
-            }
-            _ => {}
+        if self.status.apply_playing_toggle(playing) {
+            self.seek(0.0);
         }
     }
 
+    #[inline]
     pub fn status(&self) -> (PlaybackState, f64, Option<String>) {
-        let st = self.status.read();
-        (st.state, st.duration_sec, st.error.clone())
+        self.status.snapshot()
     }
 }
 
@@ -359,8 +497,8 @@ impl Drop for AudioDecoderController {
 fn run_decoder_loop(
     mut pcm_prod: HeapProd<TaggedStereoFrame>,
     audio_state: Arc<AudioSharedState>,
-    status: Arc<RwLock<DecoderStatus>>,
-    command: Arc<Mutex<DecodeCommand>>,
+    status: Arc<AtomicDecoderStatus>,
+    command: Arc<(Mutex<DecodeCommand>, Condvar)>,
     command_seq: Arc<AtomicU64>,
     active_child: Arc<Mutex<Option<Child>>>,
     stop_flag: Arc<AtomicBool>,
@@ -368,13 +506,17 @@ fn run_decoder_loop(
     let mut handled_seq = 0u64;
 
     while !stop_flag.load(Ordering::Acquire) {
-        let cur_seq = command_seq.load(Ordering::Acquire);
-        if cur_seq == handled_seq {
-            thread::sleep(Duration::from_millis(8));
-            continue;
-        }
-
-        let cmd = command.lock().clone();
+        let cmd = {
+            let (lock, cvar) = &*command;
+            let mut guard = lock.lock();
+            while !stop_flag.load(Ordering::Acquire) && guard.seq == handled_seq {
+                cvar.wait(&mut guard);
+            }
+            if stop_flag.load(Ordering::Acquire) {
+                break;
+            }
+            guard.clone()
+        };
         handled_seq = cmd.seq;
 
         // Atomically switch to a fresh epoch & reset clock: 0ms latency, 100% race-free!
@@ -484,8 +626,7 @@ fn run_decoder_loop(
                     && command_seq.load(Ordering::Acquire) == handled_seq
                 {
                     audio_state.is_playing.store(false, Ordering::Release);
-                    let mut st = status.write();
-                    st.state = PlaybackState::Ended;
+                    status.set_state(PlaybackState::Ended);
                 }
             }
             Ok(false) => {
@@ -494,9 +635,7 @@ fn run_decoder_loop(
             Err(err) => {
                 warn!(error = %err, "audio decode failed");
                 audio_state.is_playing.store(false, Ordering::Release);
-                let mut st = status.write();
-                st.state = PlaybackState::Error;
-                st.error = Some(err);
+                status.set_error(err);
             }
         }
     }
@@ -532,7 +671,7 @@ fn decode_local_symphonia(
     epoch: u32,
     pcm_prod: &mut HeapProd<TaggedStereoFrame>,
     audio_state: &AudioSharedState,
-    status: &RwLock<DecoderStatus>,
+    status: &AtomicDecoderStatus,
     command_seq: &AtomicU64,
     expected_seq: u64,
     stop_flag: &AtomicBool,
@@ -566,7 +705,7 @@ fn decode_local_symphonia(
     if let Some(n_frames) = codec_params.n_frames {
         let dur = n_frames as f64 / source_sr as f64;
         if dur > 0.0 {
-            status.write().duration_sec = dur;
+            status.set_duration_sec(dur);
         }
     }
 
@@ -589,14 +728,11 @@ fn decode_local_symphonia(
         decoder.reset();
     }
 
-    {
-        let mut st = status.write();
-        st.state = if audio_state.is_playing.load(Ordering::Relaxed) {
-            PlaybackState::Playing
-        } else {
-            PlaybackState::Paused
-        };
-    }
+    status.set_state(if audio_state.is_playing.load(Ordering::Relaxed) {
+        PlaybackState::Playing
+    } else {
+        PlaybackState::Paused
+    });
 
     info!(
         path = %path.display(),
@@ -728,13 +864,32 @@ fn decode_local_symphonia(
     }
 }
 
+#[inline]
+pub(crate) fn is_remote_http_source(source: &str) -> bool {
+    source.starts_with("http://") || source.starts_with("https://")
+}
+
+/// Never run blocking `ffprobe` on remote HTTP/HTTPS audio streams — only probe local files
+/// when duration metadata was not already supplied.
+#[inline]
+pub(crate) fn should_probe_audio_duration(
+    source: &str,
+    hint_duration_sec: Option<f64>,
+    existing_duration_sec: f64,
+) -> bool {
+    !is_remote_http_source(source)
+        && hint_duration_sec.unwrap_or(0.0) <= 0.0
+        && existing_duration_sec <= 0.0
+}
+
 fn probe_audio_duration(source: &str) -> Option<f64> {
-    let mut cmd = Command::new(resolve_ffprobe_bin());
-    cmd.args(["-v", "error"]);
-    if source.starts_with("http://") || source.starts_with("https://") {
-        cmd.args(["-rw_timeout", "5000000", "-user_agent", HTTP_USER_AGENT]);
+    if is_remote_http_source(source) {
+        return None;
     }
+    let mut cmd = Command::new(resolve_ffprobe_bin());
     cmd.args([
+        "-v",
+        "error",
         "-show_entries",
         "format=duration",
         "-of",
@@ -764,7 +919,7 @@ pub(crate) fn build_audio_ffmpeg_args(
         "error".to_string(),
     ];
 
-    if source.starts_with("http://") || source.starts_with("https://") {
+    if is_remote_http_source(source) {
         args.extend([
             "-reconnect".to_string(),
             "1".to_string(),
@@ -776,6 +931,13 @@ pub(crate) fn build_audio_ffmpeg_args(
             "15000000".to_string(),
             "-user_agent".to_string(),
             HTTP_USER_AGENT.to_string(),
+            // Low-latency audio startup: emit first PCM samples within ~80-150ms instead of multi-MB probing
+            "-probesize".to_string(),
+            "32768".to_string(),
+            "-analyzeduration".to_string(),
+            "0".to_string(),
+            "-fflags".to_string(),
+            "+nobuffer+discardcorrupt".to_string(),
         ]);
     }
 
@@ -834,15 +996,16 @@ fn decode_via_ffmpeg(
     hint_duration_sec: Option<f64>,
     pcm_prod: &mut HeapProd<TaggedStereoFrame>,
     audio_state: &AudioSharedState,
-    status: &RwLock<DecoderStatus>,
+    status: &AtomicDecoderStatus,
     command_seq: &AtomicU64,
     expected_seq: u64,
     active_child: &Mutex<Option<Child>>,
     stop_flag: &AtomicBool,
 ) -> Result<bool, String> {
-    if hint_duration_sec.unwrap_or(0.0) <= 0.0 && status.read().duration_sec <= 0.0 {
+    let existing_dur = status.duration_sec();
+    if should_probe_audio_duration(source, hint_duration_sec, existing_dur) {
         if let Some(dur) = probe_audio_duration(source) {
-            status.write().duration_sec = dur;
+            status.set_duration_sec(dur);
         }
     }
 
@@ -913,12 +1076,11 @@ fn decode_via_ffmpeg(
 
         if !marked_playing {
             marked_playing = true;
-            let mut st = status.write();
-            st.state = if audio_state.is_playing.load(Ordering::Relaxed) {
+            status.set_state(if audio_state.is_playing.load(Ordering::Relaxed) {
                 PlaybackState::Playing
             } else {
                 PlaybackState::Paused
-            };
+            });
         }
 
         frames_chunk.clear();
@@ -986,4 +1148,108 @@ fn decode_via_ffmpeg(
     drop(stdout);
     drop(child_guard);
     Ok(completed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audio_low_latency_flags_apply_only_to_remote_http_urls_before_input() {
+        let remote_args = build_audio_ffmpeg_args(
+            "https://rr1.googlevideo.com/videoplayback?itag=251",
+            0.0,
+            48_000,
+            1.0,
+        );
+        let input_idx = remote_args
+            .iter()
+            .position(|a| a == "-i")
+            .expect("missing -i");
+        let before_input = &remote_args[..input_idx];
+        assert!(before_input.windows(2).any(|w| w == ["-probesize", "32768"]));
+        assert!(before_input.windows(2).any(|w| w == ["-analyzeduration", "0"]));
+        assert!(before_input
+            .windows(2)
+            .any(|w| w == ["-fflags", "+nobuffer+discardcorrupt"]));
+
+        for local in ["/Users/demo/track.flac", r"C:\Users\demo\track.mp3"] {
+            let local_args = build_audio_ffmpeg_args(local, 0.0, 48_000, 1.0);
+            assert!(!local_args.iter().any(|a| a == "-probesize"));
+            assert!(!local_args.iter().any(|a| a == "-analyzeduration"));
+            assert!(!local_args.iter().any(|a| a == "-fflags"));
+        }
+    }
+
+    #[test]
+    fn remote_audio_skips_blocking_ffprobe_while_local_unknown_duration_probes() {
+        assert!(!should_probe_audio_duration(
+            "https://rr1.googlevideo.com/videoplayback?itag=251",
+            None,
+            0.0
+        ));
+        assert!(!should_probe_audio_duration(
+            "http://stream.example.com/audio.opus",
+            Some(0.0),
+            0.0
+        ));
+        assert!(should_probe_audio_duration(
+            "/Users/demo/track.mp4",
+            None,
+            0.0
+        ));
+        assert!(!should_probe_audio_duration(
+            "/Users/demo/track.mp4",
+            Some(180.0),
+            0.0
+        ));
+        assert!(!should_probe_audio_duration(
+            "/Users/demo/track.mp4",
+            None,
+            180.0
+        ));
+    }
+
+    #[test]
+    fn atomic_decoder_status_handles_lock_free_transitions_and_errors() {
+        for state in [
+            PlaybackState::Stopped,
+            PlaybackState::Buffering,
+            PlaybackState::Playing,
+            PlaybackState::Paused,
+            PlaybackState::Ended,
+            PlaybackState::Error,
+        ] {
+            assert_eq!(PlaybackState::from_u8(state.as_u8()), state);
+        }
+
+        let st = AtomicDecoderStatus::new();
+        assert_eq!(st.snapshot(), (PlaybackState::Stopped, 0.0, None));
+
+        st.reset_status(PlaybackState::Buffering, 215.5);
+        assert_eq!(st.snapshot(), (PlaybackState::Buffering, 215.5, None));
+
+        assert!(!st.apply_playing_toggle(true));
+        assert_eq!(st.state(), PlaybackState::Playing);
+        assert!(!st.apply_playing_toggle(false));
+        assert_eq!(st.state(), PlaybackState::Paused);
+
+        st.set_state(PlaybackState::Ended);
+        assert!(st.apply_playing_toggle(true)); // signals replay from 0.0
+        st.transition_from_ended(PlaybackState::Playing);
+        assert_eq!(st.state(), PlaybackState::Playing);
+
+        st.set_error("stream disconnected".to_string());
+        assert_eq!(
+            st.snapshot(),
+            (
+                PlaybackState::Error,
+                215.5,
+                Some("stream disconnected".to_string())
+            )
+        );
+
+        st.reset_status(PlaybackState::Stopped, 0.0);
+        assert_eq!(st.snapshot(), (PlaybackState::Stopped, 0.0, None));
+    }
 }

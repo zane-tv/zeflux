@@ -1056,28 +1056,41 @@ fn render_cpu_fallback_bgra_into(
         0.48,
     );
     let min_dim = (width.min(height) as f32).max(1.0);
+    let inv_w = 1.0 / (width as f32).max(1.0);
+    let inv_h = 1.0 / (height as f32).max(1.0);
+    let inv_min_dim = 1.0 / min_dim;
+    let half_w = 0.5 * (width as f32);
+    let half_h = 0.5 * (height as f32);
     let t = u.time_sec;
+    let orb_r = 0.28 + u.sub_bass * 0.03 + u.beat_pulse * 0.015;
+    let inv_orb_r = 1.0 / orb_r;
+    let glow_gain = 0.35 + u.rms * 0.35;
+    let glow_atm = 0.35 + 0.45 * atm;
+    let lyrics_w = (0.16 + u.vocal * 0.14).clamp(0.0, 0.40);
 
+    let pixels = out.as_chunks_mut::<4>().0;
     for py in 0..h {
         // Flip Y to upward gallery coordinates
         let y_up = (h - 1 - py) as f32 + 0.5;
-        let ny = (y_up / height as f32) * 2.0 - 1.0;
-        let py_norm = (y_up - 0.5 * height as f32) / min_dim;
+        let ny = (y_up * inv_h) * 2.0 - 1.0;
+        let py_norm = (y_up - half_h) * inv_min_dim;
+        let row_pixels = &mut pixels[py * w..(py + 1) * w];
 
-        for px in 0..w {
+        for (px, dst) in row_pixels.iter_mut().enumerate() {
             let x_f = px as f32 + 0.5;
-            let nx = (x_f / width as f32) * 2.0 - 1.0;
-            let px_norm = (x_f - 0.5 * width as f32) / min_dim;
+            let nx = (x_f * inv_w) * 2.0 - 1.0;
+            let px_norm = (x_f - half_w) * inv_min_dim;
 
             let col = match mode {
                 VisualizerMode::Orb => {
                     let ox = px_norm;
                     let oy = py_norm - 0.055;
-                    let d = (ox * ox + oy * oy).sqrt();
-                    let r = 0.28 + u.sub_bass * 0.03 + u.beat_pulse * 0.015;
-                    let glow = (-d * d * 7.0).exp() * (0.35 + u.rms * 0.35);
-                    if d < r {
-                        let nz = (1.0 - (d / r).powi(2)).max(0.0).sqrt();
+                    let d2 = ox * ox + oy * oy;
+                    let d = d2.sqrt();
+                    let glow = (-d2 * 7.0).exp() * glow_gain;
+                    if d < orb_r {
+                        let dr = d * inv_orb_r;
+                        let nz = (1.0 - dr * dr).max(0.0).sqrt();
                         let fres = (1.0 - nz).powf(2.6);
                         let sw = 0.5 + 0.5 * (ox * 4.5 + oy * 3.5 + t * 0.9).sin();
                         let tint = if sw < 0.5 {
@@ -1086,30 +1099,30 @@ fn render_cpu_fallback_bgra_into(
                             lerp_rgb(c_c, c_b, (sw - 0.5) * 2.0)
                         };
                         let light_body = lerp_rgb([0.96, 0.97, 1.0], tint, 0.45 + 0.50 * fres);
+                        let dark_scale = 0.45 + 0.85 * fres;
                         let dark_body = [
-                            tint[0] * (0.45 + 0.85 * fres),
-                            tint[1] * (0.45 + 0.85 * fres),
-                            tint[2] * (0.45 + 0.85 * fres),
+                            tint[0] * dark_scale,
+                            tint[1] * dark_scale,
+                            tint[2] * dark_scale,
                         ];
                         lerp_rgb(light_body, dark_body, atm)
                     } else {
                         lerp_rgb(
                             bg,
                             lerp_rgb(c_a, c_b, 0.5 + 0.5 * oy.atan2(ox).sin()),
-                            glow * (0.35 + 0.45 * atm),
+                            glow * glow_atm,
                         )
                     }
                 }
                 VisualizerMode::Silk => {
                     let mut acc = bg;
                     let env = (1.0 - nx * nx).max(0.0);
+                    let amp = (0.10 + u.rms * 0.22) * env;
                     for s in 0..6 {
                         let fs = s as f32;
-                        let frac = fs / 5.0;
+                        let frac = fs * 0.2;
                         let y_curve = (frac - 0.5) * 0.34
-                            + (nx * (2.8 + fs * 0.55) + t * (0.7 + fs * 0.12) + fs).sin()
-                                * (0.10 + u.rms * 0.22)
-                                * env;
+                            + (nx * (2.8 + fs * 0.55) + t * (0.7 + fs * 0.12) + fs).sin() * amp;
                         let dist = (ny - y_curve).abs();
                         let line = (-dist * 65.0).exp() * env;
                         let sc = if frac < 0.5 {
@@ -1123,14 +1136,15 @@ fn render_cpu_fallback_bgra_into(
                 }
                 VisualizerMode::Aurora => {
                     let mut acc = bg;
+                    let amp = 0.12 + u.sub_bass * 0.08;
+                    let energy_gain = 0.55 + u.rms * 0.3;
                     for k in 0..3 {
                         let fk = k as f32;
                         let ridge = -0.15
                             + fk * 0.08
-                            + (nx * (1.8 + fk * 0.4) + t * 0.4 + fk).sin()
-                                * (0.12 + u.sub_bass * 0.08);
+                            + (nx * (1.8 + fk * 0.4) + t * 0.4 + fk).sin() * amp;
                         let dy = ny - ridge;
-                        let veil = (dy.min(0.0) * 14.0).exp() * (-dy.max(0.0) / 0.38).exp();
+                        let veil = (dy.min(0.0) * 14.0).exp() * (-dy.max(0.0) * (1.0 / 0.38)).exp();
                         let ray = 0.65 + 0.35 * (nx * 9.0 + fk * 2.1 - t).sin();
                         let frac = ((dy.max(0.0) * 1.4) + fk * 0.22).clamp(0.0, 1.0);
                         let tint = if frac < 0.5 {
@@ -1138,7 +1152,7 @@ fn render_cpu_fallback_bgra_into(
                         } else {
                             lerp_rgb(c_c, c_b, (frac - 0.5) * 2.0)
                         };
-                        acc = lerp_rgb(acc, tint, (veil * ray * (0.55 + u.rms * 0.3)).clamp(0.0, 0.8));
+                        acc = lerp_rgb(acc, tint, (veil * ray * energy_gain).clamp(0.0, 0.8));
                     }
                     acc
                 }
@@ -1150,16 +1164,16 @@ fn render_cpu_fallback_bgra_into(
                         c_a[1] * g1 * 0.5 + c_b[1] * g2 * 0.5,
                         c_a[2] * g1 * 0.5 + c_b[2] * g2 * 0.5,
                     ];
-                    let w = (0.16 + u.vocal * 0.14).clamp(0.0, 0.40);
-                    lerp_rgb(bg, aura, (g1 + g2).clamp(0.0, 1.0) * w)
+                    lerp_rgb(bg, aura, (g1 + g2).clamp(0.0, 1.0) * lyrics_w)
                 }
             };
 
-            let idx = (py * w + px) * 4;
-            out[idx] = (col[2].clamp(0.0, 1.0) * 255.0).round() as u8; // B
-            out[idx + 1] = (col[1].clamp(0.0, 1.0) * 255.0).round() as u8; // G
-            out[idx + 2] = (col[0].clamp(0.0, 1.0) * 255.0).round() as u8; // R
-            out[idx + 3] = 255; // A
+            *dst = [
+                (col[2].clamp(0.0, 1.0) * 255.0).round() as u8, // B
+                (col[1].clamp(0.0, 1.0) * 255.0).round() as u8, // G
+                (col[0].clamp(0.0, 1.0) * 255.0).round() as u8, // R
+                255,                                            // A
+            ];
         }
     }
 }

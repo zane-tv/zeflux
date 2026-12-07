@@ -77,12 +77,12 @@ mkdir -p "$TAR_DIR"
 cp "$BIN_PATH" "$TAR_DIR/$BIN_NAME"
 chmod 0755 "$TAR_DIR/$BIN_NAME"
 if [[ -n "$TOOLS_BIN_DIR" && -d "$TOOLS_BIN_DIR" ]]; then
+  rm -rf "$TAR_DIR/bin"
   mkdir -p "$TAR_DIR/bin"
+  cp -R "$TOOLS_BIN_DIR/." "$TAR_DIR/bin/"
   for tool in ffmpeg ffprobe yt-dlp; do
-    cp -f "$TOOLS_BIN_DIR/$tool" "$TAR_DIR/bin/$tool"
     chmod 0755 "$TAR_DIR/bin/$tool"
   done
-  cp -f "$TOOLS_BIN_DIR/FFMPEG-LICENSE.txt" "$TAR_DIR/bin/FFMPEG-LICENSE.txt"
   chmod 0644 "$TAR_DIR/bin/FFMPEG-LICENSE.txt"
 fi
 cp "$DESKTOP_FILE" "$TAR_DIR/zeflux.desktop"
@@ -105,13 +105,14 @@ install -m 0755 "$SCRIPT_DIR/zeflux" "$APP_LIB_DIR/zeflux"
 if [[ -d "$SCRIPT_DIR/bin" ]]; then
   rm -rf "$APP_LIB_DIR/bin"
   mkdir -p "$APP_LIB_DIR/bin"
+  cp -R "$SCRIPT_DIR/bin/." "$APP_LIB_DIR/bin/"
   for tool in ffmpeg ffprobe yt-dlp; do
-    if [[ -f "$SCRIPT_DIR/bin/$tool" ]]; then
-      install -m 0755 "$SCRIPT_DIR/bin/$tool" "$APP_LIB_DIR/bin/$tool"
+    if [[ -f "$APP_LIB_DIR/bin/$tool" ]]; then
+      chmod 0755 "$APP_LIB_DIR/bin/$tool"
     fi
   done
-  if [[ -f "$SCRIPT_DIR/bin/FFMPEG-LICENSE.txt" ]]; then
-    install -m 0644 "$SCRIPT_DIR/bin/FFMPEG-LICENSE.txt" "$APP_LIB_DIR/bin/FFMPEG-LICENSE.txt"
+  if [[ -f "$APP_LIB_DIR/bin/FFMPEG-LICENSE.txt" ]]; then
+    chmod 0644 "$APP_LIB_DIR/bin/FFMPEG-LICENSE.txt"
   fi
 fi
 ln -sfn "$APP_LIB_DIR/zeflux" "$PREFIX/bin/zeflux"
@@ -145,11 +146,13 @@ if command -v dpkg-deb >/dev/null 2>&1; then
 
   install -m 0755 "$BIN_PATH" "$DEB_ROOT/usr/lib/zeflux/zeflux"
   if [[ -n "$TOOLS_BIN_DIR" && -d "$TOOLS_BIN_DIR" ]]; then
+    rm -rf "$DEB_ROOT/usr/lib/zeflux/bin"
     mkdir -p "$DEB_ROOT/usr/lib/zeflux/bin"
+    cp -R "$TOOLS_BIN_DIR/." "$DEB_ROOT/usr/lib/zeflux/bin/"
     for tool in ffmpeg ffprobe yt-dlp; do
-      install -m 0755 "$TOOLS_BIN_DIR/$tool" "$DEB_ROOT/usr/lib/zeflux/bin/$tool"
+      chmod 0755 "$DEB_ROOT/usr/lib/zeflux/bin/$tool"
     done
-    install -m 0644 "$TOOLS_BIN_DIR/FFMPEG-LICENSE.txt" "$DEB_ROOT/usr/lib/zeflux/bin/FFMPEG-LICENSE.txt"
+    chmod 0644 "$DEB_ROOT/usr/lib/zeflux/bin/FFMPEG-LICENSE.txt"
     install -m 0644 "$TOOLS_BIN_DIR/FFMPEG-LICENSE.txt" "$DEB_ROOT/usr/share/doc/zeflux/FFMPEG-LICENSE.txt"
   fi
   ln -s ../lib/zeflux/zeflux "$DEB_ROOT/usr/bin/zeflux"

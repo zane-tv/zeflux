@@ -327,6 +327,18 @@ if command -v xattr >/dev/null 2>&1; then
   xattr -cr "$APP_BUNDLE" 2>/dev/null || true
 fi
 if [[ -d "$APP_BUNDLE/Contents/Resources/bin" ]]; then
+  # Sign all non-framework Mach-O dylibs/shared objects inside onedir _internal/ first
+  if [[ -d "$APP_BUNDLE/Contents/Resources/bin/_internal" ]]; then
+    while IFS= read -r -d '' bin_file; do
+      if file -b "$bin_file" | grep -q "Mach-O"; then
+        codesign --force --sign - "$bin_file"
+      fi
+    done < <(find "$APP_BUNDLE/Contents/Resources/bin/_internal" -path "*.framework" -prune -o -type f -print0)
+    # Sign any embedded *.framework bundles (e.g. Python.framework) cleanly as Apple frameworks
+    while IFS= read -r -d '' fw_dir; do
+      codesign --force --sign - "$fw_dir"
+    done < <(find "$APP_BUNDLE/Contents/Resources/bin/_internal" -maxdepth 2 -type d -name "*.framework" -print0)
+  fi
   for tool in ffmpeg ffprobe yt-dlp; do
     if [[ -f "$APP_BUNDLE/Contents/Resources/bin/$tool" ]]; then
       codesign --force --sign - "$APP_BUNDLE/Contents/Resources/bin/$tool"

@@ -1,5 +1,5 @@
 use crate::http::{
-    build_http_client, read_bounded_json, read_bounded_text, run_command_with_timeout,
+    read_bounded_json, read_bounded_text, run_command_with_timeout, shared_http_client,
     MAX_RESPONSE_BYTES, MAX_SUBPROCESS_STDERR_BYTES, MAX_SUBPROCESS_STDOUT_BYTES,
 };
 use crate::text::sanitize_display_text;
@@ -652,11 +652,15 @@ impl std::fmt::Debug for AuthManager {
 
 impl AuthManager {
     pub fn new(store: Arc<ZefluxStore>, keychain: KeychainStore) -> Self {
+        Self::with_http_client(store, keychain, shared_http_client())
+    }
+
+    /// Construct an `AuthManager` sharing a caller-provided pooled `reqwest::Client`.
+    pub fn with_http_client(store: Arc<ZefluxStore>, keychain: KeychainStore, http: Client) -> Self {
         let initial_incognito = store
             .load_app_settings()
             .map(|s| s.incognito_mode)
             .unwrap_or(false);
-        let http = build_http_client();
 
         Self {
             inner: Arc::new(AuthManagerInner {

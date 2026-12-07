@@ -91,7 +91,7 @@ pub struct CaptionTrack {
     pub is_auto: bool,
 }
 
-/// Fully resolved YouTube stream bundle produced by `yt-dlp`.
+/// Fully resolved YouTube stream bundle produced by InnerTube `/player` fast-path or `yt-dlp`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ResolvedMedia {
     pub item: MediaItem,
@@ -100,6 +100,7 @@ pub struct ResolvedMedia {
     pub chapters: Vec<Chapter>,
     pub loudness_db: Option<f32>,
     pub caption_tracks: Vec<CaptionTrack>,
+    pub available_qualities: Vec<u32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -617,6 +618,28 @@ pub fn parse_ytdlp_info_json_with_max_height(
         }
     }
 
+    let mut available_qualities: Vec<u32> = info
+        .formats
+        .iter()
+        .filter(|fmt| {
+            fmt.url.as_deref().is_some_and(|u| !u.is_empty())
+                && fmt.ext.as_deref() != Some("mhtml")
+                && is_codec_present(fmt.vcodec.as_deref())
+                && is_direct_http_protocol(
+                    fmt.protocol.as_deref(),
+                    fmt.url.as_deref().unwrap_or(""),
+                )
+        })
+        .filter_map(|fmt| fmt.height.filter(|&h| (144..=4320).contains(&h)))
+        .collect();
+    available_qualities.sort_unstable();
+    available_qualities.dedup();
+    if available_qualities.is_empty() {
+        if let Some(h) = video_stream.as_ref().and_then(|v| v.height).filter(|&h| h >= 144) {
+            available_qualities.push(h);
+        }
+    }
+
     Ok(ResolvedMedia {
         item,
         audio_stream,
@@ -624,6 +647,7 @@ pub fn parse_ytdlp_info_json_with_max_height(
         chapters,
         loudness_db: None,
         caption_tracks,
+        available_qualities,
     })
 }
 

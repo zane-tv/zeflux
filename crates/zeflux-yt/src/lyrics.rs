@@ -1,4 +1,4 @@
-use crate::http::{build_http_client, read_bounded_json, read_bounded_text, MAX_RESPONSE_BYTES};
+use crate::http::{read_bounded_json, read_bounded_text, shared_http_client, MAX_RESPONSE_BYTES};
 use crate::text::sanitize_display_text;
 use crate::ytdlp::CaptionTrack;
 use reqwest::Client;
@@ -290,7 +290,7 @@ impl Default for LyricsClient {
 impl LyricsClient {
     pub fn new() -> Self {
         Self {
-            http: build_http_client(),
+            http: shared_http_client(),
         }
     }
 

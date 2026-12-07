@@ -25,7 +25,7 @@ use crate::waveform::{
 };
 use gpui::RenderImage;
 use image::{Frame, RgbaImage};
-use parking_lot::{Mutex, RwLock};
+use parking_lot::{Condvar, Mutex, RwLock};
 use smallvec::smallvec;
 use std::io::{BufRead, BufReader, Read};
 use std::process::{Child, Command, Stdio};
@@ -97,40 +97,68 @@ impl VideoFrame {
 }
 
 /// Strictly bounded triple-buffered slot (max 3 `Arc<VideoFrame>`s ever resident in RAM).
+///
+/// Designed for ultra-short write lock hold times (~15ns pointer swap):
+/// `VideoFrame::from_bgra` + `Arc::new` happen BEFORE acquiring the write lock, and any evicted
+/// `Arc<VideoFrame>` (up to 3.69 MB each) is returned so the caller drops it AFTER releasing the lock.
 #[derive(Default)]
 struct TripleBufferSlot {
     slots: [Option<Arc<VideoFrame>>; 3],
     write_cursor: usize,
     latest_idx: Option<usize>,
-    generation: u64,
 }
 
 impl TripleBufferSlot {
-    fn publish(&mut self, width: u32, height: u32, pts_sec: f64, bgra: Vec<u8>) -> bool {
-        self.generation = self.generation.wrapping_add(1);
-        let Some(frame) = VideoFrame::from_bgra(width, height, pts_sec, self.generation, bgra) else {
-            return false;
-        };
+    /// Swap in a pre-built `Arc<VideoFrame>` and return the displaced slot (if any)
+    /// so its multi-megabyte pixel buffer is deallocated outside the `RwLock` write guard.
+    fn publish_frame(&mut self, frame: Arc<VideoFrame>) -> Option<Arc<VideoFrame>> {
         let idx = self.write_cursor;
-        self.slots[idx] = Some(Arc::new(frame));
+        let evicted = self.slots[idx].replace(frame);
         self.latest_idx = Some(idx);
         self.write_cursor = (idx + 1) % 3;
-        true
+        evicted
     }
 
     fn latest(&self) -> Option<Arc<VideoFrame>> {
         self.latest_idx.and_then(|i| self.slots[i].clone())
     }
 
-    fn clear(&mut self) {
-        self.slots = [None, None, None];
+    /// Move all resident slots out so callers can drop up to ~11 MB of buffers outside the write lock.
+    fn take_all(&mut self) -> [Option<Arc<VideoFrame>>; 3] {
         self.latest_idx = None;
+        self.write_cursor = 0;
+        std::mem::take(&mut self.slots)
     }
 
     #[cfg(test)]
     fn resident_count(&self) -> usize {
         self.slots.iter().filter(|s| s.is_some()).count()
     }
+}
+
+/// Publish a pre-built frame with a ~15ns write-lock hold time, dropping any evicted frame outside the lock.
+fn publish_triple_buf(
+    triple_buf: &RwLock<TripleBufferSlot>,
+    has_frame: &AtomicBool,
+    frame: Arc<VideoFrame>,
+) {
+    let evicted = {
+        let mut guard = triple_buf.write();
+        let old = guard.publish_frame(frame);
+        has_frame.store(true, Ordering::Release);
+        old
+    };
+    drop(evicted);
+}
+
+/// Clear all triple-buffered video frames while dropping pixel buffers outside the write lock.
+fn clear_triple_buf(triple_buf: &RwLock<TripleBufferSlot>, has_frame: &AtomicBool) {
+    let evicted = {
+        let mut guard = triple_buf.write();
+        has_frame.store(false, Ordering::Release);
+        guard.take_all()
+    };
+    drop(evicted);
 }
 
 /// Lock-free atomic RGB aura color updated with 220ms temporal EMA.
@@ -515,6 +543,13 @@ pub(crate) fn build_video_ffmpeg_args(
             "15000000".to_string(),
             "-user_agent".to_string(),
             HTTP_USER_AGENT.to_string(),
+            // Fast first-frame probing (preserves H.264/HEVC SPS/PPS detection while avoiding multi-MB startup buffering)
+            "-probesize".to_string(),
+            "131072".to_string(),
+            "-analyzeduration".to_string(),
+            "250000".to_string(),
+            "-fflags".to_string(),
+            "nobuffer".to_string(),
         ]);
     }
 
@@ -562,8 +597,9 @@ fn spawn_video_ffmpeg(
 /// instant zero-stale `prepare_switch()`, and 5-second grace-window hard teardown on Video -> Audio Morph.
 pub struct VideoController {
     triple_buf: Arc<RwLock<TripleBufferSlot>>,
+    has_frame: Arc<AtomicBool>,
     aura_rgb: Arc<AtomicAuraRgb>,
-    target: Arc<Mutex<VideoTargetSpec>>,
+    target: Arc<(Mutex<VideoTargetSpec>, Condvar)>,
     command_seq: Arc<AtomicU64>,
     active_child: Arc<Mutex<Option<Child>>>,
     video_active: Arc<AtomicBool>,
@@ -574,20 +610,25 @@ pub struct VideoController {
 impl VideoController {
     pub fn spawn(audio_state: Arc<AudioSharedState>) -> Self {
         let triple_buf = Arc::new(RwLock::new(TripleBufferSlot::default()));
+        let has_frame = Arc::new(AtomicBool::new(false));
         let aura_rgb = Arc::new(AtomicAuraRgb::new());
-        let target = Arc::new(Mutex::new(VideoTargetSpec {
-            url: None,
-            mode: PlaybackMode::AudioStudio,
-            seek_sec: 0.0,
-            speed: 1.0,
-            command_seq: 0,
-        }));
+        let target = Arc::new((
+            Mutex::new(VideoTargetSpec {
+                url: None,
+                mode: PlaybackMode::AudioStudio,
+                seek_sec: 0.0,
+                speed: 1.0,
+                command_seq: 0,
+            }),
+            Condvar::new(),
+        ));
         let command_seq = Arc::new(AtomicU64::new(0));
         let active_child = Arc::new(Mutex::new(None));
         let video_active = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::new(AtomicBool::new(false));
 
         let tb_ref = Arc::clone(&triple_buf);
+        let has_frame_ref = Arc::clone(&has_frame);
         let aura_ref = Arc::clone(&aura_rgb);
         let target_ref = Arc::clone(&target);
         let seq_ref = Arc::clone(&command_seq);
@@ -601,6 +642,7 @@ impl VideoController {
                 run_video_supervisor(
                     audio_state,
                     tb_ref,
+                    has_frame_ref,
                     aura_ref,
                     target_ref,
                     seq_ref,
@@ -617,6 +659,7 @@ impl VideoController {
 
         Self {
             triple_buf,
+            has_frame,
             aura_rgb,
             target,
             command_seq,
@@ -637,20 +680,23 @@ impl VideoController {
     /// ZERO stale frames ever linger during track switch or stream resolution.
     pub fn prepare_switch(&self) {
         {
-            let mut t = self.target.lock();
+            let (lock, cvar) = &*self.target;
+            let mut t = lock.lock();
             t.url = None;
             t.seek_sec = 0.0;
             t.command_seq = self.command_seq.fetch_add(1, Ordering::AcqRel) + 1;
+            cvar.notify_all();
         }
         self.kill_active_child_now();
-        self.triple_buf.write().clear();
+        clear_triple_buf(&self.triple_buf, &self.has_frame);
         self.video_active.store(false, Ordering::Release);
     }
 
     /// Update active video URL, mode, speed, and explicit seek timestamp.
     pub fn set_source(&self, url: Option<String>, mode: PlaybackMode, seek_sec: f64, speed: f32) {
         {
-            let mut t = self.target.lock();
+            let (lock, cvar) = &*self.target;
+            let mut t = lock.lock();
             t.url = url;
             t.mode = mode;
             t.seek_sec = seek_sec.max(0.0);
@@ -660,9 +706,10 @@ impl VideoController {
                 1.0
             };
             t.command_seq = self.command_seq.fetch_add(1, Ordering::AcqRel) + 1;
+            cvar.notify_all();
         }
         self.kill_active_child_now();
-        self.triple_buf.write().clear();
+        clear_triple_buf(&self.triple_buf, &self.has_frame);
     }
 
     /// Update video playback speed (`0.5..=2.0`) and seamlessly re-anchor at `current_audio_sec`
@@ -674,11 +721,13 @@ impl VideoController {
             1.0
         };
         let needs_restart = {
-            let mut t = self.target.lock();
+            let (lock, cvar) = &*self.target;
+            let mut t = lock.lock();
             t.speed = clamped;
             if t.url.is_some() && t.mode == PlaybackMode::CinemaVideo {
                 t.seek_sec = current_audio_sec.max(0.0);
                 t.command_seq = self.command_seq.fetch_add(1, Ordering::AcqRel) + 1;
+                cvar.notify_all();
                 true
             } else {
                 false
@@ -686,31 +735,35 @@ impl VideoController {
         };
         if needs_restart {
             self.kill_active_child_now();
-            self.triple_buf.write().clear();
+            clear_triple_buf(&self.triple_buf, &self.has_frame);
         }
     }
 
     /// Switch mode (`CinemaVideo` <-> `AudioStudio`) without disturbing audio playback.
     pub fn set_mode(&self, mode: PlaybackMode, current_audio_sec: f64) {
-        let mut t = self.target.lock();
+        let (lock, cvar) = &*self.target;
+        let mut t = lock.lock();
         if t.mode == mode {
             return;
         }
         t.mode = mode;
         t.seek_sec = current_audio_sec.max(0.0);
         t.command_seq = self.command_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        cvar.notify_all();
         // Intentionally keep warm child alive for 5s grace window when CinemaVideo -> AudioStudio
     }
 
     /// Reposition active video stream after a seek and immediately drop stale old-position frames.
     pub fn seek(&self, sec: f64) {
         {
-            let mut t = self.target.lock();
+            let (lock, cvar) = &*self.target;
+            let mut t = lock.lock();
             t.seek_sec = sec.max(0.0);
             t.command_seq = self.command_seq.fetch_add(1, Ordering::AcqRel) + 1;
+            cvar.notify_all();
         }
         self.kill_active_child_now();
-        self.triple_buf.write().clear();
+        clear_triple_buf(&self.triple_buf, &self.has_frame);
     }
 
     /// Stop video decoding immediately and release all frame memory.
@@ -718,7 +771,12 @@ impl VideoController {
         self.prepare_switch();
     }
 
+    /// Fetch the latest decoded frame (100% lock-free `None` fast-path when no video frame is resident,
+    /// and ~15ns read lock when active since construction & deallocation happen outside the write lock).
     pub fn latest_frame(&self) -> Option<Arc<VideoFrame>> {
+        if !self.has_frame.load(Ordering::Acquire) {
+            return None;
+        }
         self.triple_buf.read().latest()
     }
 
@@ -734,13 +792,18 @@ impl VideoController {
     /// and release all buffered BGRA video frames (idempotent).
     pub fn shutdown(&self) {
         self.stop_flag.store(true, Ordering::Release);
-        self.command_seq.fetch_add(1, Ordering::AcqRel);
+        {
+            let (lock, cvar) = &*self.target;
+            let mut t = lock.lock();
+            t.command_seq = self.command_seq.fetch_add(1, Ordering::AcqRel) + 1;
+            cvar.notify_all();
+        }
         self.kill_active_child_now();
         if let Some(h) = self.handle.lock().take() {
             let _ = h.join();
         }
         reap_shared_child(&self.active_child);
-        self.triple_buf.write().clear();
+        clear_triple_buf(&self.triple_buf, &self.has_frame);
         self.video_active.store(false, Ordering::Release);
     }
 }
@@ -907,8 +970,9 @@ fn launch_video_process(
 fn run_video_supervisor(
     audio_state: Arc<AudioSharedState>,
     triple_buf: Arc<RwLock<TripleBufferSlot>>,
+    has_frame: Arc<AtomicBool>,
     aura_rgb: Arc<AtomicAuraRgb>,
-    target: Arc<Mutex<VideoTargetSpec>>,
+    target: Arc<(Mutex<VideoTargetSpec>, Condvar)>,
     command_seq: Arc<AtomicU64>,
     active_child: Arc<Mutex<Option<Child>>>,
     video_active: Arc<AtomicBool>,
@@ -916,15 +980,18 @@ fn run_video_supervisor(
 ) {
     let mut active: Option<ActiveVideoProcess> = None;
     let mut last_seen_seq = u64::MAX;
+    let mut next_generation = 0u64;
     let mut aura_state = aura_rgb.load();
-    // Reusable scratch buffer eliminates 3.5 MB/frame heap churn when A/V sync drops behind frames!
+    // Reusable scratch buffer eliminates 3.69 MB/frame heap churn when A/V sync drops behind frames
+    // or reads are interrupted; released immediately on teardown so AudioStudio retains 0 scratch RAM.
     let mut reusable_buf: Vec<u8> = Vec::new();
 
     while !stop_flag.load(Ordering::Acquire) {
         let cur_seq = command_seq.load(Ordering::Acquire);
         let spec = if cur_seq != last_seen_seq {
-            last_seen_seq = cur_seq;
-            Some(target.lock().clone())
+            let guard = target.0.lock();
+            last_seen_seq = guard.command_seq;
+            Some(guard.clone())
         } else {
             None
         };
@@ -933,8 +1000,9 @@ fn run_video_supervisor(
             match (&spec.url, spec.mode) {
                 (None, _) => {
                     active = None;
+                    reusable_buf = Vec::new();
                     reap_shared_child(&active_child);
-                    triple_buf.write().clear();
+                    clear_triple_buf(&triple_buf, &has_frame);
                     video_active.store(false, Ordering::Release);
                 }
                 (Some(_url), PlaybackMode::AudioStudio) => {
@@ -965,7 +1033,7 @@ fn run_video_supervisor(
                         }
                     } else {
                         reap_shared_child(&active_child);
-                        triple_buf.write().clear();
+                        clear_triple_buf(&triple_buf, &has_frame);
 
                         let meta = resolve_video_meta(url);
                         // Sample live audio clock AFTER metadata prep so initial lag is minimized
@@ -998,6 +1066,9 @@ fn run_video_supervisor(
                                 None
                             }
                         });
+                        if active.is_none() {
+                            reusable_buf = Vec::new();
+                        }
                         video_active.store(active.is_some(), Ordering::Release);
                     }
                 }
@@ -1013,29 +1084,53 @@ fn run_video_supervisor(
         if grace_expired {
             info!("5s AudioStudio morph grace window elapsed: hard-killing video ffmpeg & dropping frame buffers");
             active = None;
+            reusable_buf = Vec::new();
             reap_shared_child(&active_child);
-            triple_buf.write().clear();
+            clear_triple_buf(&triple_buf, &has_frame);
             video_active.store(false, Ordering::Release);
             continue;
         }
 
         let Some(proc) = active.as_mut() else {
-            thread::sleep(Duration::from_millis(16));
+            // Park at 0% CPU until a new video command or shutdown arrives (sub-0.05ms wakeup).
+            let (lock, cvar) = &*target;
+            let mut guard = lock.lock();
+            while !stop_flag.load(Ordering::Acquire) && guard.command_seq == last_seen_seq {
+                cvar.wait(&mut guard);
+            }
             continue;
         };
 
-        // If in grace window or paused (after first frame is shown), sleep quietly
-        if proc.grace_started.is_some()
-            || (!audio_state.is_playing.load(Ordering::Relaxed) && proc.frames_read > 0)
-        {
-            thread::sleep(Duration::from_millis(16));
+        // In 5s AudioStudio grace window: sleep via Condvar until mode-switch-back, new command, or exact grace expiry.
+        if let Some(since) = proc.grace_started {
+            let rem = VIDEO_MORPH_GRACE_WINDOW.saturating_sub(since.elapsed());
+            if !rem.is_zero() {
+                let (lock, cvar) = &*target;
+                let mut guard = lock.lock();
+                if !stop_flag.load(Ordering::Acquire) && guard.command_seq == last_seen_seq {
+                    cvar.wait_for(&mut guard, rem);
+                }
+            }
             continue;
         }
 
-        // Read exactly one BGRA frame from ffmpeg stdout into reusable scratch buffer
+        // If paused (after first frame is shown), wait quietly with instant wakeup on seek/stop/switch.
+        if !audio_state.is_playing.load(Ordering::Relaxed) && proc.frames_read > 0 {
+            let (lock, cvar) = &*target;
+            let mut guard = lock.lock();
+            if !stop_flag.load(Ordering::Acquire) && guard.command_seq == last_seen_seq {
+                cvar.wait_for(&mut guard, Duration::from_millis(16));
+            }
+            continue;
+        }
+
+        // Read exactly one BGRA frame from ffmpeg stdout into scratch buffer.
+        // Uses `vec![0u8; frame_bytes]` (`alloc_zeroed`/VM zero-pages on macOS) when freshly needed
+        // to avoid touching pages twice via memset, while reusing existing `reusable_buf` with 0 allocs
+        // across A/V sync frame drops or interrupted reads.
         let frame_bytes = (proc.meta.out_width as usize) * (proc.meta.out_height as usize) * 4;
         if reusable_buf.len() != frame_bytes {
-            reusable_buf.resize(frame_bytes, 0);
+            reusable_buf = vec![0u8; frame_bytes];
         }
         if read_exact_interruptible(
             &mut proc.stdout,
@@ -1103,14 +1198,19 @@ fn run_video_supervisor(
             aura_state = ema_smooth_aura(aura_state, raw_aura, dt);
             aura_rgb.store(aura_state);
 
-            // Transfer frame ownership zero-copy into strictly bounded triple-buffered slot
+            // Build `VideoFrame` + `Arc` OUTSIDE the write lock; swap pointer in ~15ns and drop evicted frame outside the lock.
+            // Note: `gpui::RenderImage` keeps its `SmallVec<[Frame; 1]>` private (no `into_inner`), so pixel ownership moves in cleanly.
             let published_buf = std::mem::take(&mut reusable_buf);
-            triple_buf.write().publish(
+            next_generation = next_generation.wrapping_add(1);
+            if let Some(frame) = VideoFrame::from_bgra(
                 proc.meta.out_width,
                 proc.meta.out_height,
                 pts_sec,
+                next_generation,
                 published_buf,
-            );
+            ) {
+                publish_triple_buf(&triple_buf, &has_frame, Arc::new(frame));
+            }
         } else if command_seq.load(Ordering::Acquire) == last_seen_seq
             && !stop_flag.load(Ordering::Acquire)
         {
@@ -1143,10 +1243,14 @@ fn run_video_supervisor(
                     &command_seq,
                     &active_child,
                 );
+                if active.is_none() {
+                    reusable_buf = Vec::new();
+                }
                 video_active.store(active.is_some(), Ordering::Release);
             } else {
-                // Natural EOF on video stream
+                // Natural EOF on video stream — release scratch buffer immediately
                 active = None;
+                reusable_buf = Vec::new();
                 reap_shared_child(&active_child);
                 video_active.store(false, Ordering::Release);
             }
@@ -1154,8 +1258,9 @@ fn run_video_supervisor(
     }
 
     drop(active);
+    drop(reusable_buf);
     reap_shared_child(&active_child);
-    triple_buf.write().clear();
+    clear_triple_buf(&triple_buf, &has_frame);
     video_active.store(false, Ordering::Release);
 }
 
@@ -1255,18 +1360,71 @@ mod tests {
     }
 
     #[test]
-    fn triple_buffer_bounds_resident_frames_and_clears_on_teardown() {
-        let mut tb = TripleBufferSlot::default();
-        for i in 0..10 {
-            let pixels = vec![128u8; 16 * 16 * 4];
-            assert!(tb.publish(16, 16, i as f64 * 0.033, pixels));
-            assert!(tb.resident_count() <= 3);
-        }
-        assert_eq!(tb.resident_count(), 3);
-        assert_eq!(tb.latest().unwrap().generation, 10);
+    fn triple_buffer_bounds_resident_frames_and_evicts_outside_lock() {
+        let tb = RwLock::new(TripleBufferSlot::default());
+        let has_frame = AtomicBool::new(false);
 
-        tb.clear();
-        assert_eq!(tb.resident_count(), 0);
-        assert!(tb.latest().is_none());
+        for i in 1..=10u64 {
+            let pixels = vec![128u8; 16 * 16 * 4];
+            let frame = Arc::new(
+                VideoFrame::from_bgra(16, 16, i as f64 * 0.033, i, pixels)
+                    .expect("valid 16x16 BGRA frame"),
+            );
+            let evicted = tb.write().publish_frame(frame);
+            if i <= 3 {
+                assert!(evicted.is_none(), "first 3 slots should fill without eviction");
+            } else {
+                let old = evicted.expect("slot wraparound should return displaced frame for off-lock drop");
+                assert_eq!(old.generation, i - 3);
+            }
+            has_frame.store(true, Ordering::Release);
+            assert!(tb.read().resident_count() <= 3);
+        }
+
+        assert!(has_frame.load(Ordering::Acquire));
+        assert_eq!(tb.read().resident_count(), 3);
+        assert_eq!(tb.read().latest().unwrap().generation, 10);
+
+        clear_triple_buf(&tb, &has_frame);
+        assert!(!has_frame.load(Ordering::Acquire));
+        assert_eq!(tb.read().resident_count(), 0);
+        assert!(tb.read().latest().is_none());
+    }
+
+    #[test]
+    fn video_low_latency_flags_apply_only_to_remote_http_urls_before_input() {
+        let meta = ProbedVideoMeta {
+            out_width: 1280,
+            out_height: 720,
+            fps: 30.0,
+            exact_scale_filter: false,
+            force_fps_filter: true,
+            use_videotoolbox: true,
+        };
+
+        let remote_args = build_video_ffmpeg_args(
+            "https://rr1.googlevideo.com/videoplayback?itag=137",
+            0.0,
+            &meta,
+            1.0,
+            true,
+        );
+        let input_idx = remote_args
+            .iter()
+            .position(|a| a == "-i")
+            .expect("missing -i");
+        let before_input = &remote_args[..input_idx];
+        assert!(before_input.windows(2).any(|w| w == ["-probesize", "131072"]));
+        assert!(before_input
+            .windows(2)
+            .any(|w| w == ["-analyzeduration", "250000"]));
+        assert!(before_input.windows(2).any(|w| w == ["-fflags", "nobuffer"]));
+
+        for local in ["/Users/demo/video.mp4", r"C:\Users\demo\video.mp4"] {
+            let local_args = build_video_ffmpeg_args(local, 0.0, &meta, 1.0, true);
+            assert!(!local_args.iter().any(|a| a == "-probesize"));
+            assert!(!local_args.iter().any(|a| a == "-analyzeduration"));
+            assert!(!local_args.iter().any(|a| a == "-fflags"));
+        }
     }
 }

@@ -12,7 +12,7 @@ use ringbuf::HeapCons;
 use rustfft::num_complex::Complex;
 use rustfft::{Fft, FftPlanner};
 use std::f32::consts::{PI, TAU};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -388,10 +388,45 @@ impl FftAnalyzer {
     }
 }
 
+/// Contention-free 2-slot double-buffered `AudioMetrics` publisher.
+///
+/// The single background `zeflux-fft-worker` always writes into the inactive back slot
+/// (`1 - active`) and atomically flips `active`, while 120Hz UI readers read the active
+/// front slot — eliminating reader/writer lock contention with zero `unsafe`.
+struct DoubleBufferedMetrics {
+    slots: [RwLock<AudioMetrics>; 2],
+    active: AtomicUsize,
+}
+
+impl DoubleBufferedMetrics {
+    fn new() -> Self {
+        Self {
+            slots: [
+                RwLock::new(AudioMetrics::default()),
+                RwLock::new(AudioMetrics::default()),
+            ],
+            active: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    fn publish(&self, metrics: AudioMetrics) {
+        let back = self.active.load(Ordering::Relaxed) ^ 1;
+        *self.slots[back].write() = metrics;
+        self.active.store(back, Ordering::Release);
+    }
+
+    #[inline]
+    fn load(&self) -> AudioMetrics {
+        let front = self.active.load(Ordering::Acquire);
+        *self.slots[front].read()
+    }
+}
+
 /// Dedicated lightweight background worker reading lock-free SPSC PCM taps
 /// (playback tap or live mic tap) and publishing fresh `AudioMetrics` at `<8ms` latency.
 pub struct FftWorker {
-    shared_metrics: Arc<RwLock<AudioMetrics>>,
+    shared_metrics: Arc<DoubleBufferedMetrics>,
     stop_flag: Arc<AtomicBool>,
     handle: parking_lot::Mutex<Option<JoinHandle<()>>>,
 }
@@ -405,7 +440,7 @@ impl FftWorker {
         mic_active: Arc<AtomicBool>,
         fft_reset_epoch: Arc<AtomicU64>,
     ) -> Self {
-        let shared_metrics = Arc::new(RwLock::new(AudioMetrics::default()));
+        let shared_metrics = Arc::new(DoubleBufferedMetrics::new());
         let metrics_writer = Arc::clone(&shared_metrics);
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_reader = Arc::clone(&stop_flag);
@@ -430,11 +465,12 @@ impl FftWorker {
                         observed_reset_epoch = cur_reset;
                         while playback_tap.pop_slice(&mut scratch) > 0 {}
                         analyzer.reset();
-                        *metrics_writer.write() = analyzer.metrics();
+                        metrics_writer.publish(analyzer.metrics());
                     }
 
                     let use_mic = mic_active.load(Ordering::Relaxed);
                     let mut got_samples = false;
+                    let mut updated = false;
 
                     if use_mic {
                         // Drain playback tap silently so it never stalls/accumulates while mic is active
@@ -446,7 +482,7 @@ impl FftWorker {
                             }
                             got_samples = true;
                             if analyzer.push_samples(&scratch[..n]) {
-                                *metrics_writer.write() = analyzer.metrics();
+                                updated = true;
                             }
                         }
                     } else {
@@ -459,9 +495,13 @@ impl FftWorker {
                             }
                             got_samples = true;
                             if analyzer.push_samples(&scratch[..n]) {
-                                *metrics_writer.write() = analyzer.metrics();
+                                updated = true;
                             }
                         }
+                    }
+
+                    if updated {
+                        metrics_writer.publish(analyzer.metrics());
                     }
 
                     let playing_now = is_playing.load(Ordering::Relaxed) || use_mic;
@@ -471,11 +511,13 @@ impl FftWorker {
                         || last_active_audio.elapsed() > Duration::from_millis(250)
                     {
                         let idle = analyzer.step_idle(dt.max(0.004));
-                        *metrics_writer.write() = idle;
+                        metrics_writer.publish(idle);
                     }
 
-                    // 3 ms poll cadence keeps audio-to-metrics latency well under 8 ms with <0.3% CPU
-                    thread::sleep(Duration::from_millis(3));
+                    // 3 ms active cadence keeps audio-to-metrics latency <8 ms; relax to 16 ms (~60 Hz)
+                    // when paused/stopped to cut idle CPU wakeups by >5x while keeping breathing smooth.
+                    let sleep_ms = if playing_now || got_samples { 3 } else { 16 };
+                    thread::sleep(Duration::from_millis(sleep_ms));
                 }
             })
             .map_err(|e| {
@@ -491,8 +533,9 @@ impl FftWorker {
         }
     }
 
+    #[inline]
     pub fn latest_metrics(&self) -> AudioMetrics {
-        *self.shared_metrics.read()
+        self.shared_metrics.load()
     }
 
     /// Gracefully stop the background FFT analysis thread (idempotent).
@@ -607,6 +650,26 @@ mod tests {
             for b in m.bands {
                 assert!((0.0..=1.0).contains(&b));
             }
+        }
+    }
+
+    #[test]
+    fn double_buffered_metrics_publishes_and_reads_latest_cleanly() {
+        let db = DoubleBufferedMetrics::new();
+        assert_eq!(db.load().rms, 0.0);
+
+        for step in 1..=20 {
+            let mut m = AudioMetrics::default();
+            let v = step as f32 * 0.04;
+            m.rms = v;
+            m.sub_bass = v * 0.5;
+            m.bands.fill(v);
+            db.publish(m);
+
+            let read = db.load();
+            assert!((read.rms - v).abs() < 1e-6);
+            assert!((read.sub_bass - v * 0.5).abs() < 1e-6);
+            assert!((read.bands[63] - v).abs() < 1e-6);
         }
     }
 }

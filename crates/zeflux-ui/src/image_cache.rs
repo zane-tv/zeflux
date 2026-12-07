@@ -4,11 +4,19 @@ use parking_lot::RwLock;
 use reqwest::Client;
 use smallvec::smallvec;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::runtime::Handle;
 use tokio::sync::Notify;
+use zeflux_core::{default_app_data_dir, ensure_private_dir, Sha256Hasher};
+
+/// Hard SSD thumbnail cache caps (#348): `<= 48 MiB` and `<= 400` files under `<app_data>/cache/thumbs/`.
+const MAX_DISK_THUMB_BYTES: u64 = 48 * 1024 * 1024;
+const MAX_DISK_THUMB_FILES: usize = 400;
+const MAX_SINGLE_DISK_THUMB_BYTES: usize = 4 * 1024 * 1024;
+const DISK_PRUNE_WRITE_CADENCE: u64 = 32;
 
 /// Generous soft LRU cap for downscaled 16:9 cards (`640×360`), paired with the hard
 /// `ACTIVE_FRAME_PROTECT_EPOCHS` invariant so visible scroll feeds NEVER thrash or flicker (#182).
@@ -232,6 +240,92 @@ impl CacheInner {
     }
 }
 
+/// Deterministic collision-resistant filename (`<24-hex>.img`) using pure-Rust SHA-256 (#348).
+pub fn disk_cache_filename(norm_url: &str) -> String {
+    let mut h = Sha256Hasher::new();
+    h.update(norm_url.as_bytes());
+    let hex = h.finalize_hex();
+    let prefix: String = hex.chars().take(24).collect();
+    format!("{prefix}.img")
+}
+
+fn read_disk_cached_bytes(dir: &Path, norm_url: &str) -> Option<Vec<u8>> {
+    let path = dir.join(disk_cache_filename(norm_url));
+    let meta = std::fs::metadata(&path).ok()?;
+    let len = meta.len();
+    if len == 0 || len > MAX_SINGLE_DISK_THUMB_BYTES as u64 {
+        return None;
+    }
+    std::fs::read(&path).ok()
+}
+
+fn write_disk_cached_bytes(dir: &Path, norm_url: &str, bytes: &[u8]) {
+    if bytes.is_empty() || bytes.len() > MAX_SINGLE_DISK_THUMB_BYTES {
+        return;
+    }
+    if ensure_private_dir(dir).is_err() {
+        return;
+    }
+    let name = disk_cache_filename(norm_url);
+    let final_path = dir.join(&name);
+    let tmp_path = dir.join(format!("{name}.tmp.{}", std::process::id()));
+    if std::fs::write(&tmp_path, bytes).is_ok() {
+        if std::fs::rename(&tmp_path, &final_path).is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
+        }
+    } else {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+}
+
+fn prune_disk_thumb_cache(dir: &Path, max_files: usize, max_bytes: u64) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
+    let mut total_bytes = 0u64;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("img") {
+            continue;
+        }
+        if let Ok(meta) = entry.metadata() {
+            if meta.is_file() {
+                let len = meta.len();
+                let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+                total_bytes = total_bytes.saturating_add(len);
+                files.push((path, len, mtime));
+            }
+        }
+    }
+    if files.len() <= max_files && total_bytes <= max_bytes {
+        return;
+    }
+    files.sort_by_key(|(_, _, mtime)| *mtime);
+    let mut remaining_files = files.len();
+    for (path, len, _) in files {
+        if remaining_files <= max_files && total_bytes <= max_bytes {
+            break;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            remaining_files = remaining_files.saturating_sub(1);
+            total_bytes = total_bytes.saturating_sub(len);
+        }
+    }
+}
+
+fn clear_disk_thumb_dir(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 /// Normalize protocol-relative (`//yt3.ggpht.com/...`) or `http://` image URLs to `https://`.
 fn normalize_url(url: &str) -> String {
     let trimmed = url.trim();
@@ -252,6 +346,8 @@ fn normalize_url(url: &str) -> String {
 pub struct ThumbnailCache {
     http: Client,
     runtime: Option<Handle>,
+    disk_cache_dir: Option<PathBuf>,
+    disk_write_counter: AtomicU64,
     inner: RwLock<CacheInner>,
     render_epoch: AtomicU64,
     ready_epoch: AtomicU64,
@@ -260,24 +356,32 @@ pub struct ThumbnailCache {
 
 impl ThumbnailCache {
     pub fn new() -> Arc<Self> {
-        Self::build(None)
+        Self::build(None, None)
     }
 
     pub fn with_runtime(runtime: Handle) -> Arc<Self> {
-        Self::build(Some(runtime))
+        let dir = default_app_data_dir()
+            .ok()
+            .map(|d| d.join("cache").join("thumbs"));
+        Self::build(Some(runtime), dir)
     }
 
-    fn build(runtime: Option<Handle>) -> Arc<Self> {
+    fn build(runtime: Option<Handle>, disk_cache_dir: Option<PathBuf>) -> Arc<Self> {
         let http = Client::builder()
             .user_agent(
                 "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
             )
+            .tcp_nodelay(true)
+            .pool_max_idle_per_host(8)
+            .pool_idle_timeout(Duration::from_secs(90))
             .timeout(Duration::from_secs(10))
             .build()
             .unwrap_or_else(|_| Client::new());
         Arc::new(Self {
             http,
             runtime,
+            disk_cache_dir,
+            disk_write_counter: AtomicU64::new(0),
             inner: RwLock::new(CacheInner {
                 entries: HashMap::new(),
                 order: VecDeque::new(),
@@ -388,6 +492,51 @@ impl ThumbnailCache {
         hero_crop_order.clear();
         pinned.clear();
         avatar_order.clear();
+        drop(guard);
+        if let (Some(rt), Some(dir)) = (self.runtime.as_ref(), self.disk_cache_dir.clone()) {
+            rt.spawn_blocking(move || {
+                clear_disk_thumb_dir(&dir);
+            });
+        }
+    }
+
+    /// Fetch raw image bytes checking bounded SSD disk cache first (`<1 ms` warm hit), falling
+    /// back to the shared HTTP/2 connection pool and persisting asynchronously on miss (#348).
+    async fn load_raw_bytes_cached(&self, norm_url: &str) -> Option<Vec<u8>> {
+        if let Some(dir) = self.disk_cache_dir.clone() {
+            let url_key = norm_url.to_string();
+            if let Ok(Some(hit)) =
+                tokio::task::spawn_blocking(move || read_disk_cached_bytes(&dir, &url_key)).await
+            {
+                return Some(hit);
+            }
+        }
+
+        let resp = match self.http.get(norm_url).send().await {
+            Ok(r) if r.status().is_success() => r,
+            _ => return None,
+        };
+        let bytes = resp.bytes().await.ok()?;
+        let raw = bytes.to_vec();
+
+        if let Some(dir) = self.disk_cache_dir.clone() {
+            if !raw.is_empty() && raw.len() <= MAX_SINGLE_DISK_THUMB_BYTES {
+                let url_key = norm_url.to_string();
+                let to_write = raw.clone();
+                let should_prune = self
+                    .disk_write_counter
+                    .fetch_add(1, Ordering::Relaxed)
+                    .is_multiple_of(DISK_PRUNE_WRITE_CADENCE);
+                drop(tokio::task::spawn_blocking(move || {
+                    write_disk_cached_bytes(&dir, &url_key, &to_write);
+                    if should_prune {
+                        prune_disk_thumb_cache(&dir, MAX_DISK_THUMB_FILES, MAX_DISK_THUMB_BYTES);
+                    }
+                }));
+            }
+        }
+
+        Some(raw)
     }
 
     /// Drain evicted `RenderImage` handles so the UI shell calls `window.drop_image(...)`
@@ -796,25 +945,12 @@ impl ThumbnailCache {
         max_h: u32,
     ) -> Option<Arc<RenderImage>> {
         let norm = normalize_url(&url);
-        let resp = match self.http.get(&norm).send().await {
-            Ok(r) if r.status().is_success() => r,
-            _ => {
-                let mut guard = self.inner.write();
-                if let Some(slot) = guard.entries.get_mut(&norm) {
-                    slot.entry = ThumbEntry::Failed(Instant::now());
-                }
-                return None;
+        let Some(bytes) = self.load_raw_bytes_cached(&norm).await else {
+            let mut guard = self.inner.write();
+            if let Some(slot) = guard.entries.get_mut(&norm) {
+                slot.entry = ThumbEntry::Failed(Instant::now());
             }
-        };
-        let bytes = match resp.bytes().await {
-            Ok(b) => b,
-            Err(_) => {
-                let mut guard = self.inner.write();
-                if let Some(slot) = guard.entries.get_mut(&norm) {
-                    slot.entry = ThumbEntry::Failed(Instant::now());
-                }
-                return None;
-            }
+            return None;
         };
 
         let decoded = tokio::task::spawn_blocking(move || {
@@ -868,25 +1004,12 @@ impl ThumbnailCache {
     /// `256`-entry Avatar LRU (`44×44` anti-aliased BGRA, ~7.7 KB each) and notify the UI immediately.
     pub async fn fetch_and_decode_avatar(&self, url: String) -> Option<Arc<RenderImage>> {
         let norm = normalize_url(&url);
-        let resp = match self.http.get(&norm).send().await {
-            Ok(r) if r.status().is_success() => r,
-            _ => {
-                let mut guard = self.inner.write();
-                if let Some(slot) = guard.avatars.get_mut(&norm) {
-                    slot.entry = AvatarEntry::Failed(Instant::now());
-                }
-                return None;
+        let Some(bytes) = self.load_raw_bytes_cached(&norm).await else {
+            let mut guard = self.inner.write();
+            if let Some(slot) = guard.avatars.get_mut(&norm) {
+                slot.entry = AvatarEntry::Failed(Instant::now());
             }
-        };
-        let bytes = match resp.bytes().await {
-            Ok(b) => b,
-            Err(_) => {
-                let mut guard = self.inner.write();
-                if let Some(slot) = guard.avatars.get_mut(&norm) {
-                    slot.entry = AvatarEntry::Failed(Instant::now());
-                }
-                return None;
-            }
+            return None;
         };
 
         let decoded = tokio::task::spawn_blocking(move || {
@@ -1415,5 +1538,39 @@ mod tests {
         let guard = cache.inner.read();
         assert!(guard.entries.len() <= MAX_CACHED_THUMBNAILS);
         assert!(guard.avatars.len() <= MAX_CACHED_AVATARS);
+    }
+
+    #[test]
+    fn disk_cache_roundtrip_and_bounded_pruning() {
+        let dir = std::env::temp_dir().join(format!(
+            "zeflux-thumb-disk-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let url_a = "https://i.ytimg.com/vi/test_video_a/mqdefault.jpg";
+        let payload = vec![0x89u8, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4];
+        assert!(disk_cache_filename(url_a).ends_with(".img"));
+        assert_eq!(disk_cache_filename(url_a).len(), 28);
+
+        write_disk_cached_bytes(&dir, url_a, &payload);
+        assert_eq!(read_disk_cached_bytes(&dir, url_a), Some(payload));
+
+        for i in 0..6 {
+            let u = format!("https://i.ytimg.com/vi/prune_{i}/mqdefault.jpg");
+            write_disk_cached_bytes(&dir, &u, &[i as u8; 64]);
+        }
+        prune_disk_thumb_cache(&dir, 3, 256);
+        let remaining: usize = std::fs::read_dir(&dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("img"))
+            .count();
+        assert!(remaining <= 3);
+
+        clear_disk_thumb_dir(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

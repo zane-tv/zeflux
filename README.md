@@ -147,32 +147,34 @@
 
 ## Benchmarks (Apple M1)
 
-> **100% Real Measured Data** from the optimized `--release` bundle (`dist/Zeflux.app`) on Apple M1 (8-core, 16 GB, macOS `arm64`, `rustc 1.89.0`) via `./target/release/zeflux --bench`. Full `footprint` breakdown in [BENCHMARK.md](BENCHMARK.md).
+> **100% Real Measured Data** from the signed All-in-One `--release` bundle (`dist/Zeflux.app`) on Apple M1 (8-core, 16 GB, macOS `arm64`, `rustc 1.89.0`, bare `PATH=/usr/bin:/bin`, zero Homebrew). Full before/after breakdown in [BENCHMARK.md](BENCHMARK.md).
 
-### Zeflux Native vs. Browser / Electron
+### Zeflux v0.5.1 Native vs. Browser / Electron
 
-| Metric | Chrome / YouTube Tab *(Typical)* | Electron Media App *(Typical)* | **Zeflux Native (Measured M1)** |
+| Metric | Chrome / YouTube Tab *(Typical)* | Electron Media App *(Typical)* | **Zeflux v0.5.1 Native (Measured M1)** |
 |---|---|---|---|
-| **App Bundle / Installer** | `~450+ MB` | `~220 – 380 MB` | **`21 MB` `.app`** &middot; **`10.37 MiB` `.dmg`** (`20.30 MiB` binary) |
-| **Warm Startup → First Frame** | `1,200 – 2,800 ms` | `1,500 – 3,500 ms` | **`118.2 ms`** *(warm)* &middot; **`148.0 ms`** *(cold; `0 MB` `wgpu` at boot)* |
+| **All-in-One Installer** | `~450+ MB` (Chromium) | `~220 – 380 MB` | **`84.68 MiB` `.dmg`** (`21.19 MiB` Rust binary + bundled `ffmpeg`/`ffprobe`/onedir `yt-dlp`) |
+| **Warm Startup → First Frame** | `1,200 – 2,800 ms` | `1,500 – 3,500 ms` | **`175.3 ms`** *(warm, SSD cache + `user_version` DB)* &middot; **`281.9 ms`** *(cold; `0 MB` `wgpu`)* |
+| **Song Click → Stream Start** | `800 – 2,000 ms` *(JS + ads)* | `1,200 – 3,000 ms` | **`371.7 ms`** *(cold native InnerTube `/player`)* &middot; **`< 0.2 s`** *(prefetched next track)* |
+| **Bundled `yt-dlp` Fallback Boot** | — | — | **`256.1 ms`** *(warm)* &middot; **`374.6 ms`** *(cold onedir; `41.7×` faster than `--onefile`)* |
 | **Process Count** | 5–10 OS processes | 4–6 OS processes | **1 native process** (+ on-demand HW `ffmpeg`, `0` orphans on `⌘Q`) |
-| **Idle CPU (Watch Home)** | `3 – 9%` | `3 – 7%` | **`0.3% – 1.0%`** native idle (`0 FPS` settled spring gating) |
-| **Idle / Active Memory** | `420 – 750 MB` | `320 – 580 MB` | **`150.9 – 195.4 MiB` RSS** (`210 MB` idle footprint; `204.7 MiB` live 1080p) |
-| **Audio DSP + 2048-pt FFT** | Web Audio + GC pauses | Web Audio + GC pauses | **`80.8 µs` combined** (`f64` EQ + `rustfft`, 0 GC, `NaN`/denormal-safe) |
+| **Idle / Browse-Playing CPU** | `3 – 9%` / `15 – 35%` | `3 – 7%` / `12 – 28%` | **`1.04%` idle** (`0 Hz` parked) &middot; **`6.5% – 7.0%`** browsing while playing (`24Hz` adaptive) |
+| **Idle / Active Memory** | `420 – 750 MB` | `320 – 580 MB` | **`130.0 MiB` avg idle RSS** &middot; **`150.0 MiB` RSS** playing 1080p + browsing |
+| **Audio DSP + 2048-pt FFT** | Web Audio + GC pauses | Web Audio + GC pauses | **`95.9 µs` combined** (`f64` EQ + `rustfft`, 0 GC, `NaN`/denormal-safe) |
 
-### Audio DSP, SQLite WAL &amp; Retina Metal Shaders (`1600×900`, All 4 Clear 120Hz)
+### Audio DSP, Memory-Mapped SQLite WAL &amp; Retina Metal Shaders (`1600×900`, All 4 Clear 120Hz)
 
 | Subsystem / Visualizer | Workload | Measured Avg | Throughput / Headroom |
 |---|---|---|---|
-| **10-Band `f64` Parametric EQ** | 512 stereo frames + Pre-Amp + `-0.5 dBFS` Limiter | **`69.35 µs`** | **`153.8×`** real-time @ 48 kHz |
-| **2048-pt Hann `rustfft`** | FFT + 64 Bark bands + Spectral Flux beat onset | **`11.44 µs`** | **`699×`** under `< 8 ms` visual budget |
-| **Procedural Ambient Synth** | Vinyl Crackle + Warm Rain + Brown Noise (512 frames) | **`32.91 µs`** | **`324×`** real-time @ 48 kHz |
-| **SQLite WAL Write / Read** | History upsert / 50-row query / 140-bar waveform blob | **`7.89 / 36.74 / 12.25 µs`** | **`> 126×`** faster than 1 ms / `⌘K` budget |
-| **Metal `Orb` Shader** | Blown liquid-crystal glass (`1600×900` Retina) | **`7.68 ms`** | **`130.2 FPS`** (clears 120Hz ProMotion) |
-| **Metal `Silk` Shader** | Harmonic translucent ribbons (`1600×900` Retina) | **`4.87 ms`** | **`205.3 FPS`** |
-| **Metal `Aurora` Shader** | True 3D Volumetric Polar Aurora + Mirror Lake (`1600×900`) | **`7.91 ms`** | **`126.3 FPS`** (clears 120Hz ProMotion) |
-| **Pure-Vector `Pulse`** | 64-band Bark radial crown + orbital rings + vinyl disc | **`0 MB` `wgpu` VRAM** | Pure native GPUI Retina vector canvas |
-| **Metal `Lyrics` Backdrop** | Vocal-reactive optical bokeh (`1600×900` Retina) | **`2.91 ms`** | **`344.0 FPS`** |
+| **10-Band `f64` Parametric EQ** | 512 stereo frames + Pre-Amp + `-0.5 dBFS` Limiter | **`81.06 µs`** | **`131.6×`** real-time @ 48 kHz |
+| **2048-pt Hann `rustfft`** | FFT + 64 Bark bands + Spectral Flux beat onset | **`14.79 µs`** | **`541×`** under `< 8 ms` visual budget |
+| **Procedural Ambient Synth** | Vinyl Crackle + Warm Rain + Brown Noise (512 frames) | **`37.42 µs`** | **`285×`** real-time @ 48 kHz |
+| **SQLite WAL (`64 MiB mmap`)** | Write / Read / 140-bar waveform blob roundtrip | **`3.76 / 44.36 / 3.58 µs`** | **`266×`** faster than 1 ms (`prepare_cached`) |
+| **Metal `Orb` Shader** | Blown liquid-crystal glass (`1600×900` Retina) | **`7.80 ms`** | **`128.2 FPS`** (clears 120Hz ProMotion) |
+| **Metal `Silk` Shader** | Harmonic translucent ribbons (`1600×900` Retina) | **`4.25 ms`** | **`235.4 FPS`** |
+| **Metal `Aurora` Shader** | True 3D Volumetric Polar Aurora + Mirror Lake (`1600×900`) | **`6.87 ms`** | **`145.5 FPS`** (clears 120Hz ProMotion) |
+| **Pure-Vector `Pulse`** | LUT + 16-sector batched 64-band Bark radial crown | **`0 MB` `wgpu` VRAM** | Pure native GPUI Retina vector canvas |
+| **Metal `Lyrics` Backdrop** | Vocal-reactive optical bokeh (`1600×900` Retina) | **`2.08 ms`** | **`479.6 FPS`** |
 
 ---
 

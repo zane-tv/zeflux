@@ -12,12 +12,17 @@ pub mod updater;
 pub mod ytdlp;
 
 use anyhow::Result;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use reqwest::header::HeaderMap;
+use reqwest::Client;
+use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tracing::debug;
 use zeflux_core::{
     AccountProfile, ChannelSubscription, LyricLine, MediaItem, MediaSource, PagedComments,
     SponsorSegment, UpdateProgress, UpdateRelease, VideoComment, VideoDetails, VideoQuality,
@@ -43,16 +48,18 @@ pub use download::{
 pub use http::{
     build_http_client, configure_background_std_command, configure_background_tokio_command,
     is_valid_channel_id, is_valid_playlist_id, kill_process_group, sanitize_ytdlp_search_query,
-    validate_ytdlp_playlist_url, validate_ytdlp_target, ProcessGroupGuard, HTTP_CONNECT_TIMEOUT,
-    HTTP_REQUEST_TIMEOUT, MAX_RESPONSE_BYTES, MAX_SUBPROCESS_STDOUT_BYTES,
+    shared_http_client, validate_ytdlp_playlist_url, validate_ytdlp_target, ProcessGroupGuard,
+    HTTP_CONNECT_TIMEOUT, HTTP_POOL_IDLE_TIMEOUT, HTTP_REQUEST_TIMEOUT, MAX_RESPONSE_BYTES,
+    MAX_SUBPROCESS_STDOUT_BYTES,
 };
 pub use innertube::{
     canonical_16_9_thumbnail, extract_continuation_token, extract_playlist_id,
-    is_letterboxed_4_3_thumbnail, is_valid_video_id, parse_duration_text, parse_view_count,
-    parse_watch_next_up_next_json, parse_youtube_playlist_page_json, parse_youtube_url,
-    select_best_16_9_thumbnail, should_follow_lazy_continuation, upgrade_thumbnail_url,
-    watch_filter_search_spec, InnerTubeClient, PagedFeed, ParsedYouTubeUrl, ResolvedPlaylistPage,
-    UpNextPage,
+    extract_stream_url_expiry, is_letterboxed_4_3_thumbnail, is_resolved_media_fresh,
+    is_stream_url_fresh, is_valid_video_id, parse_duration_text, parse_innertube_player_json,
+    parse_view_count, parse_watch_next_up_next_json, parse_youtube_playlist_page_json,
+    parse_youtube_url, select_best_16_9_thumbnail, should_follow_lazy_continuation,
+    upgrade_thumbnail_url, watch_filter_search_spec, InnerTubeClient, PagedFeed, ParsedYouTubeUrl,
+    ResolvedPlaylistPage, UpNextPage,
 };
 pub use local::{
     is_audio_file, is_supported_media_file, is_video_file, local_item_from_path_fallback,
@@ -86,18 +93,145 @@ pub use ytdlp::{
     CaptionTrack, ResolvedMedia, YtDlpAttempt, YtDlpResolver,
 };
 
-const STREAM_CACHE_TTL: Duration = Duration::from_secs(3 * 3600);
+const STREAM_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
+const STREAM_CACHE_MAX_ENTRIES: usize = 64;
+const STREAM_EXPIRY_SAFETY_MARGIN_SEC: u64 = 5 * 60;
+
+const METADATA_CACHE_TTL: Duration = Duration::from_secs(12 * 60);
+const METADATA_CACHE_MAX_ENTRIES: usize = 32;
+
+fn current_unix_timestamp_sec() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct StreamCacheKey {
+    video_id: String,
+    max_video_height: Option<u32>,
+    auth_epoch: u64,
+}
 
 #[derive(Clone)]
 struct CachedStream {
     resolved: ResolvedMedia,
     fetched_at: Instant,
+    last_accessed: Instant,
+}
+
+#[derive(Clone)]
+enum InFlightStreamState {
+    Pending,
+    Done(std::result::Result<Arc<ResolvedMedia>, String>),
+}
+
+type InFlightStreamMap =
+    Arc<Mutex<HashMap<StreamCacheKey, tokio::sync::watch::Receiver<InFlightStreamState>>>>;
+
+struct InFlightCleanupGuard {
+    map: InFlightStreamMap,
+    key: Option<StreamCacheKey>,
+    tx: Option<tokio::sync::watch::Sender<InFlightStreamState>>,
+}
+
+impl InFlightCleanupGuard {
+    fn complete(mut self, state: InFlightStreamState) {
+        if let Some(key) = self.key.take() {
+            self.map.lock().remove(&key);
+        }
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(state);
+        }
+    }
+}
+
+impl Drop for InFlightCleanupGuard {
+    fn drop(&mut self) {
+        if let Some(key) = self.key.take() {
+            self.map.lock().remove(&key);
+        }
+        drop(self.tx.take());
+    }
+}
+
+struct TimedCacheEntry<V> {
+    value: V,
+    inserted_at: Instant,
+    last_accessed: Instant,
+}
+
+struct BoundedTtlCache<K, V> {
+    entries: HashMap<K, TimedCacheEntry<V>>,
+    max_entries: usize,
+    ttl: Duration,
+}
+
+impl<K: Eq + Hash + Clone, V: Clone> BoundedTtlCache<K, V> {
+    fn new(max_entries: usize, ttl: Duration) -> Self {
+        Self {
+            entries: HashMap::new(),
+            max_entries: max_entries.max(1),
+            ttl,
+        }
+    }
+
+    fn get(&mut self, key: &K) -> Option<V> {
+        let is_fresh = self
+            .entries
+            .get(key)
+            .is_some_and(|e| e.inserted_at.elapsed() < self.ttl);
+        if !is_fresh {
+            self.entries.remove(key);
+            return None;
+        }
+        let entry = self.entries.get_mut(key)?;
+        entry.last_accessed = Instant::now();
+        Some(entry.value.clone())
+    }
+
+    fn insert(&mut self, key: K, value: V) {
+        let ttl = self.ttl;
+        self.entries.retain(|_, v| v.inserted_at.elapsed() < ttl);
+        let now = Instant::now();
+        self.entries.insert(
+            key,
+            TimedCacheEntry {
+                value,
+                inserted_at: now,
+                last_accessed: now,
+            },
+        );
+        while self.entries.len() > self.max_entries {
+            if let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, v)| v.last_accessed)
+                .map(|(k, _)| k.clone())
+            {
+                self.entries.remove(&oldest_key);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
 }
 
 /// Unified, cheaply cloneable facade for Zeflux's YouTube, YouTube Music, SponsorBlock,
 /// LRCLIB synced lyrics, and local media discovery pipelines.
 #[derive(Clone)]
 pub struct ZefluxYt {
+    http: Client,
     innertube: InnerTubeClient,
     ytdlp: YtDlpResolver,
     sponsorblock: SponsorBlockClient,
@@ -106,7 +240,12 @@ pub struct ZefluxYt {
     details: VideoDetailsClient,
     updater: UpdaterClient,
     auth: Arc<RwLock<Option<AuthManager>>>,
-    stream_cache: Arc<RwLock<HashMap<String, CachedStream>>>,
+    auth_epoch: Arc<AtomicU64>,
+    stream_cache: Arc<RwLock<HashMap<StreamCacheKey, CachedStream>>>,
+    in_flight_streams: InFlightStreamMap,
+    details_cache: Arc<RwLock<BoundedTtlCache<(String, u64), VideoDetails>>>,
+    sponsor_cache: Arc<RwLock<BoundedTtlCache<String, Vec<SponsorSegment>>>>,
+    lyrics_cache: Arc<RwLock<BoundedTtlCache<String, Vec<LyricLine>>>>,
 }
 
 impl Default for ZefluxYt {
@@ -117,10 +256,11 @@ impl Default for ZefluxYt {
 
 impl ZefluxYt {
     pub fn new() -> Self {
-        let shared_http = build_http_client();
+        let shared_http = shared_http_client();
 
         let ytdlp = YtDlpResolver::new();
         Self {
+            http: shared_http.clone(),
             innertube: InnerTubeClient::with_components(shared_http.clone(), ytdlp.clone()),
             ytdlp,
             sponsorblock: SponsorBlockClient::with_client(shared_http.clone()),
@@ -129,7 +269,21 @@ impl ZefluxYt {
             details: VideoDetailsClient::new(shared_http.clone()),
             updater: UpdaterClient::new(shared_http),
             auth: Arc::new(RwLock::new(None)),
+            auth_epoch: Arc::new(AtomicU64::new(0)),
             stream_cache: Arc::new(RwLock::new(HashMap::new())),
+            in_flight_streams: Arc::new(Mutex::new(HashMap::new())),
+            details_cache: Arc::new(RwLock::new(BoundedTtlCache::new(
+                METADATA_CACHE_MAX_ENTRIES,
+                METADATA_CACHE_TTL,
+            ))),
+            sponsor_cache: Arc::new(RwLock::new(BoundedTtlCache::new(
+                METADATA_CACHE_MAX_ENTRIES,
+                METADATA_CACHE_TTL,
+            ))),
+            lyrics_cache: Arc::new(RwLock::new(BoundedTtlCache::new(
+                METADATA_CACHE_MAX_ENTRIES,
+                METADATA_CACHE_TTL,
+            ))),
         }
     }
 
@@ -144,7 +298,12 @@ impl ZefluxYt {
     /// Attach or replace the active `AuthManager` (visible immediately across all clones).
     pub fn set_auth(&self, auth: AuthManager) {
         *self.auth.write() = Some(auth);
-        self.stream_cache.write().clear();
+        self.invalidate_stream_cache();
+    }
+
+    /// Return the single shared HTTP/2 connection pool used by all `ZefluxYt` sub-clients.
+    pub fn http_client(&self) -> Client {
+        self.http.clone()
     }
 
     /// Return the attached `AuthManager`, if configured.
@@ -313,8 +472,10 @@ impl ZefluxYt {
     }
 
     /// Resolve a YouTube video ID or URL into adaptive audio/video streams, chapters, and metadata.
-    /// Automatically uses transient `0600` account cookies when signed in & not Incognito (Premium unlock)
-    /// and honors `AppSettings.preferred_video_quality` if available.
+    /// Uses the 30-minute bounded LRU cache + in-flight deduplication, tries the native Rust
+    /// InnerTube `ANDROID_VR` `/youtubei/v1/player` fast-path (`~0.4–0.5s`) first, and seamlessly
+    /// falls back to `yt-dlp` (with transient `0600` account cookies when signed in & not Incognito)
+    /// for private, age-gated, or live HLS streams.
     pub async fn resolve_stream(&self, video_id_or_url: &str) -> Result<ResolvedMedia> {
         let max_height = self
             .auth
@@ -335,6 +496,49 @@ impl ZefluxYt {
             .await
     }
 
+    /// Directly invoke the native Rust InnerTube `ANDROID_VR` `/youtubei/v1/player` fast-path
+    /// without falling back to `yt-dlp`.
+    pub async fn resolve_stream_innertube_fast(
+        &self,
+        video_id: &str,
+        max_video_height: Option<u32>,
+    ) -> Result<ResolvedMedia> {
+        self.innertube
+            .resolve_stream_innertube_fast(video_id, max_video_height)
+            .await
+    }
+
+    /// Warm the bounded stream URL cache in the background for an upcoming track.
+    /// Concurrent `resolve_stream*` calls for the same key automatically join this in-flight
+    /// resolution instead of issuing a duplicate network request.
+    pub async fn prefetch_stream(&self, video_id: &str, max_video_height: Option<u32>) {
+        let trimmed = video_id.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if let Err(err) = self.resolve_stream_inner(trimmed, max_video_height).await {
+            debug!("Background stream prefetch skipped for '{trimmed}': {err}");
+        }
+    }
+
+    fn effective_auth_epoch(&self, auth_mgr: Option<&AuthManager>) -> u64 {
+        let base_epoch = self.auth_epoch.load(Ordering::Relaxed);
+        let mut hasher = DefaultHasher::new();
+        base_epoch.hash(&mut hasher);
+        if let Some(auth) = auth_mgr {
+            let incognito = auth.is_incognito();
+            incognito.hash(&mut hasher);
+            if !incognito {
+                if let Some(acct) = auth.active_account() {
+                    acct.id.hash(&mut hasher);
+                    acct.is_premium.hash(&mut hasher);
+                }
+                auth.active_secrets().is_some().hash(&mut hasher);
+            }
+        }
+        hasher.finish()
+    }
+
     async fn resolve_stream_inner(
         &self,
         video_id_or_url: &str,
@@ -344,33 +548,127 @@ impl ZefluxYt {
             .and_then(|p| p.video_id)
             .unwrap_or_else(|| video_id_or_url.trim().to_string());
         let auth_mgr = self.auth.read().clone();
-        let is_auth_active = auth_mgr
-            .as_ref()
-            .is_some_and(|a| !a.is_incognito() && a.active_secrets().is_some());
-        let cache_key = format!(
-            "{base_id}:h={}:auth={}",
-            max_video_height.unwrap_or(1080),
-            is_auth_active
-        );
+        let raw_epoch_before = self.auth_epoch.load(Ordering::Relaxed);
+        let key = StreamCacheKey {
+            video_id: base_id.clone(),
+            max_video_height,
+            auth_epoch: self.effective_auth_epoch(auth_mgr.as_ref()),
+        };
 
-        if let Some(hit) = self.get_cached_stream(&cache_key) {
-            return Ok(hit);
+        // At most 2 attempts in case an in-flight leader task is cancelled before finishing.
+        for _ in 0..2 {
+            if let Some(hit) = self.get_cached_stream(&key) {
+                return Ok(hit);
+            }
+
+            let maybe_waiter = {
+                let mut map = self.in_flight_streams.lock();
+                if let Some(hit) = self.get_cached_stream(&key) {
+                    return Ok(hit);
+                }
+                if let Some(existing_rx) = map.get(&key).cloned() {
+                    Ok(existing_rx)
+                } else {
+                    let (tx, rx) = tokio::sync::watch::channel(InFlightStreamState::Pending);
+                    map.insert(key.clone(), rx);
+                    Err(InFlightCleanupGuard {
+                        map: Arc::clone(&self.in_flight_streams),
+                        key: Some(key.clone()),
+                        tx: Some(tx),
+                    })
+                }
+            };
+
+            match maybe_waiter {
+                Ok(mut rx) => {
+                    match rx
+                        .wait_for(|state| !matches!(state, InFlightStreamState::Pending))
+                        .await
+                    {
+                        Ok(state) => match &*state {
+                            InFlightStreamState::Done(Ok(resolved)) => {
+                                return Ok((**resolved).clone());
+                            }
+                            InFlightStreamState::Done(Err(msg)) => {
+                                return Err(anyhow::anyhow!("{msg}"));
+                            }
+                            InFlightStreamState::Pending => continue,
+                        },
+                        Err(_) => {
+                            // Leader task was dropped/cancelled; retry and become the new leader.
+                            continue;
+                        }
+                    }
+                }
+                Err(guard) => {
+                    let result = self
+                        .resolve_stream_uncached(
+                            video_id_or_url,
+                            &base_id,
+                            max_video_height,
+                            auth_mgr.as_ref(),
+                        )
+                        .await;
+                    match result {
+                        Ok(resolved) => {
+                            if self.auth_epoch.load(Ordering::Relaxed) == raw_epoch_before {
+                                self.put_cached_stream(key.clone(), resolved.clone());
+                            }
+                            guard.complete(InFlightStreamState::Done(Ok(Arc::new(
+                                resolved.clone(),
+                            ))));
+                            return Ok(resolved);
+                        }
+                        Err(err) => {
+                            let msg = err.to_string();
+                            guard.complete(InFlightStreamState::Done(Err(msg)));
+                            return Err(err);
+                        }
+                    }
+                }
+            }
         }
 
+        // Fallback if repeated leader cancellations occurred under extreme contention.
+        self.resolve_stream_uncached(
+            video_id_or_url,
+            &base_id,
+            max_video_height,
+            auth_mgr.as_ref(),
+        )
+        .await
+    }
+
+    async fn resolve_stream_uncached(
+        &self,
+        video_id_or_url: &str,
+        base_id: &str,
+        max_video_height: Option<u32>,
+        auth_mgr: Option<&AuthManager>,
+    ) -> Result<ResolvedMedia> {
+        // 1. Native Rust InnerTube ANDROID_VR `/player` fast-path (~0.4-0.5s, 0 subprocesses).
+        if is_valid_video_id(base_id) {
+            match self
+                .innertube
+                .resolve_stream_innertube_fast(base_id, max_video_height)
+                .await
+            {
+                Ok(resolved) => return Ok(resolved),
+                Err(err) => {
+                    debug!(
+                        "InnerTube /player fast-path fallback to yt-dlp for '{base_id}': {err}"
+                    );
+                }
+            }
+        }
+
+        // 2. Resilient yt-dlp fallback (handles private, age-gated, cipher-only, and live HLS streams).
         // Materialize transient 0600 temp cookies for yt-dlp (wiped immediately on drop!).
-        // Non-Premium accounts try fast cookie-free default first (avoiding YouTube's
-        // "The page needs to be reloaded." cookie PO-token rejection on public videos) and
-        // automatically fall back to cookies for age-gated/private videos.
-        // Premium accounts try cookies first for 256k AAC / Enhanced Bitrate and fall back
-        // seamlessly to cookie-free if YouTube rejects the cookie session.
         let is_premium = auth_mgr
-            .as_ref()
             .filter(|a| !a.is_incognito())
             .and_then(|a| a.active_account())
             .is_some_and(|acct| acct.is_premium);
-        let temp_cookies = auth_mgr
-            .as_ref()
-            .and_then(|a| a.materialize_temp_cookies_for_ytdlp());
+        let temp_cookies = auth_mgr.and_then(|a| a.materialize_temp_cookies_for_ytdlp());
         let cookies_path = temp_cookies.as_ref().map(|c| c.path());
 
         let resolved = self
@@ -383,8 +681,6 @@ impl ZefluxYt {
             )
             .await?;
         drop(temp_cookies);
-
-        self.put_cached_stream(cache_key, resolved.clone());
         Ok(resolved)
     }
 
@@ -613,18 +909,42 @@ impl ZefluxYt {
         }
     }
 
-    /// Fetch privacy-preserving SponsorBlock skip segments (empty Vec on 404/offline).
+    /// Fetch privacy-preserving SponsorBlock skip segments (empty Vec on 404/offline),
+    /// backed by a bounded 12-minute micro-cache (`0 ms` on replay).
     pub async fn fetch_sponsor_segments(&self, video_id: &str) -> Vec<SponsorSegment> {
-        self.sponsorblock.fetch_segments(video_id).await
+        let key = video_id.trim().to_string();
+        if key.is_empty() {
+            return Vec::new();
+        }
+        if let Some(hit) = self.sponsor_cache.write().get(&key) {
+            return hit;
+        }
+        let segments = self.sponsorblock.fetch_segments(&key).await;
+        self.sponsor_cache.write().insert(key, segments.clone());
+        segments
     }
 
     /// Fetch full video details (views, likes, publish date, channel avatar & subscriber count,
-    /// multiline description, tags/keywords, HD thumbnail URL, and comments continuation + sort tokens).
+    /// multiline description, tags/keywords, HD thumbnail URL, and comments continuation + sort tokens),
+    /// backed by a bounded 12-minute micro-cache (`0 ms` when re-opening Info).
     pub async fn fetch_video_details(&self, video_id: &str) -> Result<VideoDetails> {
         let auth_mgr = self.auth.read().clone();
-        self.details
+        let raw_epoch_before = self.auth_epoch.load(Ordering::Relaxed);
+        let cache_key = (
+            video_id.trim().to_string(),
+            self.effective_auth_epoch(auth_mgr.as_ref()),
+        );
+        if let Some(hit) = self.details_cache.write().get(&cache_key) {
+            return Ok(hit);
+        }
+        let details = self
+            .details
             .fetch_video_details(video_id, auth_mgr.as_ref())
-            .await
+            .await?;
+        if self.auth_epoch.load(Ordering::Relaxed) == raw_epoch_before {
+            self.details_cache.write().insert(cache_key, details.clone());
+        }
+        Ok(details)
     }
 
     /// Fetch a page of YouTube comments using a continuation token (initial load, `Top` / `Newest`
@@ -704,16 +1024,32 @@ impl ZefluxYt {
         self.updater.stage_and_apply_update(verified_path, release)
     }
 
-    /// Fetch synced LRC lyrics from LRCLIB (empty Vec if unavailable/offline).
+    /// Fetch synced LRC lyrics from LRCLIB (empty Vec if unavailable/offline),
+    /// backed by a bounded 12-minute micro-cache (`0 ms` on replay / re-open).
     pub async fn fetch_lyrics(
         &self,
         title: &str,
         artist: &str,
         duration_sec: Option<f64>,
     ) -> Vec<LyricLine> {
-        self.lyrics
+        let dur_key = duration_sec
+            .filter(|d| d.is_finite() && *d > 0.0)
+            .map(|d| d.round() as i64)
+            .unwrap_or(-1);
+        let cache_key = format!(
+            "lrclib:{}|{}|{dur_key}",
+            title.trim().to_lowercase(),
+            artist.trim().to_lowercase()
+        );
+        if let Some(hit) = self.lyrics_cache.write().get(&cache_key) {
+            return hit;
+        }
+        let lines = self
+            .lyrics
             .fetch_synced_lyrics(title, artist, duration_sec)
-            .await
+            .await;
+        self.lyrics_cache.write().insert(cache_key, lines.clone());
+        lines
     }
 
     /// Fetch synced lyrics for a `MediaItem`:
@@ -741,6 +1077,14 @@ impl ZefluxYt {
         video_id: &str,
         title_hint: &str,
     ) -> Vec<LyricLine> {
+        let cache_key = format!(
+            "ytcap:{}|{}",
+            video_id.trim(),
+            title_hint.trim().to_lowercase()
+        );
+        if let Some(hit) = self.lyrics_cache.write().get(&cache_key) {
+            return hit;
+        }
         let cached_tracks = self.get_cached_captions_for_video(video_id);
         let tracks = match cached_tracks {
             Some(t) => t,
@@ -752,15 +1096,17 @@ impl ZefluxYt {
         if tracks.is_empty() {
             return Vec::new();
         }
-        self.lyrics.fetch_youtube_captions(&tracks, title_hint).await
+        let lines = self.lyrics.fetch_youtube_captions(&tracks, title_hint).await;
+        self.lyrics_cache.write().insert(cache_key, lines.clone());
+        lines
     }
 
     fn get_cached_captions_for_video(&self, video_id: &str) -> Option<Vec<CaptionTrack>> {
+        let trimmed = video_id.trim();
         let guard = self.stream_cache.read();
-        let prefix = format!("{video_id}:");
         guard
             .iter()
-            .find(|(k, v)| k.starts_with(&prefix) && v.fetched_at.elapsed() < STREAM_CACHE_TTL)
+            .find(|(k, v)| k.video_id == trimmed && v.fetched_at.elapsed() < STREAM_CACHE_TTL)
             .map(|(_, v)| v.resolved.caption_tracks.clone())
     }
 
@@ -778,35 +1124,74 @@ impl ZefluxYt {
         scan_directory(dir, recursive).await
     }
 
-    /// Clear cached stream URLs for a video (e.g. if a stream returns HTTP 403 or quality changes).
-    pub fn invalidate_stream_cache(&self, video_id: &str) {
+    /// Clear all cached stream URLs and metadata micro-caches (e.g. on account switch,
+    /// sign-out, or Incognito toggle) and bump `auth_epoch`.
+    pub fn invalidate_stream_cache(&self) {
+        self.auth_epoch.fetch_add(1, Ordering::Relaxed);
+        self.stream_cache.write().clear();
+        self.details_cache.write().clear();
+        self.sponsor_cache.write().clear();
+        self.lyrics_cache.write().clear();
+    }
+
+    /// Evict cached stream URLs for a single YouTube video ID or URL (e.g. after HTTP 403 or
+    /// manual retry).
+    pub fn invalidate_stream_for(&self, video_id: &str) {
+        let base_id = parse_youtube_url(video_id)
+            .and_then(|p| p.video_id)
+            .unwrap_or_else(|| video_id.trim().to_string());
         self.stream_cache
             .write()
-            .retain(|k, _| !k.starts_with(video_id));
+            .retain(|k, _| k.video_id != base_id);
     }
 
-    fn get_cached_stream(&self, key: &str) -> Option<ResolvedMedia> {
-        let guard = self.stream_cache.read();
-        let entry = guard.get(key)?;
-        if entry.fetched_at.elapsed() < STREAM_CACHE_TTL {
-            Some(entry.resolved.clone())
-        } else {
-            None
-        }
-    }
-
-    fn put_cached_stream(&self, key: String, resolved: ResolvedMedia) {
+    fn get_cached_stream(&self, key: &StreamCacheKey) -> Option<ResolvedMedia> {
+        let now_unix = current_unix_timestamp_sec();
         let mut guard = self.stream_cache.write();
-        if guard.len() > 128 {
-            guard.retain(|_, v| v.fetched_at.elapsed() < STREAM_CACHE_TTL);
+        let is_valid = guard.get(key).is_some_and(|entry| {
+            entry.fetched_at.elapsed() < STREAM_CACHE_TTL
+                && is_resolved_media_fresh(
+                    &entry.resolved,
+                    now_unix,
+                    STREAM_EXPIRY_SAFETY_MARGIN_SEC,
+                )
+        });
+        if !is_valid {
+            guard.remove(key);
+            return None;
         }
+        let entry = guard.get_mut(key)?;
+        entry.last_accessed = Instant::now();
+        Some(entry.resolved.clone())
+    }
+
+    fn put_cached_stream(&self, key: StreamCacheKey, resolved: ResolvedMedia) {
+        let now_unix = current_unix_timestamp_sec();
+        let mut guard = self.stream_cache.write();
+        guard.retain(|_, v| {
+            v.fetched_at.elapsed() < STREAM_CACHE_TTL
+                && is_resolved_media_fresh(&v.resolved, now_unix, STREAM_EXPIRY_SAFETY_MARGIN_SEC)
+        });
+        let now = Instant::now();
         guard.insert(
             key,
             CachedStream {
                 resolved,
-                fetched_at: Instant::now(),
+                fetched_at: now,
+                last_accessed: now,
             },
         );
+        while guard.len() > STREAM_CACHE_MAX_ENTRIES {
+            if let Some(oldest_key) = guard
+                .iter()
+                .min_by_key(|(_, v)| v.last_accessed)
+                .map(|(k, _)| k.clone())
+            {
+                guard.remove(&oldest_key);
+            } else {
+                break;
+            }
+        }
     }
 }
 
@@ -1582,6 +1967,302 @@ mod tests {
             page1.items.len(),
             page2.items.len(),
             page2.continuation.is_some()
+        );
+    }
+
+    fn make_dummy_resolved_media(video_id: &str, expire_unix_sec: u64) -> ResolvedMedia {
+        let audio = zeflux_core::StreamFormat {
+            url: format!(
+                "https://rr1.googlevideo.com/videoplayback?id={video_id}&expire={expire_unix_sec}&c=ANDROID_VR"
+            ),
+            itag: Some(251),
+            container: "webm".into(),
+            codec: "opus".into(),
+            bitrate_kbps: Some(129),
+            sample_rate_hz: Some(48_000),
+            width: None,
+            height: None,
+            fps: None,
+            is_audio_only: true,
+            is_video_only: false,
+        };
+        let mut item = MediaItem::from_youtube(video_id, format!("Title {video_id}"), "Channel");
+        item.audio_stream = Some(audio.clone());
+        ResolvedMedia {
+            item,
+            audio_stream: Some(audio),
+            video_stream: None,
+            chapters: Vec::new(),
+            loudness_db: Some(-1.5),
+            caption_tracks: Vec::new(),
+            available_qualities: vec![720, 1080],
+        }
+    }
+
+    #[test]
+    fn stream_cache_hits_enforces_lru_64_cap_expiry_margin_and_invalidation() {
+        let yt = ZefluxYt::new();
+        let now = current_unix_timestamp_sec();
+        let fresh_exp = now + 3600;
+        let stale_exp = now + 120; // within 5-minute safety margin -> must evict
+
+        let epoch = yt.effective_auth_epoch(None);
+        let stale_key = StreamCacheKey {
+            video_id: "staleVid001".into(),
+            max_video_height: Some(1080),
+            auth_epoch: epoch,
+        };
+        yt.put_cached_stream(
+            stale_key.clone(),
+            make_dummy_resolved_media("staleVid001", stale_exp),
+        );
+        assert!(
+            yt.get_cached_stream(&stale_key).is_none(),
+            "URL within 5 min of expire= must be evicted on read"
+        );
+
+        // Insert 64 fresh entries, touch entry 0 so it becomes MRU, then insert 6 more -> entry 0 survives, entry 1 evicted
+        let key0 = StreamCacheKey {
+            video_id: "vid_0000000".into(),
+            max_video_height: Some(1080),
+            auth_epoch: epoch,
+        };
+        let key1 = StreamCacheKey {
+            video_id: "vid_0000001".into(),
+            max_video_height: Some(1080),
+            auth_epoch: epoch,
+        };
+        for i in 0..STREAM_CACHE_MAX_ENTRIES {
+            let vid = format!("vid_{i:07}");
+            let k = StreamCacheKey {
+                video_id: vid.clone(),
+                max_video_height: Some(1080),
+                auth_epoch: epoch,
+            };
+            yt.put_cached_stream(k, make_dummy_resolved_media(&vid, fresh_exp));
+            if i == 1 {
+                // Ensure monotonic separation before touching key0 after all 64 inserts
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        std::thread::sleep(Duration::from_millis(2));
+        assert!(yt.get_cached_stream(&key0).is_some(), "key0 should hit and refresh LRU");
+
+        for i in STREAM_CACHE_MAX_ENTRIES..(STREAM_CACHE_MAX_ENTRIES + 6) {
+            let vid = format!("vid_{i:07}");
+            let k = StreamCacheKey {
+                video_id: vid.clone(),
+                max_video_height: Some(1080),
+                auth_epoch: epoch,
+            };
+            yt.put_cached_stream(k, make_dummy_resolved_media(&vid, fresh_exp));
+        }
+
+        assert_eq!(yt.stream_cache.read().len(), STREAM_CACHE_MAX_ENTRIES);
+        assert!(yt.get_cached_stream(&key0).is_some(), "MRU key0 must survive LRU eviction");
+        assert!(yt.get_cached_stream(&key1).is_none(), "LRU key1 must be evicted");
+
+        // Targeted single-video invalidation (also accepts full YouTube URL)
+        yt.invalidate_stream_for("https://www.youtube.com/watch?v=vid_0000000");
+        assert!(yt.get_cached_stream(&key0).is_none());
+        assert_eq!(yt.stream_cache.read().len(), STREAM_CACHE_MAX_ENTRIES - 1);
+
+        // Full invalidation clears stream cache + bumps auth_epoch
+        let epoch_before = yt.effective_auth_epoch(None);
+        yt.invalidate_stream_cache();
+        assert!(yt.stream_cache.read().is_empty());
+        assert_ne!(yt.effective_auth_epoch(None), epoch_before);
+    }
+
+    #[tokio::test]
+    async fn stream_in_flight_deduplication_shares_result_and_recovers_on_cancel() {
+        let yt = ZefluxYt::new();
+        let now = current_unix_timestamp_sec();
+        let vid = "dedupVid001";
+        let epoch = yt.effective_auth_epoch(None);
+        let key = StreamCacheKey {
+            video_id: vid.into(),
+            max_video_height: Some(1080),
+            auth_epoch: epoch,
+        };
+
+        // Simulate an in-flight prefetch leader for `key`
+        let (tx, rx) = tokio::sync::watch::channel(InFlightStreamState::Pending);
+        yt.in_flight_streams.lock().insert(key.clone(), rx);
+        let guard = InFlightCleanupGuard {
+            map: Arc::clone(&yt.in_flight_streams),
+            key: Some(key.clone()),
+            tx: Some(tx),
+        };
+
+        // Spawn a concurrent caller (`resolve_stream_with_quality` -> max_height 1080) that MUST join in-flight
+        let yt_waiter = yt.clone();
+        let waiter_task = tokio::spawn(async move {
+            yt_waiter
+                .resolve_stream_with_quality(vid, VideoQuality::Auto1080p)
+                .await
+        });
+
+        // Give waiter a moment to attach to the watch channel, then complete the leader
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        let expected = make_dummy_resolved_media(vid, now + 3600);
+        guard.complete(InFlightStreamState::Done(Ok(Arc::new(expected.clone()))));
+
+        let got = waiter_task.await.unwrap().expect("waiter must receive leader result");
+        assert_eq!(got.item.id, expected.item.id);
+        assert_eq!(got.loudness_db, expected.loudness_db);
+        assert!(yt.in_flight_streams.lock().is_empty());
+
+        // Verify drop/cancellation cleanup guard removes map entry and wakes waiter with Err(RecvError)
+        let (tx2, mut rx2) = tokio::sync::watch::channel(InFlightStreamState::Pending);
+        yt.in_flight_streams.lock().insert(key.clone(), rx2.clone());
+        let cancel_guard = InFlightCleanupGuard {
+            map: Arc::clone(&yt.in_flight_streams),
+            key: Some(key.clone()),
+            tx: Some(tx2),
+        };
+        drop(cancel_guard);
+        assert!(yt.in_flight_streams.lock().is_empty());
+        assert!(rx2
+            .wait_for(|s| !matches!(s, InFlightStreamState::Pending))
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn metadata_micro_caches_enforce_32_cap_lru_and_zero_ms_hits() {
+        let mut cache: BoundedTtlCache<String, usize> =
+            BoundedTtlCache::new(METADATA_CACHE_MAX_ENTRIES, METADATA_CACHE_TTL);
+        for i in 0..METADATA_CACHE_MAX_ENTRIES {
+            cache.insert(format!("k{i}"), i);
+            if i == 1 {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        std::thread::sleep(Duration::from_millis(2));
+        assert_eq!(cache.get(&"k0".to_string()), Some(0)); // refresh k0 as MRU
+        for i in METADATA_CACHE_MAX_ENTRIES..(METADATA_CACHE_MAX_ENTRIES + 4) {
+            cache.insert(format!("k{i}"), i);
+        }
+        assert_eq!(cache.len(), METADATA_CACHE_MAX_ENTRIES);
+        assert_eq!(cache.get(&"k0".to_string()), Some(0));
+        assert_eq!(cache.get(&"k1".to_string()), None);
+
+        // Verify ZefluxYt serves cached VideoDetails, SponsorSegments, and Lyrics in 0ms without network
+        let yt = ZefluxYt::new();
+        let epoch = yt.effective_auth_epoch(None);
+        yt.details_cache.write().insert(
+            ("dQw4w9WgXcQ".to_string(), epoch),
+            VideoDetails {
+                video_id: "dQw4w9WgXcQ".into(),
+                title: "Cached Details".into(),
+                ..Default::default()
+            },
+        );
+        yt.sponsor_cache.write().insert(
+            "dQw4w9WgXcQ".to_string(),
+            vec![SponsorSegment {
+                uuid: "seg-1".into(),
+                category: zeflux_core::SponsorCategory::Intro,
+                start_sec: 0.0,
+                end_sec: 5.0,
+            }],
+        );
+        yt.lyrics_cache.write().insert(
+            "lrclib:never gonna give you up|rick astley|213".to_string(),
+            vec![LyricLine {
+                time_sec: 18.0,
+                text: "We're no strangers to love".into(),
+            }],
+        );
+
+        let d = yt.fetch_video_details("dQw4w9WgXcQ").await.unwrap();
+        assert_eq!(d.title, "Cached Details");
+        let s = yt.fetch_sponsor_segments("dQw4w9WgXcQ").await;
+        assert_eq!(s.len(), 1);
+        let l = yt
+            .fetch_lyrics("Never Gonna Give You Up", "Rick Astley", Some(213.0))
+            .await;
+        assert_eq!(l.len(), 1);
+
+        // invalidate_stream_cache wipes all metadata micro-caches too
+        yt.invalidate_stream_cache();
+        assert_eq!(yt.details_cache.read().len(), 0);
+        assert_eq!(yt.sponsor_cache.read().len(), 0);
+        assert_eq!(yt.lyrics_cache.read().len(), 0);
+    }
+
+    #[tokio::test]
+    #[ignore = "live read-only timed InnerTube ANDROID_VR /player fast-path & cache test"]
+    async fn live_innertube_player_fast_resolve_and_cache_timing() {
+        let yt = ZefluxYt::new();
+
+        let t0 = Instant::now();
+        let resolved = yt
+            .resolve_stream("dQw4w9WgXcQ")
+            .await
+            .expect("fast InnerTube /player resolve_stream(dQw4w9WgXcQ)");
+        let cold_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert!(
+            cold_ms < 2_500.0,
+            "cold native InnerTube /player resolve took {cold_ms:.1} ms (expected < 2500 ms)"
+        );
+
+        let audio = resolved
+            .audio_stream
+            .as_ref()
+            .expect("expected direct audio stream");
+        let video = resolved
+            .video_stream
+            .as_ref()
+            .expect("expected direct video stream");
+        assert!(!audio.url.contains("c=TVHTML5"));
+        assert!(!video.url.contains("c=TVHTML5"));
+        assert!(resolved.loudness_db.is_some(), "expected loudness_db from playerConfig");
+        assert!(!resolved.available_qualities.is_empty(), "expected available_qualities");
+        assert!(!resolved.caption_tracks.is_empty(), "expected caption_tracks");
+        assert!(
+            extract_stream_url_expiry(&audio.url).is_some(),
+            "expected expire= query parameter on audio URL"
+        );
+
+        // Verify direct audio URL responds HTTP 200 or 206 immediately
+        let range_t0 = Instant::now();
+        let range_resp = yt
+            .http_client()
+            .get(&audio.url)
+            .header(reqwest::header::RANGE, "bytes=0-1023")
+            .send()
+            .await
+            .expect("HTTP Range probe on resolved audio URL");
+        let range_ms = range_t0.elapsed().as_secs_f64() * 1000.0;
+        assert!(
+            range_resp.status().as_u16() == 200 || range_resp.status().as_u16() == 206,
+            "expected HTTP 200/206 from direct audio URL, got {}",
+            range_resp.status()
+        );
+
+        // Cached second call MUST return in < 5 ms
+        let t1 = Instant::now();
+        let cached = yt
+            .resolve_stream("dQw4w9WgXcQ")
+            .await
+            .expect("cached resolve_stream(dQw4w9WgXcQ)");
+        let warm_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(cached.item.id, "dQw4w9WgXcQ");
+        assert!(
+            warm_ms < 5.0,
+            "warm cached resolve took {warm_ms:.3} ms (expected < 5 ms)"
+        );
+
+        println!(
+            "Live InnerTube /player Fast-Path OK: cold={cold_ms:.1} ms, range_206={range_ms:.1} ms (HTTP {}), warm_cache={warm_ms:.3} ms, audio={}, video={}, loudness={:?} dB, qualities={:?}, captions={}",
+            range_resp.status().as_u16(),
+            audio.badge_label(),
+            video.badge_label(),
+            resolved.loudness_db,
+            resolved.available_qualities,
+            resolved.caption_tracks.len()
         );
     }
 }

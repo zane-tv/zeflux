@@ -6,6 +6,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.5.1] — 2026-12-07
+
+### Performance — Instant Playback & Whole-App Optimization
+- **35× Faster Instant Song Playback (`12,957 ms → 371.7 ms` live click-to-`ffmpeg`):** Added a pure-Rust HTTP/2 InnerTube `ANDROID_VR` `/youtubei/v1/player` fast-path (`409.1 ms` cold resolve + `35.3 ms` `HTTP 206` audio probe, with automatic `yt-dlp` fallback for private, age-gated, and live HLS streams) plus a bounded 64-entry 30-min LRU stream cache (`expire=` freshness check), cancellation-safe in-flight deduplication, and automatic background **Next-Track Prefetch** (queue & Autoplay) cutting next-track resolution to **`0.14 – 0.81 ms`**.
+- **28–42× Faster Bundled `yt-dlp` (`10,687 ms → 256.1 ms` warm / `374.6 ms` cold):** Switched all 3 OS packaging pipelines (macOS `.dmg`, Windows Inno Setup `.exe` & Portable `.zip`, Linux `.deb` & `.tar.gz`) from PyInstaller `--onefile` to official onedir builds (`yt-dlp` + `_internal/`, including repaired & `codesign --verify --deep --strict`-signed `_internal/Python.framework` on macOS).
+- **Low-Latency Media Pipeline (`zeflux-media`):** Added remote HTTP low-latency `ffmpeg` flags (`-probesize 32768 -analyzeduration 0 -fflags +nobuffer+discardcorrupt` audio; `-probesize 131072 -analyzeduration 250000 -fflags nobuffer` video), eliminated blocking `ffprobe` on remote HTTP streams, replaced decoder status locks with lock-free `AtomicDecoderStatus`, added `Condvar`-driven zero-poll decoder/video supervisors, upgraded `FftWorker` to 2-slot double-buffered metrics, and reduced `TripleBufferSlot` write-lock hold to ~15 ns off-lock pointer swaps.
+- **2.1–3.4× Faster Memory-Mapped SQLite & Cached Tool Resolution (`zeflux-core`):** Enabled `PRAGMA mmap_size = 64 MiB`, expanded compiled statement cache (`prepare_cached` × 64) cutting WAL writes to **`3.76 µs`** (`-52.4%`) and waveform roundtrips to **`3.58 µs`** (`-70.8%`), added `PRAGMA user_version` fast-open skipping redundant schema migrations on launch, and cached bundled tool directories via `OnceLock`.
+- **Zero-Churn 120Hz Vector Rendering (`zeflux-gpu`):** Replaced per-frame `Pulse` trig & `powf` calls with `OnceLock` unit-circle/envelope LUTs and 16-sector batched `PathBuilder`s, hoisted invariant math out of the Waveform scrubber loop, and moved the 91-point Catmull-Rom EQ spline to zero-alloc stack storage (`Orb 128.2`, `Silk 235.4`, `Aurora 145.5`, `Lyrics 479.6 FPS` at `1600×900` Retina).
+- **Shared HTTP/2 Pool, Bounded SSD Thumbnail Cache & Adaptive `120Hz / 24Hz / 0Hz` Cadence (`zeflux-yt`, `zeflux-ui`):** Shared one process-wide TLS 1.3 / HTTP/2 `reqwest::Client` (`tcp_nodelay`, `gzip`, `90s` keep-alive) with bounded metadata micro-caches (Details, SponsorBlock, Lyrics), added an async `48 MiB` / `400`-file SSD thumbnail cache (`cache/thumbs/`, `0o700`) with `16 ms` coalesced UI repaints, and stepped browse-while-playing cadence down to `24Hz` (`6.5% – 7.0%` CPU, `150.0 MiB` RSS) while parking at `0 Hz` when idle (`1.04%` avg CPU, `130.0 MiB` avg RSS).
+
 ## [0.5.0] — 2026-12-07
 
 ### Added

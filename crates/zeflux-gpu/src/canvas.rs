@@ -2,7 +2,7 @@ use gpui::{
     fill, linear_color_stop, linear_gradient, point, px, quad, rgba, size, BorderStyle, Bounds,
     Corners, Edges, Hsla, Path, PathBuilder, Pixels, Point, RenderImage, Rgba, Window,
 };
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use zeflux_core::{
     AudioMetrics, Chapter, SponsorSegment, ZefluxPalette, LOWER_BLADE, OPTICAL_BEAM,
     OPTICAL_BEAM_MIN_PX, UPPER_BLADE,
@@ -231,21 +231,52 @@ pub fn paint_waveform_scrubber_with_duration(
     };
     let step_x = usable_w / (desired_bars as f32);
     let bar_w = (step_x * 0.56).clamp(1.5, 2.8);
+    let bar_radius = Corners::all(px(bar_w * 0.5));
     let playhead_idx = progress * ((desired_bars.saturating_sub(1)) as f32);
+    let inv_bars_m1 = if desired_bars > 1 {
+        1.0 / ((desired_bars - 1) as f32)
+    } else {
+        0.0
+    };
+    let trail_span = (desired_bars as f32 * 0.24).clamp(6.0, 22.0);
+    let inv_trail_span = 1.0 / trail_span;
+    let lens_lift = if is_active {
+        0.24 + beat * 0.18 + rms * 0.08
+    } else {
+        0.10
+    };
+    let ripple_gain = rms * 0.12 + sub_bass * 0.10;
+    let ember_gain = if is_active {
+        0.62 + beat * 0.34
+    } else {
+        0.38
+    };
+    let spark_gain = if is_active {
+        0.68 + beat * 0.32
+    } else {
+        0.44
+    };
+    let base_x = ox + pad_x + (step_x - bar_w) * 0.5;
+    let bar_h_scale = wave_h * 0.84;
 
-    let hover_ahead_col = lerp_hsla(palette.waveform_unplayed, palette.waveform_played, 0.45);
+    // Pre-convert RGBA endpoints & hoist static bar colors to skip ~180 Hsla<->Rgba conversions/frame
+    let played_rgba = Rgba::from(palette.waveform_played);
+    let ember_rgba = Rgba::from(palette.spark_ember);
+    let played_plain_col = with_alpha(palette.waveform_played, 0.96);
+    let played_hover_behind_col = with_alpha(palette.waveform_played, 0.56);
+    let hover_ahead_paint = with_alpha(
+        lerp_hsla(palette.waveform_unplayed, palette.waveform_played, 0.45),
+        0.78,
+    );
+    let unplayed_paint = with_alpha(palette.waveform_unplayed, 0.88);
 
     // 1. Vertical rounded amplitude micro-bars with live acoustic playhead deflection
     for i in 0..desired_bars {
-        let frac = if desired_bars > 1 {
-            (i as f32) / ((desired_bars - 1) as f32)
-        } else {
-            0.0
-        };
+        let fi = i as f32;
+        let frac = fi * inv_bars_m1;
 
         let raw_amp = if peaks.is_empty() {
             // Subtle architectural placeholder envelope while real peaks analyze asynchronously
-            let fi = i as f32;
             0.22 + 0.46 * (fi * 0.23).sin().abs() * (0.45 + 0.55 * (fi * 0.09).cos().abs())
         } else {
             // Peak-max downsample across the bin window so sharp transients are preserved
@@ -267,29 +298,23 @@ pub fn paint_waveform_scrubber_with_duration(
             0.15
         };
 
-        let dist = ((i as f32) - playhead_idx).abs();
+        let dist = (fi - playhead_idx).abs();
         // Optical lens magnifier ripple within +/-4 slots of playhead (1.0 -> 1.24 + beat*0.18)
         let lens_scale = if dist < 4.5 {
-            let u = (dist / 4.5).clamp(0.0, 1.0);
+            let u = (dist * (1.0 / 4.5)).clamp(0.0, 1.0);
             let bell = 0.5 * (1.0 + (u * std::f32::consts::PI).cos());
-            let lift = if is_active {
-                0.24 + beat * 0.18 + rms * 0.08
-            } else {
-                0.10
-            };
-            1.0 + bell * lift
+            1.0 + bell * lens_lift
         } else {
             1.0
         };
         let acoustic_ripple = if is_active && dist < 6.0 {
-            let gauss = (-(dist * dist) / 10.0).exp();
-            gauss * (rms * 0.12 + sub_bass * 0.10)
+            (-(dist * dist) * 0.1).exp() * ripple_gain
         } else {
             0.0
         };
 
-        let bar_h = (amp * wave_h * 0.84 * (lens_scale + acoustic_ripple)).clamp(3.0, wave_h);
-        let bx = ox + pad_x + (i as f32) * step_x + (step_x - bar_w) * 0.5;
+        let bar_h = (amp * bar_h_scale * (lens_scale + acoustic_ripple)).clamp(3.0, wave_h);
+        let bx = base_x + fi * step_x;
         let by = center_y - bar_h * 0.5;
 
         let is_played = frac <= progress;
@@ -297,37 +322,34 @@ pub fn paint_waveform_scrubber_with_duration(
         let is_hover_behind = hover.is_some_and(|hp| frac < progress && frac >= hp);
 
         let mut bar_col = if is_played {
-            let alpha = if is_hover_behind { 0.56 } else { 0.96 };
             // Smooth luminous gradient along played bars warming toward Ember (#ff4704) near playhead
-            let trail_span = (desired_bars as f32 * 0.24).clamp(6.0, 22.0);
-            let approach =
-                (1.0 - (playhead_idx - (i as f32)).max(0.0) / trail_span).clamp(0.0, 1.0);
-            let approach_curve = approach * approach;
-            let ember_tint = approach_curve * if is_active { 0.62 + beat * 0.34 } else { 0.38 };
-            let grad_col = lerp_hsla(
-                palette.waveform_played,
-                palette.spark_ember,
-                ember_tint.clamp(0.0, 1.0),
-            );
-            with_alpha(grad_col, alpha)
+            let trail_delta = (playhead_idx - fi).max(0.0);
+            if trail_delta >= trail_span {
+                if is_hover_behind {
+                    played_hover_behind_col
+                } else {
+                    played_plain_col
+                }
+            } else {
+                let approach = (1.0 - trail_delta * inv_trail_span).clamp(0.0, 1.0);
+                let ember_tint = (approach * approach * ember_gain).clamp(0.0, 1.0);
+                let alpha = if is_hover_behind { 0.56 } else { 0.96 };
+                lerp_rgba_with_alpha(played_rgba, ember_rgba, ember_tint, alpha)
+            }
         } else if is_hover_ahead {
-            with_alpha(hover_ahead_col, 0.78)
+            hover_ahead_paint
         } else {
-            with_alpha(palette.waveform_unplayed, 0.88)
+            unplayed_paint
         };
 
         // Crisp Ember Orange (#ff4704) ignition on bars immediately straddling the live playhead
         if dist < 1.55 {
-            let spark_mix =
-                (1.0 - dist / 1.55) * if is_active { 0.68 + beat * 0.32 } else { 0.44 };
-            bar_col = with_alpha(
-                lerp_hsla(bar_col, palette.spark_ember, spark_mix.clamp(0.0, 1.0)),
-                1.0,
-            );
+            let spark_mix = ((1.0 - dist * (1.0 / 1.55)) * spark_gain).clamp(0.0, 1.0);
+            bar_col = lerp_rgba_with_alpha(Rgba::from(bar_col), ember_rgba, spark_mix, 1.0);
         }
 
         let bar_bounds = Bounds::new(point(px(bx), px(by)), size(px(bar_w), px(bar_h)));
-        window.paint_quad(fill(bar_bounds, bar_col).corner_radii(Corners::all(px(bar_w * 0.5))));
+        window.paint_quad(fill(bar_bounds, bar_col).corner_radii(bar_radius));
     }
 
     // Resolve total duration for chapter/sponsor normalization
@@ -664,17 +686,18 @@ pub fn paint_eq_curve_pro(
     };
 
     let (pad_x, pad_y, inner_w, inner_h, zero_y) = eq_curve_layout(ox, oy, w, h);
+    let y_min = oy + pad_y;
+    let y_max = y_min + inner_h;
+    let inv_12_half_h = (inner_h * 0.5) / 12.0;
+    let grid_strong = with_alpha(palette.border_strong, 0.85);
+    let grid_hair = with_alpha(palette.border_hairline, 0.65);
+    let vtick_col = with_alpha(palette.border_hairline, 0.35);
 
     // 1. Architectural hairline dB gridlines (+12, +6, 0, -6, -12 dB)
     for step in 0..=4 {
-        let frac = (step as f32) / 4.0;
-        let gy = oy + pad_y + frac * inner_h;
-        let is_center = step == 2;
-        let col = if is_center {
-            with_alpha(palette.border_strong, 0.85)
-        } else {
-            with_alpha(palette.border_hairline, 0.65)
-        };
+        let frac = (step as f32) * 0.25;
+        let gy = y_min + frac * inner_h;
+        let col = if step == 2 { grid_strong } else { grid_hair };
         let line_bounds = Bounds::new(
             point(px(ox + pad_x), px(gy - 0.5)),
             size(px(inner_w), px(1.0)),
@@ -689,7 +712,7 @@ pub fn paint_eq_curve_pro(
         0.0
     };
     if preamp.abs() > 0.15 {
-        let preamp_y = zero_y - (preamp / 12.0) * (inner_h * 0.5);
+        let preamp_y = zero_y - preamp * inv_12_half_h;
         let preamp_bounds = Bounds::new(
             point(px(ox + pad_x), px(preamp_y - 0.5)),
             size(px(inner_w), px(1.0)),
@@ -700,41 +723,35 @@ pub fn paint_eq_curve_pro(
 
     // Compute 10 band control points (visualized including preamp shift clamped to -12..+12)
     let mut pts: [(f32, f32); 10] = [(0.0, 0.0); 10];
-    for i in 0..10 {
-        let t = (i as f32) / 9.0;
-        let db = if gains_db[i].is_finite() {
-            gains_db[i].clamp(-12.0, 12.0)
+    for (i, (pt, &gain)) in pts.iter_mut().zip(gains_db.iter()).enumerate() {
+        let t = (i as f32) * (1.0 / 9.0);
+        let db = if gain.is_finite() {
+            gain.clamp(-12.0, 12.0)
         } else {
             0.0
         };
         let effective_db = (db + preamp * 0.5).clamp(-12.0, 12.0);
         let x = ox + pad_x + t * inner_w;
-        let y = zero_y - (effective_db / 12.0) * (inner_h * 0.5);
-        pts[i] = (x, y);
+        let y = zero_y - effective_db * inv_12_half_h;
+        *pt = (x, y);
 
         // Subtle vertical band hairline
-        let vtick = Bounds::new(
-            point(px(x - 0.5), px(oy + pad_y)),
-            size(px(1.0), px(inner_h)),
-        );
-        window.paint_quad(fill(vtick, with_alpha(palette.border_hairline, 0.35)));
+        let vtick = Bounds::new(point(px(x - 0.5), px(y_min)), size(px(1.0), px(inner_h)));
+        window.paint_quad(fill(vtick, vtick_col));
     }
 
-    // 2. Sample smooth Catmull-Rom spline through all 10 bands
-    let samples = sample_catmull_rom_eq(&pts, 10);
+    // 2. Sample smooth Catmull-Rom spline into a zero-alloc fixed stack array (91 points)
+    let samples = sample_catmull_rom_eq_stack(&pts);
     let curve_opacity = if bypass { 0.32 } else { 1.0 };
 
     // 3. Soft translucent tinted area fill between spline and 0 dB center axis
-    if samples.len() >= 2 {
+    {
         let mut area_builder = PathBuilder::fill();
         area_builder.move_to(point(px(samples[0].0), px(zero_y)));
         for &(sx, sy) in &samples {
-            area_builder.line_to(point(
-                px(sx),
-                px(sy.clamp(oy + pad_y, oy + pad_y + inner_h)),
-            ));
+            area_builder.line_to(point(px(sx), px(sy.clamp(y_min, y_max))));
         }
-        let last = samples[samples.len() - 1];
+        let last = samples[EQ_SPLINE_POINTS - 1];
         area_builder.line_to(point(px(last.0), px(zero_y)));
         area_builder.close();
         if let Ok(area_path) = area_builder.build() {
@@ -749,15 +766,9 @@ pub fn paint_eq_curve_pro(
 
         // 4. Crisp 2.0px stroked spline curve
         let mut stroke_builder = PathBuilder::stroke(px(2.0));
-        stroke_builder.move_to(point(
-            px(samples[0].0),
-            px(samples[0].1.clamp(oy + pad_y, oy + pad_y + inner_h)),
-        ));
+        stroke_builder.move_to(point(px(samples[0].0), px(samples[0].1.clamp(y_min, y_max))));
         for &(sx, sy) in &samples[1..] {
-            stroke_builder.line_to(point(
-                px(sx),
-                px(sy.clamp(oy + pad_y, oy + pad_y + inner_h)),
-            ));
+            stroke_builder.line_to(point(px(sx), px(sy.clamp(y_min, y_max))));
         }
         if let Ok(stroke_path) = stroke_builder.build() {
             let curve_grad = if bypass {
@@ -868,18 +879,60 @@ fn eq_curve_layout(ox: f32, oy: f32, w: f32, h: f32) -> (f32, f32, f32, f32, f32
     (pad_x, pad_y, inner_w, inner_h, zero_y)
 }
 
-/// Evaluate a centripetal-like clamped Catmull-Rom spline across the 10 EQ control points.
-pub(crate) fn sample_catmull_rom_eq(pts: &[(f32, f32); 10], subdivisions: usize) -> Vec<(f32, f32)> {
-    let mut out = Vec::with_capacity(9 * subdivisions + 1);
+const EQ_SPLINE_SUBDIVISIONS: usize = 10;
+pub(crate) const EQ_SPLINE_POINTS: usize = 9 * EQ_SPLINE_SUBDIVISIONS + 1;
+
+/// Evaluate a zero-allocation stack-resident Catmull-Rom spline across the 10 EQ control points
+/// (`91` vertices at 10 subdivisions/segment) for 120Hz spring-animated EQ rendering.
+pub(crate) fn sample_catmull_rom_eq_stack(pts: &[(f32, f32); 10]) -> [(f32, f32); EQ_SPLINE_POINTS] {
+    let mut out = [(0.0_f32, 0.0_f32); EQ_SPLINE_POINTS];
+    let inv_steps = 1.0 / (EQ_SPLINE_SUBDIVISIONS as f32);
+    let mut write_idx = 0usize;
     for seg in 0usize..9 {
         let p0 = pts[seg.saturating_sub(1)];
         let p1 = pts[seg];
         let p2 = pts[seg + 1];
         let p3 = pts[(seg + 2).min(9)];
 
-        let steps = subdivisions.max(1);
+        let ax = 2.0 * p1.0;
+        let bx = -p0.0 + p2.0;
+        let cx = 2.0 * p0.0 - 5.0 * p1.0 + 4.0 * p2.0 - p3.0;
+        let dx = -p0.0 + 3.0 * p1.0 - 3.0 * p2.0 + p3.0;
+
+        let ay = 2.0 * p1.1;
+        let by = -p0.1 + p2.1;
+        let cy = 2.0 * p0.1 - 5.0 * p1.1 + 4.0 * p2.1 - p3.1;
+        let dy = -p0.1 + 3.0 * p1.1 - 3.0 * p2.1 + p3.1;
+
+        for s in 0..EQ_SPLINE_SUBDIVISIONS {
+            let t = (s as f32) * inv_steps;
+            let t2 = t * t;
+            let t3 = t2 * t;
+            out[write_idx] = (
+                0.5 * (ax + bx * t + cx * t2 + dx * t3),
+                0.5 * (ay + by * t + cy * t2 + dy * t3),
+            );
+            write_idx += 1;
+        }
+    }
+    out[EQ_SPLINE_POINTS - 1] = pts[9];
+    out
+}
+
+/// Evaluate a centripetal-like clamped Catmull-Rom spline across the 10 EQ control points.
+#[cfg(test)]
+pub(crate) fn sample_catmull_rom_eq(pts: &[(f32, f32); 10], subdivisions: usize) -> Vec<(f32, f32)> {
+    let steps = subdivisions.max(1);
+    let inv_steps = 1.0 / (steps as f32);
+    let mut out = Vec::with_capacity(9 * steps + 1);
+    for seg in 0usize..9 {
+        let p0 = pts[seg.saturating_sub(1)];
+        let p1 = pts[seg];
+        let p2 = pts[seg + 1];
+        let p3 = pts[(seg + 2).min(9)];
+
         for s in 0..steps {
-            let t = (s as f32) / (steps as f32);
+            let t = (s as f32) * inv_steps;
             let t2 = t * t;
             let t3 = t2 * t;
             let x = 0.5
@@ -1522,32 +1575,39 @@ pub fn paint_pulse_visualizer(
         window.paint_quad(fill(b, grad));
     }
 
-    // Twin delicate multi-harmonic sine/spline curves sweeping horizontally behind focal center
+    // Twin delicate multi-harmonic sine/spline curves sweeping horizontally behind focal center.
+    // Uses precomputed envelope LUT + angle-addition phasor stepping to replace 390 trig & 65 powf
+    // calls per frame with 12 sin_cos calls + pure FMA multiplies!
     let wave_x0 = ox + axis_margin * 0.5;
     let wave_w = (w - axis_margin).max(32.0);
-    let segments: usize = 64;
+    const SEGMENTS: usize = 64;
+    let inv_segments = 1.0 / (SEGMENTS as f32);
     let max_amp = (h * 0.14).clamp(18.0, 74.0) * scale;
     let amp_primary = max_amp * (0.14 + (vocal * 0.56 + mid * 0.30 + beat * 0.14) * live);
     let amp_secondary = max_amp * (0.10 + (mid * 0.44 + low_mid * 0.28 + treble * 0.24) * live);
 
+    let wave_env = pulse_wave_envelope_lut();
+    let step_x = wave_w * inv_segments;
+
+    // 6 harmonic phasors: (sin_cur, cos_cur, sin_step, cos_step)
+    let mut ph_1a = Phasor::new(-t * 1.45, std::f32::consts::TAU * 2.0 * inv_segments);
+    let mut ph_1b = Phasor::new(t * 2.10, std::f32::consts::TAU * 4.5 * inv_segments);
+    let mut ph_1c = Phasor::new(-t * 2.85, std::f32::consts::TAU * 7.0 * inv_segments);
+    let mut ph_2a = Phasor::new(t * 1.18 + 1.15, std::f32::consts::TAU * 2.5 * inv_segments);
+    let mut ph_2b = Phasor::new(-t * 1.92, std::f32::consts::TAU * 5.5 * inv_segments);
+    let mut ph_2c = Phasor::new(t * 2.60, std::f32::consts::TAU * 9.0 * inv_segments);
+
     let mut primary_curve = PathBuilder::stroke(px(1.55));
     let mut secondary_curve = PathBuilder::stroke(px(1.10));
-    for i in 0..=segments {
-        let u = (i as f32) / (segments as f32);
-        let x = wave_x0 + u * wave_w;
-        // Smooth edge feathering so curves dissolve effortlessly before viewport borders
-        let env = (u * std::f32::consts::PI).sin().max(0.0).powf(1.35);
-        let band_idx = ((u * 48.0).round() as usize).min(63);
+    for (i, &env) in wave_env.iter().enumerate() {
+        let x = wave_x0 + (i as f32) * step_x;
+        let band_idx = ((i * 3) / 4).min(63);
         let band_v = clamp01(metrics.bands[band_idx]) * live;
 
-        let p1 = (u * std::f32::consts::TAU * 2.0 - t * 1.45).sin() * 0.62
-            + (u * std::f32::consts::TAU * 4.5 + t * 2.10).sin() * 0.24
-            + (u * std::f32::consts::TAU * 7.0 - t * 2.85).cos() * (0.14 + band_v * 0.28);
+        let p1 = ph_1a.sin * 0.62 + ph_1b.sin * 0.24 + ph_1c.cos * (0.14 + band_v * 0.28);
         let y1 = cy + p1 * amp_primary * env;
 
-        let p2 = (u * std::f32::consts::TAU * 2.5 + t * 1.18 + 1.15).sin() * 0.58
-            + (u * std::f32::consts::TAU * 5.5 - t * 1.92).cos() * 0.28
-            + (u * std::f32::consts::TAU * 9.0 + t * 2.60).sin() * (0.14 + band_v * 0.22);
+        let p2 = ph_2a.sin * 0.58 + ph_2b.cos * 0.28 + ph_2c.sin * (0.14 + band_v * 0.22);
         let y2 = cy + p2 * amp_secondary * env;
 
         let pt1 = point(px(x), px(y1));
@@ -1559,6 +1619,13 @@ pub fn paint_pulse_visualizer(
             primary_curve.line_to(pt1);
             secondary_curve.line_to(pt2);
         }
+
+        ph_1a.step();
+        ph_1b.step();
+        ph_1c.step();
+        ph_2a.step();
+        ph_2b.step();
+        ph_2c.step();
     }
 
     if let Ok(path1) = primary_curve.build() {
@@ -1654,25 +1721,25 @@ pub fn paint_pulse_visualizer(
         ));
     }
 
-    // Slowly rotating compass vernier ticks (`vinyl_angle_rad * 0.25`)
-    let compass_rot = angle_base * 0.25;
+    // Slowly rotating compass vernier ticks (`vinyl_angle_rad * 0.25`) using 1 sin_cos + 12-entry LUT
+    let compass_rot = angle_base * 0.25 - std::f32::consts::FRAC_PI_2;
+    let (comp_s, comp_c) = compass_rot.sin_cos();
+    let compass_lut = pulse_compass_unit_lut();
     let mut minor_ticks = PathBuilder::stroke(px(1.0));
     let mut major_ticks = PathBuilder::stroke(px(1.45));
-    for i in 0usize..12 {
-        let theta = compass_rot - std::f32::consts::FRAC_PI_2
-            + (i as f32) * (std::f32::consts::TAU / 12.0);
-        let (sin_t, cos_t) = theta.sin_cos();
-        let is_cardinal = i.is_multiple_of(3);
-        if is_cardinal {
-            let r_a = ring2_r - 4.0 * scale;
-            let r_b = ring3_r + 7.0 * scale;
-            major_ticks.move_to(point(px(cx + cos_t * r_a), px(cy + sin_t * r_a)));
-            major_ticks.line_to(point(px(cx + cos_t * r_b), px(cy + sin_t * r_b)));
+    let maj_a = ring2_r - 4.0 * scale;
+    let maj_b = ring3_r + 7.0 * scale;
+    let min_a = ring3_r - 4.5 * scale;
+    let min_b = ring3_r + 3.5 * scale;
+    for (i, &(uc, us)) in compass_lut.iter().enumerate() {
+        let cos_t = uc * comp_c - us * comp_s;
+        let sin_t = us * comp_c + uc * comp_s;
+        if i.is_multiple_of(3) {
+            major_ticks.move_to(point(px(cx + cos_t * maj_a), px(cy + sin_t * maj_a)));
+            major_ticks.line_to(point(px(cx + cos_t * maj_b), px(cy + sin_t * maj_b)));
         } else {
-            let r_a = ring3_r - 4.5 * scale;
-            let r_b = ring3_r + 3.5 * scale;
-            minor_ticks.move_to(point(px(cx + cos_t * r_a), px(cy + sin_t * r_a)));
-            minor_ticks.line_to(point(px(cx + cos_t * r_b), px(cy + sin_t * r_b)));
+            minor_ticks.move_to(point(px(cx + cos_t * min_a), px(cy + sin_t * min_a)));
+            minor_ticks.line_to(point(px(cx + cos_t * min_b), px(cy + sin_t * min_b)));
         }
     }
     if let Ok(path) = minor_ticks.build() {
@@ -1682,11 +1749,10 @@ pub fn paint_pulse_visualizer(
         window.paint_path(path, with_alpha(chrome_line, (0.34 + 0.14 * atm + 0.10 * gt).clamp(0.22, 0.62)));
     }
 
-    // Precision Ember index jewel pip at 0-degree north compass pointer
-    let north_theta = compass_rot - std::f32::consts::FRAC_PI_2;
+    // Precision Ember index jewel pip at 0-degree north compass pointer (reuses comp_c/comp_s!)
     let pip_r = ring3_r + 11.0 * scale;
-    let pip_x = cx + north_theta.cos() * pip_r;
-    let pip_y = cy + north_theta.sin() * pip_r;
+    let pip_x = cx + comp_c * pip_r;
+    let pip_y = cy + comp_s * pip_r;
     let pip_sz = (2.3 + beat * 0.9 * live) * scale;
     window.paint_quad(
         fill(
@@ -1698,14 +1764,31 @@ pub fn paint_pulse_visualizer(
 
     // -------------------------------------------------------------------------
     // 4. 64-Band Bark Radial Harmonic Crown (`r = 98..162px`, Cobalt -> Rose -> Ember)
-    // Quiet/idle needles batch into 3 sector paths (low/mid/high) to eliminate redundant
-    // per-needle PathBuilder allocations when paused or on sparse frequency bands.
+    // Uses 1 sin_cos + 64-entry unit-circle LUT, fast sqrt curve (0 powf calls), pre-converted
+    // RGBA color anchors, and 16 chromatic sector PathBuilders (4x fewer allocations than 64
+    // per-needle paths when playing, <=3 sector paths when paused/idle!).
     // -------------------------------------------------------------------------
     let inner_base = (98.0 + sub * 3.8 * live) * scale;
     let max_reach = 64.0 * scale;
-    let crown_rot = angle_base * 0.08;
+    let reach_scale = max_reach * (0.90 + beat * 0.16 * live);
+    let min_needle_len = 4.5 * scale;
+    let r1_cap = 172.0 * scale;
+    let crown_theta0 = angle_base * 0.08 - std::f32::consts::FRAC_PI_2;
+    let (crown_s, crown_c) = crown_theta0.sin_cos();
     let needle_w = (2.15 * scale).clamp(1.3, 2.4);
+    let cap_r = needle_w * 0.56;
+    let cap_radii = Corners::all(px(cap_r));
+    let unit64 = pulse_crown_unit_lut();
 
+    let ink_rgba = Rgba::from(ink_dark);
+    let white_rgba = Rgba::from(white);
+    let c_low_rgba = Rgba::from(c_low);
+    let c_mid_rgba = Rgba::from(c_mid);
+    let c_high_rgba = Rgba::from(c_high);
+    let tip_white_mix = (0.28 + gt * 0.24) * atm;
+    let beat_alpha_boost = beat * 0.08 * live;
+
+    // 3 quiet baseline sector builders for paused/silent frequency bands
     let mut quiet_low = PathBuilder::stroke(px(needle_w));
     let mut quiet_mid = PathBuilder::stroke(px(needle_w));
     let mut quiet_high = PathBuilder::stroke(px(needle_w));
@@ -1713,93 +1796,115 @@ pub fn paint_pulse_visualizer(
     let mut has_quiet_mid = false;
     let mut has_quiet_high = false;
 
-    for i in 0..64 {
-        let prev = clamp01(metrics.bands[(i + 63) % 64]);
-        let cur = clamp01(metrics.bands[i]);
-        let next = clamp01(metrics.bands[(i + 1) % 64]);
-        // Gentle 3-tap acoustic smoothing for sculptural harmonic sweep
-        let smoothed = prev * 0.20 + cur * 0.60 + next * 0.20;
-        let idle_whisper = 0.06 + 0.04 * (t * 1.4 + (i as f32) * 0.35).sin().abs();
-        let energy = if is_playing {
-            (smoothed * 0.92 + rms * 0.08).clamp(0.05, 1.0)
-        } else {
-            idle_whisper
-        };
+    // 16 chromatic sectors (4 adjacent Bark bands per sector) -> max 16 PathBuilders instead of 64!
+    for sector in 0usize..16 {
+        let base_i = sector * 4;
+        let mut active_builder: Option<PathBuilder> = None;
+        let mut sector_peak_energy = 0.0_f32;
 
-        let len = (4.5 * scale) + (energy.powf(0.88) * max_reach * (0.90 + beat * 0.16 * live));
-        let r0 = inner_base;
-        let r1 = (r0 + len).min(172.0 * scale);
+        // Precompute the sector's midpoint hue once (4 adjacent needles span only 22.5 deg)
+        let sector_frac = ((base_i as f32) + 1.5) * (1.0 / 64.0);
+        let sector_hue_rgba = pulse_crown_rgba(sector_frac, c_low_rgba, c_mid_rgba, c_high_rgba);
 
-        let theta = crown_rot - std::f32::consts::FRAC_PI_2
-            + (i as f32) * (std::f32::consts::TAU / 64.0);
-        let (sin_t, cos_t) = theta.sin_cos();
-
-        let p0 = point(px(cx + cos_t * r0), px(cy + sin_t * r0));
-        let p1 = point(px(cx + cos_t * r1), px(cy + sin_t * r1));
-
-        // Batch quiet vernier baseline needles into 3 sector paths (zero wasted allocs at rest)
-        if energy <= 0.14 {
-            if i < 22 {
-                quiet_low.move_to(p0);
-                quiet_low.line_to(p1);
-                has_quiet_low = true;
-            } else if i < 43 {
-                quiet_mid.move_to(p0);
-                quiet_mid.line_to(p1);
-                has_quiet_mid = true;
+        for offset in 0usize..4 {
+            let i = base_i + offset;
+            let prev = clamp01(metrics.bands[(i + 63) & 63]);
+            let cur = clamp01(metrics.bands[i]);
+            let next = clamp01(metrics.bands[(i + 1) & 63]);
+            // Gentle 3-tap acoustic smoothing for sculptural harmonic sweep
+            let smoothed = prev * 0.20 + cur * 0.60 + next * 0.20;
+            let energy = if is_playing {
+                (smoothed * 0.92 + rms * 0.08).clamp(0.05, 1.0)
             } else {
-                quiet_high.move_to(p0);
-                quiet_high.line_to(p1);
-                has_quiet_high = true;
+                0.06 + 0.04 * (t * 1.4 + (i as f32) * 0.35).sin().abs()
+            };
+
+            // Fast monotonic x^0.88 curve via single-cycle fsqrt (eliminates 64 powf/frame)
+            let curved = energy * 0.76 + energy.sqrt() * 0.24;
+            let r1 = (inner_base + min_needle_len + curved * reach_scale).min(r1_cap);
+
+            let (uc, us) = unit64[i];
+            let cos_t = uc * crown_c - us * crown_s;
+            let sin_t = us * crown_c + uc * crown_s;
+
+            let p0 = point(px(cx + cos_t * inner_base), px(cy + sin_t * inner_base));
+            let p1_x = cx + cos_t * r1;
+            let p1_y = cy + sin_t * r1;
+            let p1 = point(px(p1_x), px(p1_y));
+
+            if energy <= 0.14 {
+                if i < 22 {
+                    quiet_low.move_to(p0);
+                    quiet_low.line_to(p1);
+                    has_quiet_low = true;
+                } else if i < 43 {
+                    quiet_mid.move_to(p0);
+                    quiet_mid.line_to(p1);
+                    has_quiet_mid = true;
+                } else {
+                    quiet_high.move_to(p0);
+                    quiet_high.line_to(p1);
+                    has_quiet_high = true;
+                }
+                continue;
             }
-            continue;
+
+            if energy > sector_peak_energy {
+                sector_peak_energy = energy;
+            }
+            let builder = active_builder.get_or_insert_with(|| PathBuilder::stroke(px(needle_w)));
+            builder.move_to(p0);
+            builder.line_to(p1);
+
+            // Crisp rounded optical tip bead on energetic harmonic peaks
+            if energy > 0.24 {
+                let needle_rgba =
+                    pulse_needle_rgba(sector_hue_rgba, ink_rgba, white_rgba, energy, atm, gt);
+                let alpha = (0.34 + energy * 0.62 + beat_alpha_boost).clamp(0.28, 0.96);
+                let tip_col = lerp_rgba_with_alpha(needle_rgba, white_rgba, tip_white_mix, alpha);
+                window.paint_quad(
+                    fill(circle_bounds(p1_x, p1_y, cap_r), tip_col).corner_radii(cap_radii),
+                );
+            }
         }
 
-        // Harmonious spectral color sweep around the dial: Cobalt -> Rose -> Ember -> Cobalt
-        let frac = (i as f32) / 64.0;
-        let base_hue = pulse_crown_color(frac, c_low, c_mid, c_high);
-        let needle_col = if atm < 0.5 {
-            // Editorial Light: architectural ink at low energy igniting into rich Cobalt/Rose/Ember
-            let ignite = (0.35 + energy * 0.65).clamp(0.0, 1.0);
-            lerp_hsla(lerp_hsla(ink_dark, base_hue, ignite), base_hue, atm * 2.0)
-        } else {
-            // Obsidian / Dark Glass: luminous jewel precision warming slightly toward specular chalk at peaks
-            lerp_hsla(base_hue, white, (energy * 0.22 + gt * 0.12).clamp(0.0, 0.36))
-        };
-        let alpha = (0.34 + energy * 0.62 + beat * 0.08 * live).clamp(0.28, 0.96);
-
-        let mut needle = PathBuilder::stroke(px(needle_w));
-        needle.move_to(p0);
-        needle.line_to(p1);
-        if let Ok(path) = needle.build() {
-            window.paint_path(path, with_alpha(needle_col, alpha));
-        }
-
-        // Crisp rounded optical tip bead on energetic harmonic peaks
-        if energy > 0.24 {
-            let cap_r = needle_w * 0.56;
-            let tip_col = lerp_hsla(needle_col, white, (0.28 + gt * 0.24) * atm);
-            window.paint_quad(
-                fill(circle_bounds(cx + cos_t * r1, cy + sin_t * r1, cap_r), with_alpha(tip_col, alpha))
-                    .corner_radii(Corners::all(px(cap_r))),
-            );
+        if let Some(builder) = active_builder {
+            if let Ok(path) = builder.build() {
+                let sector_rgba = pulse_needle_rgba(
+                    sector_hue_rgba,
+                    ink_rgba,
+                    white_rgba,
+                    sector_peak_energy,
+                    atm,
+                    gt,
+                );
+                let alpha =
+                    (0.34 + sector_peak_energy * 0.62 + beat_alpha_boost).clamp(0.28, 0.96);
+                let col: Hsla = Rgba {
+                    a: alpha,
+                    ..sector_rgba
+                }
+                .into();
+                window.paint_path(path, col);
+            }
         }
     }
 
     let quiet_alpha = (0.36 + 0.08 * atm + 0.06 * gt).clamp(0.28, 0.56);
-    for (has_any, builder, sector_col) in [
-        (has_quiet_low, quiet_low, c_low),
-        (has_quiet_mid, quiet_mid, c_mid),
-        (has_quiet_high, quiet_high, c_high),
+    for (has_any, builder, sector_rgba) in [
+        (has_quiet_low, quiet_low, c_low_rgba),
+        (has_quiet_mid, quiet_mid, c_mid_rgba),
+        (has_quiet_high, quiet_high, c_high_rgba),
     ] {
         if has_any {
             if let Ok(path) = builder.build() {
                 let col = if atm < 0.5 {
-                    lerp_hsla(lerp_hsla(ink_dark, sector_col, 0.42), sector_col, atm * 2.0)
+                    let ink_mix = lerp_rgba_raw(ink_rgba, sector_rgba, 0.42);
+                    lerp_rgba_with_alpha(ink_mix, sector_rgba, atm * 2.0, quiet_alpha)
                 } else {
-                    lerp_hsla(sector_col, white, gt * 0.12)
+                    lerp_rgba_with_alpha(sector_rgba, white_rgba, gt * 0.12, quiet_alpha)
                 };
-                window.paint_path(path, with_alpha(col, quiet_alpha));
+                window.paint_path(path, col);
             }
         }
     }
@@ -1807,20 +1912,120 @@ pub fn paint_pulse_visualizer(
 
 /// Seamless periodic 3-stop harmonic color ring: Cobalt (`#0447ff`) -> Rose (`#ff3d8b`) ->
 /// Ember (`#ff4704`) -> Cobalt so there is zero color seam at 12 o'clock on the 64-band crown.
+#[cfg(test)]
 #[inline]
 pub(crate) fn pulse_crown_color(frac: f32, c_low: Hsla, c_mid: Hsla, c_high: Hsla) -> Hsla {
+    pulse_crown_rgba(
+        frac,
+        Rgba::from(c_low),
+        Rgba::from(c_mid),
+        Rgba::from(c_high),
+    )
+    .into()
+}
+
+/// Pure-RGBA periodic 3-stop harmonic ring (zero intermediate `Hsla` conversions in hot loops).
+#[inline]
+fn pulse_crown_rgba(frac: f32, c_low: Rgba, c_mid: Rgba, c_high: Rgba) -> Rgba {
     let f = if frac.is_finite() {
         frac.rem_euclid(1.0)
     } else {
         0.0
     };
     if f < (1.0 / 3.0) {
-        lerp_hsla(c_low, c_mid, f * 3.0)
+        lerp_rgba_raw(c_low, c_mid, f * 3.0)
     } else if f < (2.0 / 3.0) {
-        lerp_hsla(c_mid, c_high, (f - 1.0 / 3.0) * 3.0)
+        lerp_rgba_raw(c_mid, c_high, (f - 1.0 / 3.0) * 3.0)
     } else {
-        lerp_hsla(c_high, c_low, (f - 2.0 / 3.0) * 3.0)
+        lerp_rgba_raw(c_high, c_low, (f - 2.0 / 3.0) * 3.0)
     }
+}
+
+#[inline]
+fn pulse_needle_rgba(
+    base_hue: Rgba,
+    ink_dark: Rgba,
+    white: Rgba,
+    energy: f32,
+    atm: f32,
+    gt: f32,
+) -> Rgba {
+    if atm < 0.5 {
+        let ignite = (0.35 + energy * 0.65).clamp(0.0, 1.0);
+        let ink_to_hue = lerp_rgba_raw(ink_dark, base_hue, ignite);
+        lerp_rgba_raw(ink_to_hue, base_hue, atm * 2.0)
+    } else {
+        lerp_rgba_raw(base_hue, white, (energy * 0.22 + gt * 0.12).clamp(0.0, 0.36))
+    }
+}
+
+/// Angle-addition unit phasor for zero-trig harmonic curve stepping.
+struct Phasor {
+    sin: f32,
+    cos: f32,
+    d_sin: f32,
+    d_cos: f32,
+}
+
+impl Phasor {
+    #[inline]
+    fn new(start_rad: f32, step_rad: f32) -> Self {
+        let (sin, cos) = start_rad.sin_cos();
+        let (d_sin, d_cos) = step_rad.sin_cos();
+        Self {
+            sin,
+            cos,
+            d_sin,
+            d_cos,
+        }
+    }
+
+    #[inline]
+    fn step(&mut self) {
+        let next_cos = self.cos * self.d_cos - self.sin * self.d_sin;
+        let next_sin = self.sin * self.d_cos + self.cos * self.d_sin;
+        self.cos = next_cos;
+        self.sin = next_sin;
+    }
+}
+
+/// One-time precomputed `sin(pi * u)^1.35` wave envelope LUT (`65` vertices).
+pub(crate) fn pulse_wave_envelope_lut() -> &'static [f32; 65] {
+    static LUT: OnceLock<[f32; 65]> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut table = [0.0_f32; 65];
+        for (i, slot) in table.iter_mut().enumerate() {
+            let u = (i as f32) * (1.0 / 64.0);
+            *slot = (u * std::f32::consts::PI).sin().max(0.0).powf(1.35);
+        }
+        table
+    })
+}
+
+/// One-time precomputed 12-point unit circle `(cos, sin)` LUT for rotating compass ticks.
+fn pulse_compass_unit_lut() -> &'static [(f32, f32); 12] {
+    static LUT: OnceLock<[(f32, f32); 12]> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut table = [(0.0_f32, 0.0_f32); 12];
+        for (i, slot) in table.iter_mut().enumerate() {
+            let (s, c) = ((i as f32) * (std::f32::consts::TAU / 12.0)).sin_cos();
+            *slot = (c, s);
+        }
+        table
+    })
+}
+
+/// One-time precomputed 64-point unit circle `(cos, sin)` LUT for the 64-band radial crown.
+pub(crate) fn pulse_crown_unit_lut() -> &'static [(f32, f32); 64] {
+    static LUT: OnceLock<[(f32, f32); 64]> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut table = [(0.0_f32, 0.0_f32); 64];
+        for (i, slot) in table.iter_mut().enumerate() {
+            let (s, c) = ((i as f32) * (std::f32::consts::TAU / 64.0)).sin_cos();
+            *slot = (c, s);
+        }
+        table
+    })
 }
 
 /// Validate that a `Bounds<Pixels>` has finite coordinates and meets minimum dimensions,
@@ -1900,17 +2105,26 @@ fn with_alpha(color: Hsla, alpha: f32) -> Hsla {
 }
 
 #[inline]
-fn lerp_hsla(a: Hsla, b: Hsla, t: f32) -> Hsla {
+fn lerp_rgba_raw(a: Rgba, b: Rgba, t: f32) -> Rgba {
     let t = clamp01(t);
-    let ra = Rgba::from(a);
-    let rb = Rgba::from(b);
     Rgba {
-        r: ra.r + (rb.r - ra.r) * t,
-        g: ra.g + (rb.g - ra.g) * t,
-        b: ra.b + (rb.b - ra.b) * t,
-        a: ra.a + (rb.a - ra.a) * t,
+        r: a.r + (b.r - a.r) * t,
+        g: a.g + (b.g - a.g) * t,
+        b: a.b + (b.b - a.b) * t,
+        a: a.a + (b.a - a.a) * t,
     }
-    .into()
+}
+
+#[inline]
+fn lerp_rgba_with_alpha(a: Rgba, b: Rgba, t: f32, alpha: f32) -> Hsla {
+    let mut mixed = lerp_rgba_raw(a, b, t);
+    mixed.a = clamp01(alpha);
+    mixed.into()
+}
+
+#[inline]
+fn lerp_hsla(a: Hsla, b: Hsla, t: f32) -> Hsla {
+    lerp_rgba_raw(Rgba::from(a), Rgba::from(b), t).into()
 }
 
 /// Helper for building a GPUI `Point<Pixels>` from raw coordinates.

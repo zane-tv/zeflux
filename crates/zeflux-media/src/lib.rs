@@ -35,7 +35,7 @@ use serde::{Deserialize, Serialize};
 use std::f32::consts::TAU;
 use std::hint::black_box;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::Instant;
@@ -172,9 +172,24 @@ pub fn benchmark_dsp_and_fft() -> DspFftBenchmark {
     }
 }
 
-struct MediaMetaState {
-    mode: PlaybackMode,
-    has_video: bool,
+#[inline]
+const fn mode_to_u8(mode: PlaybackMode) -> u8 {
+    match mode {
+        PlaybackMode::AudioStudio => 0,
+        PlaybackMode::CinemaVideo => 1,
+    }
+}
+
+#[inline]
+const fn mode_from_u8(v: u8) -> PlaybackMode {
+    match v {
+        1 => PlaybackMode::CinemaVideo,
+        _ => PlaybackMode::AudioStudio,
+    }
+}
+
+/// UI-configured DSP & Ambient settings (never mutated by audio/video/FFT background threads).
+struct DspAmbientMeta {
     dsp: DspSettings,
     ambient: AmbientSettings,
 }
@@ -186,8 +201,11 @@ pub struct MediaEngine {
     video: VideoController,
     fft: FftWorker,
     mic: MicInputTap,
-    meta: RwLock<MediaMetaState>,
+    mode: AtomicU8,
+    has_video: AtomicBool,
+    meta: RwLock<DspAmbientMeta>,
     waveform_peaks: Arc<RwLock<Vec<f32>>>,
+    waveform_non_empty: Arc<AtomicBool>,
     waveform_cancel: RwLock<Arc<AtomicBool>>,
 }
 
@@ -229,13 +247,14 @@ impl MediaEngine {
             video,
             fft,
             mic,
-            meta: RwLock::new(MediaMetaState {
-                mode: PlaybackMode::AudioStudio,
-                has_video: false,
+            mode: AtomicU8::new(mode_to_u8(PlaybackMode::AudioStudio)),
+            has_video: AtomicBool::new(false),
+            meta: RwLock::new(DspAmbientMeta {
                 dsp: DspSettings::default(),
                 ambient: AmbientSettings::default(),
             }),
             waveform_peaks: Arc::new(RwLock::new(Vec::new())),
+            waveform_non_empty: Arc::new(AtomicBool::new(false)),
             waveform_cancel: RwLock::new(Arc::new(AtomicBool::new(false))),
         })
     }
@@ -245,10 +264,10 @@ impl MediaEngine {
     /// ever linger while switching tracks or resolving a new YouTube URL.
     pub fn prepare_switch(&self) {
         self.cancel_waveform_task();
-        self.waveform_peaks.write().clear();
+        self.clear_waveform_peaks();
         self.decoder.prepare_switch();
         self.video.prepare_switch();
-        self.meta.write().has_video = false;
+        self.has_video.store(false, Ordering::Release);
     }
 
     /// Play a remote YouTube/HTTP audio stream with an optional adaptive video URL.
@@ -293,11 +312,9 @@ impl MediaEngine {
         let speed = self.audio.shared().playback_speed();
         let start = start_sec.max(0.0);
 
-        {
-            let mut m = self.meta.write();
-            m.mode = effective_mode;
-            m.has_video = has_video;
-        }
+        self.mode
+            .store(mode_to_u8(effective_mode), Ordering::Release);
+        self.has_video.store(has_video, Ordering::Release);
 
         self.decoder
             .load_and_play(AudioSource::RemoteUrl(audio_url), start, duration_sec);
@@ -330,11 +347,9 @@ impl MediaEngine {
             PlaybackMode::AudioStudio
         };
 
-        {
-            let mut m = self.meta.write();
-            m.mode = effective_mode;
-            m.has_video = has_video;
-        }
+        self.mode
+            .store(mode_to_u8(effective_mode), Ordering::Release);
+        self.has_video.store(has_video, Ordering::Release);
 
         self.decoder
             .load_and_play(AudioSource::LocalFile(path_buf.clone()), 0.0, None);
@@ -372,7 +387,7 @@ impl MediaEngine {
         self.cancel_waveform_task();
         self.decoder.stop();
         self.video.stop_and_clear();
-        self.meta.write().has_video = false;
+        self.has_video.store(false, Ordering::Release);
     }
 
     /// Gracefully shut down the entire media engine on application quit (idempotent).
@@ -384,12 +399,12 @@ impl MediaEngine {
     pub fn shutdown(&self) {
         self.mic.stop();
         self.cancel_waveform_task();
-        self.waveform_peaks.write().clear();
+        self.clear_waveform_peaks();
         self.decoder.shutdown();
         self.video.shutdown();
         self.fft.shutdown();
         self.audio.shutdown();
-        self.meta.write().has_video = false;
+        self.has_video.store(false, Ordering::Release);
     }
 
     /// Seek sample-accurately to `sec` seconds (both audio & active Cinema Video stay locked).
@@ -406,17 +421,16 @@ impl MediaEngine {
     /// - Switching `AudioStudio -> CinemaVideo`: spawns/resumes VideoToolbox synced to exact audio clock.
     pub fn set_mode(&self, mode: PlaybackMode) {
         let current_sec = self.audio.shared().position_sec();
-        let has_video = {
-            let mut m = self.meta.write();
-            if m.has_video {
-                m.mode = mode;
-            } else {
-                m.mode = PlaybackMode::AudioStudio;
-            }
-            m.has_video
+        let has_video = self.has_video.load(Ordering::Acquire);
+        let effective_mode = if has_video {
+            mode
+        } else {
+            PlaybackMode::AudioStudio
         };
+        self.mode
+            .store(mode_to_u8(effective_mode), Ordering::Release);
         if has_video {
-            self.video.set_mode(mode, current_sec);
+            self.video.set_mode(effective_mode, current_sec);
         }
     }
 
@@ -470,15 +484,19 @@ impl MediaEngine {
     /// Apply procedural Ambient Soundscape levels (Vinyl Crackle / Warm Rain / Brown Noise)
     /// and optional sleep timer minutes lock-free.
     pub fn set_ambient(&self, settings: AmbientSettings) {
-        let prev_sleep = self.meta.read().ambient.sleep_timer_mins;
         let shared = self.audio.shared();
         shared.dsp.apply_ambient_settings(&settings);
-        if settings.sleep_timer_mins != prev_sleep {
+        let sleep_changed = {
+            let mut m = self.meta.write();
+            let changed = settings.sleep_timer_mins != m.ambient.sleep_timer_mins;
+            m.ambient = settings;
+            changed
+        };
+        if sleep_changed {
             shared
                 .dsp
                 .set_sleep_timer_mins(settings.sleep_timer_mins, shared.sample_rate());
         }
-        self.meta.write().ambient = settings;
     }
 
     /// Configure or clear the cosine fade-out sleep timer in minutes (`None` or `Some(0)` cancels).
@@ -506,6 +524,10 @@ impl MediaEngine {
     }
 
     /// Capture an immutable, consistent snapshot of transport, timing, DSP, ambient & video state.
+    ///
+    /// Optimized for 120Hz UI polling: decoder state/duration, playback mode, video flags, transport clock,
+    /// volume, mute, mic, and sleep timer are all read via lock-free atomics (zero contention with
+    /// audio/video/FFT worker threads). Only UI-owned `DspSettings` & `AmbientSettings` use a read lock.
     pub fn snapshot(&self) -> PlayerSnapshot {
         let shared = self.audio.shared();
         // If sleep timer expired on RT thread, mirror Pause into decoder status cleanly
@@ -515,22 +537,25 @@ impl MediaEngine {
         }
 
         let (state, duration_sec, error) = self.decoder.status();
-        let meta = self.meta.read();
+        let (dsp, ambient) = {
+            let meta = self.meta.read();
+            (meta.dsp.clone(), meta.ambient)
+        };
         PlayerSnapshot {
             state,
             is_playing: shared.is_playing.load(Ordering::Relaxed),
-            mode: meta.mode,
+            mode: mode_from_u8(self.mode.load(Ordering::Acquire)),
             position_sec: shared.position_sec(),
             duration_sec,
             playback_speed: shared.playback_speed(),
             volume: shared.dsp.volume(),
             speaker_muted: self.audio.is_speaker_muted(),
             mic_active: self.mic.is_active(),
-            has_video: meta.has_video,
+            has_video: self.has_video.load(Ordering::Acquire),
             video_active: self.video.is_video_active(),
             sleep_timer_remaining_sec: shared.dsp.sleep_remaining_sec(shared.sample_rate()),
-            dsp: meta.dsp.clone(),
-            ambient: meta.ambient,
+            dsp,
+            ambient,
             error,
         }
     }
@@ -551,13 +576,28 @@ impl MediaEngine {
     }
 
     /// Latest computed 140-bar normalized waveform peak envelope (empty while analyzing or for remote streams).
+    /// Lock-free fast-path returns an empty `Vec` without touching the `RwLock` when no peaks are loaded.
     pub fn waveform_peaks(&self) -> Vec<f32> {
+        if !self.waveform_non_empty.load(Ordering::Acquire) {
+            return Vec::new();
+        }
         self.waveform_peaks.read().clone()
     }
 
     /// Supply pre-cached waveform peaks (e.g. loaded from `ZefluxStore::get_waveform_peaks`).
     pub fn set_waveform_peaks(&self, peaks: Vec<f32>) {
-        *self.waveform_peaks.write() = peaks;
+        let non_empty = !peaks.is_empty();
+        let mut guard = self.waveform_peaks.write();
+        *guard = peaks;
+        self.waveform_non_empty.store(non_empty, Ordering::Release);
+    }
+
+    fn clear_waveform_peaks(&self) {
+        if self.waveform_non_empty.load(Ordering::Acquire) {
+            let mut guard = self.waveform_peaks.write();
+            guard.clear();
+            self.waveform_non_empty.store(false, Ordering::Release);
+        }
     }
 
     fn cancel_waveform_task(&self) {
@@ -568,14 +608,18 @@ impl MediaEngine {
         self.cancel_waveform_task();
         let cancel = Arc::new(AtomicBool::new(false));
         *self.waveform_cancel.write() = Arc::clone(&cancel);
-        self.waveform_peaks.write().clear();
+        self.clear_waveform_peaks();
 
         let dest = Arc::clone(&self.waveform_peaks);
+        let non_empty_flag = Arc::clone(&self.waveform_non_empty);
         let _ = thread::Builder::new()
             .name("zeflux-waveform-scan".into())
             .spawn(move || match compute_waveform_for_file(&path, DEFAULT_WAVEFORM_BARS) {
                 Ok(peaks) if !cancel.load(Ordering::Acquire) => {
-                    *dest.write() = peaks;
+                    let has_data = !peaks.is_empty();
+                    let mut guard = dest.write();
+                    *guard = peaks;
+                    non_empty_flag.store(has_data, Ordering::Release);
                 }
                 Ok(_) => {}
                 Err(err) => {
@@ -1236,5 +1280,52 @@ mod tests {
         assert!(engine.latest_video_frame().is_none());
         assert_eq!(engine.snapshot().position_sec, 0.0);
         engine.stop();
+    }
+
+    #[test]
+    fn high_frequency_snapshot_and_fast_paths_stay_consistent_under_mutation() {
+        let engine = MediaEngine::new();
+        engine.set_speaker_mute(true);
+
+        // Lock-free empty fast-paths
+        assert!(engine.latest_video_frame().is_none());
+        assert!(engine.waveform_peaks().is_empty());
+
+        engine.set_waveform_peaks(vec![0.25, 0.75, 1.0]);
+        assert_eq!(engine.waveform_peaks(), vec![0.25, 0.75, 1.0]);
+
+        let mut dsp = DspSettings::default();
+        dsp.apply_preset(EqPreset::Studio);
+        engine.set_dsp(dsp.clone());
+
+        let ambient = AmbientSettings {
+            vinyl_level: 0.3,
+            rain_level: 0.2,
+            brown_noise_level: 0.1,
+            sleep_timer_mins: Some(15),
+        };
+        engine.set_ambient(ambient);
+
+        // Simulate 120Hz UI polling burst while toggling controls concurrently
+        for i in 0..240 {
+            engine.set_volume((i as f32 / 240.0).clamp(0.0, 1.0));
+            let snap = engine.snapshot();
+            let _metrics = engine.latest_metrics();
+            let _aura = engine.ambient_aura_rgb();
+            assert_eq!(snap.mode, PlaybackMode::AudioStudio);
+            assert!(!snap.has_video);
+            assert_eq!(snap.dsp.preset, EqPreset::Studio);
+            assert_eq!(snap.ambient.sleep_timer_mins, Some(15));
+            assert!(snap.sleep_timer_remaining_sec.is_some());
+        }
+
+        engine.prepare_switch();
+        assert!(engine.waveform_peaks().is_empty());
+        assert!(engine.latest_video_frame().is_none());
+        assert_eq!(engine.snapshot().state, PlaybackState::Buffering);
+
+        engine.stop();
+        assert_eq!(engine.snapshot().state, PlaybackState::Stopped);
+        engine.shutdown();
     }
 }

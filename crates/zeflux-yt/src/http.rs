@@ -3,6 +3,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use reqwest::Client;
 use serde::de::DeserializeOwned;
 use std::process::{ExitStatus, Stdio};
+use std::sync::OnceLock;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
@@ -24,6 +25,9 @@ pub const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// Global per-request read/transfer timeout for all outbound HTTP requests.
 pub const HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(18);
+
+/// Keep-alive idle timeout for pooled HTTP/2 & TLS 1.3 connections.
+pub const HTTP_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 
 pub const DEFAULT_USER_AGENT: &str =
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -123,7 +127,7 @@ pub fn configure_background_std_command(cmd: &mut std::process::Command) {
 /// Build Zeflux's hardened production `reqwest::Client`:
 /// - Explicit `8s` connect timeout and `18s` request timeout
 /// - Strict HTTPS-only transport (`https_only(true)`) with TLS 1.2+ via `rustls`
-/// - Bounded idle connection pool
+/// - Low-latency `tcp_nodelay(true)`, automatic `gzip` decompression, and bounded HTTP/2 keep-alive pool
 pub fn build_http_client() -> Client {
     Client::builder()
         .user_agent(DEFAULT_USER_AGENT)
@@ -131,9 +135,21 @@ pub fn build_http_client() -> Client {
         .timeout(HTTP_REQUEST_TIMEOUT)
         .https_only(true)
         .min_tls_version(reqwest::tls::Version::TLS_1_2)
+        .tcp_nodelay(true)
+        .gzip(true)
         .pool_max_idle_per_host(8)
+        .pool_idle_timeout(HTTP_POOL_IDLE_TIMEOUT)
         .build()
         .unwrap_or_else(|_| Client::new())
+}
+
+static SHARED_HTTP_CLIENT: OnceLock<Client> = OnceLock::new();
+
+/// Return the process-wide shared HTTP/2 connection pool so `InnerTubeClient`, `AuthManager`,
+/// `LyricsClient`, `SponsorBlockClient`, `VideoDetailsClient`, `AccountSyncClient`, and
+/// `UpdaterClient` reuse TLS 1.3 session tickets and HTTP/2 streams across every request.
+pub fn shared_http_client() -> Client {
+    SHARED_HTTP_CLIENT.get_or_init(build_http_client).clone()
 }
 
 /// Stream an HTTP response body into memory while enforcing a hard `max_bytes` ceiling.

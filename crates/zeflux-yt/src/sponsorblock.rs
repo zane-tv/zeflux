@@ -1,4 +1,4 @@
-use crate::http::{build_http_client, read_bounded_text, MAX_RESPONSE_BYTES};
+use crate::http::{read_bounded_text, shared_http_client, MAX_RESPONSE_BYTES};
 use reqwest::Client;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -99,7 +99,7 @@ impl Default for SponsorBlockClient {
 impl SponsorBlockClient {
     pub fn new() -> Self {
         Self {
-            http: build_http_client(),
+            http: shared_http_client(),
         }
     }
 

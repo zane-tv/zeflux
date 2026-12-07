@@ -301,7 +301,6 @@ impl ZefluxStore {
             .with_context(|| format!("failed to open SQLite database at {}", path.display()))?;
         let store = Self::init(conn, Some(path.clone()))?;
         Self::harden_db_files(&path);
-        let _ = store.run_maintenance();
         Ok(store)
     }
 
@@ -312,6 +311,9 @@ impl ZefluxStore {
     }
 
     fn init(conn: Connection, db_path: Option<PathBuf>) -> Result<Self> {
+        const CURRENT_SCHEMA_VERSION: i64 = 1;
+
+        conn.set_prepared_statement_cache_capacity(64);
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
@@ -319,13 +321,22 @@ impl ZefluxStore {
              PRAGMA foreign_keys = ON;
              PRAGMA temp_store = MEMORY;
              PRAGMA cache_size = -8000;
+             PRAGMA mmap_size = 67108864;
              PRAGMA wal_autocheckpoint = 1000;",
         )
         .context("failed to configure SQLite pragmas")?;
-        conn.execute_batch(SCHEMA_SQL)
-            .context("failed to initialize Zeflux SQLite schema")?;
-        Self::migrate_playlists_table(&conn)
-            .context("failed to migrate Zeflux playlists table")?;
+
+        let user_version: i64 = conn
+            .query_row("PRAGMA user_version;", [], |row| row.get(0))
+            .unwrap_or(0);
+        if user_version < CURRENT_SCHEMA_VERSION {
+            conn.execute_batch(SCHEMA_SQL)
+                .context("failed to initialize Zeflux SQLite schema")?;
+            Self::migrate_playlists_table(&conn)
+                .context("failed to migrate Zeflux playlists table")?;
+            conn.execute_batch("PRAGMA user_version = 1;")
+                .context("failed to stamp Zeflux SQLite schema version")?;
+        }
         Ok(Self {
             conn: Mutex::new(conn),
             db_path,
@@ -387,15 +398,22 @@ impl ZefluxStore {
     /// Prunes playback history beyond `max_rows` (retaining the most recently played entries).
     pub fn prune_history(&self, max_rows: usize) -> Result<usize> {
         let conn = self.conn.lock();
-        let deleted = conn.execute(
-            "DELETE FROM history
-             WHERE item_id NOT IN (
-                 SELECT item_id FROM history
-                 ORDER BY played_at DESC
-                 LIMIT ?1
-             )",
-            params![max_rows as i64],
-        )?;
+        let total: i64 = conn
+            .prepare_cached("SELECT COUNT(*) FROM history")?
+            .query_row([], |row| row.get(0))?;
+        if total <= max_rows as i64 {
+            return Ok(0);
+        }
+        let deleted = conn
+            .prepare_cached(
+                "DELETE FROM history
+                 WHERE item_id NOT IN (
+                     SELECT item_id FROM history
+                     ORDER BY played_at DESC
+                     LIMIT ?1
+                 )",
+            )?
+            .execute(params![max_rows as i64])?;
         Ok(deleted)
     }
 
@@ -403,19 +421,25 @@ impl ZefluxStore {
     pub fn prune_waveform_cache(&self, max_rows: usize, max_age_secs: i64) -> Result<usize> {
         let conn = self.conn.lock();
         let cutoff = Utc::now().timestamp().saturating_sub(max_age_secs.max(0));
-        let expired = conn.execute(
-            "DELETE FROM waveform_peaks WHERE updated_at < ?1",
-            params![cutoff],
-        )?;
-        let capped = conn.execute(
-            "DELETE FROM waveform_peaks
-             WHERE media_id NOT IN (
-                 SELECT media_id FROM waveform_peaks
-                 ORDER BY updated_at DESC
-                 LIMIT ?1
-             )",
-            params![max_rows as i64],
-        )?;
+        let expired = conn
+            .prepare_cached("DELETE FROM waveform_peaks WHERE updated_at < ?1")?
+            .execute(params![cutoff])?;
+        let total: i64 = conn
+            .prepare_cached("SELECT COUNT(*) FROM waveform_peaks")?
+            .query_row([], |row| row.get(0))?;
+        let capped = if total > max_rows as i64 {
+            conn.prepare_cached(
+                "DELETE FROM waveform_peaks
+                 WHERE media_id NOT IN (
+                     SELECT media_id FROM waveform_peaks
+                     ORDER BY updated_at DESC
+                     LIMIT ?1
+                 )",
+            )?
+            .execute(params![max_rows as i64])?
+        } else {
+            0
+        };
         Ok(expired + capped)
     }
 
@@ -424,19 +448,25 @@ impl ZefluxStore {
     pub fn prune_inbox_seen(&self, max_rows: usize, max_age_secs: i64) -> Result<usize> {
         let conn = self.conn.lock();
         let cutoff = Utc::now().timestamp().saturating_sub(max_age_secs.max(0));
-        let expired = conn.execute(
-            "DELETE FROM inbox_seen WHERE seen_at < ?1",
-            params![cutoff],
-        )?;
-        let capped = conn.execute(
-            "DELETE FROM inbox_seen
-             WHERE rowid NOT IN (
-                 SELECT rowid FROM inbox_seen
-                 ORDER BY seen_at DESC
-                 LIMIT ?1
-             )",
-            params![max_rows as i64],
-        )?;
+        let expired = conn
+            .prepare_cached("DELETE FROM inbox_seen WHERE seen_at < ?1")?
+            .execute(params![cutoff])?;
+        let total: i64 = conn
+            .prepare_cached("SELECT COUNT(*) FROM inbox_seen")?
+            .query_row([], |row| row.get(0))?;
+        let capped = if total > max_rows as i64 {
+            conn.prepare_cached(
+                "DELETE FROM inbox_seen
+                 WHERE rowid NOT IN (
+                     SELECT rowid FROM inbox_seen
+                     ORDER BY seen_at DESC
+                     LIMIT ?1
+                 )",
+            )?
+            .execute(params![max_rows as i64])?
+        } else {
+            0
+        };
         Ok(expired + capped)
     }
 
@@ -569,18 +599,15 @@ impl ZefluxStore {
     pub fn is_subscribed(&self, channel_id: &str) -> Result<bool> {
         let conn = self.conn.lock();
         let exists: Option<i32> = conn
-            .query_row(
-                "SELECT 1 FROM subscriptions WHERE channel_id = ?1",
-                params![channel_id],
-                |row| row.get(0),
-            )
+            .prepare_cached("SELECT 1 FROM subscriptions WHERE channel_id = ?1")?
+            .query_row(params![channel_id], |row| row.get(0))
             .optional()?;
         Ok(exists.is_some())
     }
 
     pub fn list_subscriptions(&self) -> Result<Vec<ChannelSubscription>> {
         let conn = self.conn.lock();
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT channel_id, name, handle, avatar_url, subscribed_at, unread
              FROM subscriptions
              ORDER BY name COLLATE NOCASE ASC",
@@ -654,7 +681,7 @@ impl ZefluxStore {
 
     pub fn list_playlists(&self) -> Result<Vec<Playlist>> {
         let conn = self.conn.lock();
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT p.id, p.name, p.description, p.created_at, p.updated_at,
                     COUNT(pi.item_id) AS item_count,
                     p.source_playlist_id, p.source_url, p.source_thumbnail_url, p.last_synced_at
@@ -671,19 +698,18 @@ impl ZefluxStore {
     /// Finds an imported local playlist linked to `source_playlist_id`, if any.
     pub fn find_playlist_by_source_id(&self, source_playlist_id: &str) -> Result<Option<Playlist>> {
         let conn = self.conn.lock();
-        let found = conn
-            .query_row(
-                "SELECT p.id, p.name, p.description, p.created_at, p.updated_at,
-                        COUNT(pi.item_id) AS item_count,
-                        p.source_playlist_id, p.source_url, p.source_thumbnail_url, p.last_synced_at
-                 FROM playlists p
-                 LEFT JOIN playlist_items pi ON pi.playlist_id = p.id
-                 WHERE p.source_playlist_id = ?1
-                 GROUP BY p.id
-                 LIMIT 1",
-                params![source_playlist_id],
-                Self::read_playlist_row,
-            )
+        let mut stmt = conn.prepare_cached(
+            "SELECT p.id, p.name, p.description, p.created_at, p.updated_at,
+                    COUNT(pi.item_id) AS item_count,
+                    p.source_playlist_id, p.source_url, p.source_thumbnail_url, p.last_synced_at
+             FROM playlists p
+             LEFT JOIN playlist_items pi ON pi.playlist_id = p.id
+             WHERE p.source_playlist_id = ?1
+             GROUP BY p.id
+             LIMIT 1",
+        )?;
+        let found = stmt
+            .query_row(params![source_playlist_id], Self::read_playlist_row)
             .optional()?;
         Ok(found)
     }
@@ -880,7 +906,7 @@ impl ZefluxStore {
 
     pub fn list_playlist_items(&self, playlist_id: &str) -> Result<Vec<MediaItem>> {
         let conn = self.conn.lock();
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT item_json FROM playlist_items
              WHERE playlist_id = ?1
              ORDER BY position ASC",
@@ -905,7 +931,7 @@ impl ZefluxStore {
             let now = Utc::now().timestamp();
             let item_json = serde_json::to_string(item)?;
             let safe_pos = sanitize_non_negative_f64(position_sec);
-            conn.execute(
+            conn.prepare_cached(
                 "INSERT INTO history (item_id, item_json, position_sec, played_at, play_count)
                  VALUES (?1, ?2, ?3, ?4, 1)
                  ON CONFLICT(item_id) DO UPDATE SET
@@ -913,8 +939,8 @@ impl ZefluxStore {
                      position_sec = excluded.position_sec,
                      played_at = excluded.played_at,
                      play_count = history.play_count + 1",
-                params![item.id, item_json, safe_pos, now],
-            )?;
+            )?
+            .execute(params![item.id, item_json, safe_pos, now])?;
         }
         self.maybe_opportunistic_prune();
         Ok(())
@@ -924,28 +950,25 @@ impl ZefluxStore {
         let conn = self.conn.lock();
         let now = Utc::now().timestamp();
         let safe_pos = sanitize_non_negative_f64(position_sec);
-        conn.execute(
+        conn.prepare_cached(
             "UPDATE history SET position_sec = ?1, played_at = ?2 WHERE item_id = ?3",
-            params![safe_pos, now, item_id],
-        )?;
+        )?
+        .execute(params![safe_pos, now, item_id])?;
         Ok(())
     }
 
     pub fn get_resume_position(&self, item_id: &str) -> Result<Option<f64>> {
         let conn = self.conn.lock();
         let pos: Option<f64> = conn
-            .query_row(
-                "SELECT position_sec FROM history WHERE item_id = ?1",
-                params![item_id],
-                |row| row.get(0),
-            )
+            .prepare_cached("SELECT position_sec FROM history WHERE item_id = ?1")?
+            .query_row(params![item_id], |row| row.get(0))
             .optional()?;
         Ok(pos)
     }
 
     pub fn list_history(&self, limit: usize) -> Result<Vec<HistoryEntry>> {
         let conn = self.conn.lock();
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT item_json, position_sec, played_at, play_count
              FROM history
              ORDER BY played_at DESC
@@ -1002,14 +1025,14 @@ impl ZefluxStore {
                 let safe = sanitize_clamped_f32(p, 0.0, 1.0, 0.0);
                 blob.extend_from_slice(&safe.to_le_bytes());
             }
-            conn.execute(
+            conn.prepare_cached(
                 "INSERT INTO waveform_peaks (media_id, peaks_blob, updated_at)
                  VALUES (?1, ?2, ?3)
                  ON CONFLICT(media_id) DO UPDATE SET
                      peaks_blob = excluded.peaks_blob,
                      updated_at = excluded.updated_at",
-                params![media_id, blob, now],
-            )?;
+            )?
+            .execute(params![media_id, blob, now])?;
         }
         self.maybe_opportunistic_prune();
         Ok(())
@@ -1018,11 +1041,8 @@ impl ZefluxStore {
     pub fn load_waveform_peaks(&self, media_id: &str) -> Result<Option<Vec<f32>>> {
         let conn = self.conn.lock();
         let blob: Option<Vec<u8>> = conn
-            .query_row(
-                "SELECT peaks_blob FROM waveform_peaks WHERE media_id = ?1",
-                params![media_id],
-                |row| row.get(0),
-            )
+            .prepare_cached("SELECT peaks_blob FROM waveform_peaks WHERE media_id = ?1")?
+            .query_row(params![media_id], |row| row.get(0))
             .optional()?;
         Ok(blob.map(|bytes| {
             bytes
@@ -1129,7 +1149,7 @@ impl ZefluxStore {
 
     pub fn list_custom_eq_presets(&self) -> Result<Vec<CustomEqPreset>> {
         let conn = self.conn.lock();
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT name, preamp_db, gains_json, updated_at
              FROM custom_eq_presets
              ORDER BY updated_at DESC, name COLLATE NOCASE ASC",
@@ -1222,7 +1242,7 @@ impl ZefluxStore {
 
     pub fn list_downloads(&self) -> Result<Vec<DownloadRecord>> {
         let conn = self.conn.lock();
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT id, media_id, title, channel, thumbnail_url, kind_json, status_json,
                     progress_pct, speed_text, eta_text, output_path, file_size_bytes, created_at
              FROM downloads
@@ -1239,7 +1259,7 @@ impl ZefluxStore {
     /// Finds the most recent completed download for `media_id` whose output file still exists on disk.
     pub fn find_completed_download(&self, media_id: &str) -> Result<Option<DownloadRecord>> {
         let conn = self.conn.lock();
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT id, media_id, title, channel, thumbnail_url, kind_json, status_json,
                     progress_pct, speed_text, eta_text, output_path, file_size_bytes, created_at
              FROM downloads
@@ -1361,25 +1381,22 @@ impl ZefluxStore {
         let conn = self.conn.lock();
         let now = Utc::now().timestamp();
         let json = serde_json::to_string(value)?;
-        conn.execute(
+        conn.prepare_cached(
             "INSERT INTO preferences (key, value_json, updated_at)
              VALUES (?1, ?2, ?3)
              ON CONFLICT(key) DO UPDATE SET
                  value_json = excluded.value_json,
                  updated_at = excluded.updated_at",
-            params![key, json, now],
-        )?;
+        )?
+        .execute(params![key, json, now])?;
         Ok(())
     }
 
     pub fn get_pref_raw<T: DeserializeOwned>(&self, key: &str) -> Result<Option<T>> {
         let conn = self.conn.lock();
         let json: Option<String> = conn
-            .query_row(
-                "SELECT value_json FROM preferences WHERE key = ?1",
-                params![key],
-                |row| row.get(0),
-            )
+            .prepare_cached("SELECT value_json FROM preferences WHERE key = ?1")?
+            .query_row(params![key], |row| row.get(0))
             .optional()?;
         match json {
             Some(s) => Ok(Some(serde_json::from_str(&s)?)),
@@ -1465,7 +1482,7 @@ impl ZefluxStore {
 
     pub fn list_accounts(&self) -> Result<Vec<AccountProfile>> {
         let conn = self.conn.lock();
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT id, display_name, handle, email, avatar_url, channel_id,
                     auth_method, is_premium, is_active, keychain_key, added_at, last_synced_at
              FROM accounts
@@ -1482,15 +1499,14 @@ impl ZefluxStore {
     pub fn get_active_account(&self) -> Result<Option<AccountProfile>> {
         let conn = self.conn.lock();
         let raw = conn
-            .query_row(
+            .prepare_cached(
                 "SELECT id, display_name, handle, email, avatar_url, channel_id,
                         auth_method, is_premium, is_active, keychain_key, added_at, last_synced_at
                  FROM accounts
                  WHERE is_active = 1
                  LIMIT 1",
-                [],
-                Self::read_account_row,
-            )
+            )?
+            .query_row([], Self::read_account_row)
             .optional()?;
         match raw {
             Some(r) => Ok(Some(Self::decode_account_row(r)?)),
@@ -1651,18 +1667,15 @@ impl ZefluxStore {
     pub fn is_inbox_seen(&self, account_id: &str, video_id: &str) -> Result<bool> {
         let conn = self.conn.lock();
         let exists: Option<i32> = conn
-            .query_row(
-                "SELECT 1 FROM inbox_seen WHERE account_id = ?1 AND video_id = ?2",
-                params![account_id, video_id],
-                |row| row.get(0),
-            )
+            .prepare_cached("SELECT 1 FROM inbox_seen WHERE account_id = ?1 AND video_id = ?2")?
+            .query_row(params![account_id, video_id], |row| row.get(0))
             .optional()?;
         Ok(exists.is_some())
     }
 
     pub fn list_seen_video_ids(&self, account_id: &str) -> Result<Vec<String>> {
         let conn = self.conn.lock();
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT video_id FROM inbox_seen
              WHERE account_id = ?1
              ORDER BY seen_at DESC",
@@ -2038,10 +2051,18 @@ mod tests {
                 let wal_auto: i64 = conn
                     .query_row("PRAGMA wal_autocheckpoint;", [], |r| r.get(0))
                     .unwrap();
+                let mmap_size: i64 = conn
+                    .query_row("PRAGMA mmap_size;", [], |r| r.get(0))
+                    .unwrap();
+                let user_version: i64 = conn
+                    .query_row("PRAGMA user_version;", [], |r| r.get(0))
+                    .unwrap();
                 assert_eq!(fk, 1);
                 assert_eq!(temp_store, 2); // MEMORY
                 assert_eq!(cache_size, -8000);
                 assert_eq!(wal_auto, 1000);
+                assert_eq!(mmap_size, 67_108_864);
+                assert_eq!(user_version, 1);
             }
 
             // Verify Unix permissions (0o700 dir, 0o600 db file).

@@ -1,31 +1,51 @@
 use crate::store::default_app_data_dir;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+static OVERRIDE_BIN_DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
+static BUNDLED_BIN_DIRS: OnceLock<Vec<PathBuf>> = OnceLock::new();
+
+fn cached_override_bin_dir() -> Option<&'static Path> {
+    OVERRIDE_BIN_DIR
+        .get_or_init(|| default_app_data_dir().ok().map(|d| d.join("bin")))
+        .as_deref()
+}
+
+fn cached_bundled_bin_dirs() -> &'static [PathBuf] {
+    BUNDLED_BIN_DIRS.get_or_init(|| {
+        let raw_exe = std::env::current_exe().ok();
+        let canonical_exe = raw_exe
+            .as_deref()
+            .and_then(|p| std::fs::canonicalize(p).ok());
+        let raw_dir = raw_exe
+            .as_deref()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf);
+        let canonical_dir = canonical_exe
+            .as_deref()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf);
+        bundled_bin_dirs_for(raw_dir.as_deref(), canonical_dir.as_deref())
+    })
+}
 
 /// User-writable override directory for managed runtime tools (`ffmpeg`, `ffprobe`, `yt-dlp`):
 /// - macOS: `~/Library/Application Support/Zeflux/bin`
 /// - Windows: `%APPDATA%\Zeflux\bin`
 /// - Linux/Unix: `$XDG_DATA_HOME/zeflux/bin` (`~/.local/share/zeflux/bin`)
+///
+/// Cached process-wide via `OnceLock` for zero repeated OS directory lookups.
 pub fn managed_override_bin_dir() -> Option<PathBuf> {
-    default_app_data_dir().ok().map(|d| d.join("bin"))
+    cached_override_bin_dir().map(Path::to_path_buf)
 }
 
 /// Candidate bundled binary directories derived from the running `zeflux` executable location
 /// (inspecting both raw and canonicalized executable paths so symlinks such as
 /// `/usr/bin/zeflux -> /usr/lib/zeflux/zeflux` resolve cleanly).
+///
+/// Cached process-wide via `OnceLock` so repeated lookups avoid `current_exe()` and `canonicalize()`.
 pub fn bundled_bin_dirs() -> Vec<PathBuf> {
-    let raw_exe = std::env::current_exe().ok();
-    let canonical_exe = raw_exe
-        .as_deref()
-        .and_then(|p| std::fs::canonicalize(p).ok());
-    let raw_dir = raw_exe
-        .as_deref()
-        .and_then(Path::parent)
-        .map(Path::to_path_buf);
-    let canonical_dir = canonical_exe
-        .as_deref()
-        .and_then(Path::parent)
-        .map(Path::to_path_buf);
-    bundled_bin_dirs_for(raw_dir.as_deref(), canonical_dir.as_deref())
+    cached_bundled_bin_dirs().to_vec()
 }
 
 /// Pure helper computing platform-appropriate bundled tool directories from raw and canonical
@@ -89,16 +109,10 @@ pub fn normalized_tool_filename(tool_name: &str, is_windows: bool) -> String {
 /// Resolves a managed runtime tool (`"ffmpeg"`, `"ffprobe"`, `"yt-dlp"`) in strict priority order:
 /// 1. User override dir (`managed_override_bin_dir()`)
 /// 2. Bundled app dirs (`bundled_bin_dirs()`)
-/// 3. System `PATH` + OS standard fallback directories
+/// 3. System `PATH` + OS standard fallback directories (queried lazily only on Tier 1–2 miss)
 /// 4. Bare executable name fallback (`PathBuf::from(...)`) if not installed on disk.
 pub fn resolve_managed_tool(tool_name: &str) -> PathBuf {
-    let override_dir = managed_override_bin_dir();
-    let bundled = bundled_bin_dirs();
-    let system = system_tool_search_dirs();
-
-    if let Some(found) =
-        resolve_managed_tool_with_dirs(tool_name, override_dir.as_deref(), &bundled, &system)
-    {
+    if let Some(found) = resolve_managed_tool_cached(tool_name) {
         return found;
     }
 
@@ -108,11 +122,25 @@ pub fn resolve_managed_tool(tool_name: &str) -> PathBuf {
 /// Returns `true` ONLY if `tool_name` resolves to an existing executable file on disk in
 /// tiers 1–3 (override dir, bundled app dir, or system `PATH`/standard dirs).
 pub fn is_managed_tool_available(tool_name: &str) -> bool {
-    let override_dir = managed_override_bin_dir();
-    let bundled = bundled_bin_dirs();
-    let system = system_tool_search_dirs();
+    resolve_managed_tool_cached(tool_name).is_some()
+}
 
-    resolve_managed_tool_with_dirs(tool_name, override_dir.as_deref(), &bundled, &system).is_some()
+fn resolve_managed_tool_cached(tool_name: &str) -> Option<PathBuf> {
+    let bin_name = validated_tool_filename(tool_name)?;
+
+    if let Some(dir) = cached_override_bin_dir() {
+        let candidate = dir.join(&bin_name);
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+
+    if let Some(found) = find_tool_in_dirs(&bin_name, cached_bundled_bin_dirs()) {
+        return Some(found);
+    }
+
+    let system = system_tool_search_dirs();
+    find_tool_in_dirs(&bin_name, &system)
 }
 
 /// Deterministic, unit-testable tool lookup searching `override_dir` -> `bundled_dirs` -> `system_dirs`.
@@ -123,14 +151,7 @@ pub fn resolve_managed_tool_with_dirs(
     bundled_dirs: &[PathBuf],
     system_dirs: &[PathBuf],
 ) -> Option<PathBuf> {
-    let bin_name = normalized_tool_filename(tool_name, cfg!(windows));
-    if bin_name.is_empty()
-        || bin_name.contains('/')
-        || bin_name.contains('\\')
-        || bin_name.chars().any(char::is_control)
-    {
-        return None;
-    }
+    let bin_name = validated_tool_filename(tool_name)?;
 
     if let Some(dir) = override_dir {
         let candidate = dir.join(&bin_name);
@@ -139,20 +160,32 @@ pub fn resolve_managed_tool_with_dirs(
         }
     }
 
-    for dir in bundled_dirs {
-        let candidate = dir.join(&bin_name);
+    if let Some(found) = find_tool_in_dirs(&bin_name, bundled_dirs) {
+        return Some(found);
+    }
+
+    find_tool_in_dirs(&bin_name, system_dirs)
+}
+
+fn validated_tool_filename(tool_name: &str) -> Option<String> {
+    let bin_name = normalized_tool_filename(tool_name, cfg!(windows));
+    if bin_name.is_empty()
+        || bin_name.contains('/')
+        || bin_name.contains('\\')
+        || bin_name.chars().any(char::is_control)
+    {
+        return None;
+    }
+    Some(bin_name)
+}
+
+fn find_tool_in_dirs(bin_name: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
+    for dir in dirs {
+        let candidate = dir.join(bin_name);
         if is_executable_file(&candidate) {
             return Some(candidate);
         }
     }
-
-    for dir in system_dirs {
-        let candidate = dir.join(&bin_name);
-        if is_executable_file(&candidate) {
-            return Some(candidate);
-        }
-    }
-
     None
 }
 
@@ -395,5 +428,8 @@ mod tests {
     fn managed_override_bin_dir_ends_with_bin() {
         let dir = managed_override_bin_dir().unwrap();
         assert_eq!(dir.file_name().and_then(|s| s.to_str()), Some("bin"));
+        // Repeated lookups return the cached OnceLock value deterministically.
+        assert_eq!(managed_override_bin_dir(), Some(dir));
+        assert_eq!(bundled_bin_dirs(), bundled_bin_dirs());
     }
 }

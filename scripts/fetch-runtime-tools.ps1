@@ -18,7 +18,8 @@ if ($TargetTriple -ne "x86_64-pc-windows-msvc") {
 $FfmpegStaticTag = "b6.1.1"
 $FfmpegBaseUrl = "https://github.com/eugeneware/ffmpeg-static/releases/download/$FfmpegStaticTag"
 $YtDlpBaseUrl = "https://github.com/yt-dlp/yt-dlp/releases/latest/download"
-$MinBinaryBytes = 1048576
+$MinFfmpegBytes = 1048576
+$MinYtDlpBinBytes = 65536
 
 if ([string]::IsNullOrWhiteSpace($CacheRoot)) {
     if (-not [string]::IsNullOrWhiteSpace($env:ZEFLUX_TOOLS_CACHE_DIR)) {
@@ -103,7 +104,7 @@ function Ensure-CachedGzBinary {
     )
 
     $Cached = Join-Path $CacheDir $Name
-    if ((Test-Path $Cached) -and ((Get-Item $Cached).Length -ge $MinBinaryBytes)) {
+    if ((Test-Path $Cached) -and ((Get-Item $Cached).Length -ge $MinFfmpegBytes)) {
         return
     }
 
@@ -119,31 +120,64 @@ function Ensure-CachedGzBinary {
     }
 
     $Size = (Get-Item $Cached).Length
-    if ($Size -lt $MinBinaryBytes) {
+    if ($Size -lt $MinFfmpegBytes) {
         Remove-Item -Force $Cached -ErrorAction SilentlyContinue
-        throw "Downloaded $Name is unexpectedly small ($Size bytes < $MinBinaryBytes)."
+        throw "Downloaded $Name is unexpectedly small ($Size bytes < $MinFfmpegBytes)."
     }
 }
 
-function Ensure-CachedRawBinary {
+function Ensure-CachedYtDlpOnedir {
     param(
-        [string]$Name,
         [string]$Url
     )
 
-    $Cached = Join-Path $CacheDir $Name
-    if ((Test-Path $Cached) -and ((Get-Item $Cached).Length -ge $MinBinaryBytes)) {
+    $OneDir = Join-Path $CacheDir "yt-dlp-onedir"
+    $CachedExe = Join-Path $OneDir "yt-dlp.exe"
+    $CachedInternal = Join-Path $OneDir "_internal"
+    if ((Test-Path $CachedExe) -and (Test-Path $CachedInternal) -and ((Get-Item $CachedExe).Length -ge $MinYtDlpBinBytes)) {
         return
     }
 
-    Write-Host "    Fetching $Name (yt-dlp latest)..."
-    Invoke-DownloadWithRetry -Url $Url -Destination $Cached
-
-    $Size = (Get-Item $Cached).Length
-    if ($Size -lt $MinBinaryBytes) {
-        Remove-Item -Force $Cached -ErrorAction SilentlyContinue
-        throw "Downloaded $Name is unexpectedly small ($Size bytes < $MinBinaryBytes)."
+    Write-Host "    Fetching yt-dlp onedir (yt-dlp_win.zip, fast boot)..."
+    $ZipPath = Join-Path $CacheDir "yt-dlp_win.zip.tmp.$PID"
+    $ExtractTmp = Join-Path $CacheDir "yt-dlp-onedir.tmp.$PID"
+    if (Test-Path $ExtractTmp) {
+        Remove-Item -Recurse -Force $ExtractTmp
     }
+    New-Item -ItemType Directory -Force -Path $ExtractTmp | Out-Null
+
+    Invoke-DownloadWithRetry -Url $Url -Destination $ZipPath
+    try {
+        $PrevProgress = $ProgressPreference
+        $ProgressPreference = "SilentlyContinue"
+        try {
+            Expand-Archive -Path $ZipPath -DestinationPath $ExtractTmp -Force
+        } finally {
+            $ProgressPreference = $PrevProgress
+        }
+    } finally {
+        if (Test-Path $ZipPath) {
+            Remove-Item -Force $ZipPath -ErrorAction SilentlyContinue
+        }
+    }
+
+    $ExtractedExe = Join-Path $ExtractTmp "yt-dlp.exe"
+    $ExtractedInternal = Join-Path $ExtractTmp "_internal"
+    if (-not (Test-Path $ExtractedExe) -or -not (Test-Path $ExtractedInternal)) {
+        Remove-Item -Recurse -Force $ExtractTmp -ErrorAction SilentlyContinue
+        throw "Extracted yt-dlp_win.zip missing yt-dlp.exe or _internal\."
+    }
+
+    $Size = (Get-Item $ExtractedExe).Length
+    if ($Size -lt $MinYtDlpBinBytes) {
+        Remove-Item -Recurse -Force $ExtractTmp -ErrorAction SilentlyContinue
+        throw "Extracted yt-dlp.exe is unexpectedly small ($Size bytes < $MinYtDlpBinBytes)."
+    }
+
+    if (Test-Path $OneDir) {
+        Remove-Item -Recurse -Force $OneDir
+    }
+    Move-Item -Force $ExtractTmp $OneDir
 }
 
 function Ensure-CachedLicense {
@@ -166,18 +200,33 @@ function Ensure-CachedLicense {
 Write-Host "==> Staging bundled runtime media tools for $TargetTriple into $OutDir..."
 Ensure-CachedGzBinary -Name "ffmpeg.exe" -Url "$FfmpegBaseUrl/ffmpeg-win32-x64.gz"
 Ensure-CachedGzBinary -Name "ffprobe.exe" -Url "$FfmpegBaseUrl/ffprobe-win32-x64.gz"
-Ensure-CachedRawBinary -Name "yt-dlp.exe" -Url "$YtDlpBaseUrl/yt-dlp.exe"
+Ensure-CachedYtDlpOnedir -Url "$YtDlpBaseUrl/yt-dlp_win.zip"
 Ensure-CachedLicense -Url "$FfmpegBaseUrl/win32-x64.LICENSE"
 
-foreach ($Tool in @("ffmpeg.exe", "ffprobe.exe", "yt-dlp.exe")) {
+foreach ($Tool in @("ffmpeg.exe", "ffprobe.exe")) {
     $Src = Join-Path $CacheDir $Tool
     $Dst = Join-Path $OutDir $Tool
     Copy-Item -Force $Src $Dst
     $Len = (Get-Item $Dst).Length
-    if ($Len -lt $MinBinaryBytes) {
+    if ($Len -lt $MinFfmpegBytes) {
         throw "Staged $Tool is unexpectedly small ($Len bytes)."
     }
     Write-Host ("    {0} ({1:N2} MiB)" -f $Tool, ($Len / 1MB))
 }
+
+$OneDirSrc = Join-Path $CacheDir "yt-dlp-onedir"
+$YtDlpDst = Join-Path $OutDir "yt-dlp.exe"
+$InternalDst = Join-Path $OutDir "_internal"
+Copy-Item -Force (Join-Path $OneDirSrc "yt-dlp.exe") $YtDlpDst
+if (Test-Path $InternalDst) {
+    Remove-Item -Recurse -Force $InternalDst
+}
+Copy-Item -Recurse -Force (Join-Path $OneDirSrc "_internal") $InternalDst
+
+if (-not (Test-Path $YtDlpDst) -or -not (Test-Path $InternalDst)) {
+    throw "Staged yt-dlp onedir incomplete in $OutDir."
+}
+$YtLen = (Get-Item $YtDlpDst).Length
+Write-Host ("    yt-dlp.exe ({0:N2} MiB) + _internal\" -f ($YtLen / 1MB))
 
 Copy-Item -Force (Join-Path $CacheDir "FFMPEG-LICENSE.txt") (Join-Path $OutDir "FFMPEG-LICENSE.txt")
