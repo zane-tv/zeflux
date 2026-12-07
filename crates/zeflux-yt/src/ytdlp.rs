@@ -32,19 +32,16 @@ pub fn is_tool_available(binary: &Path) -> bool {
             .unwrap_or(&name);
         return zeflux_core::is_managed_tool_available(trimmed);
     }
-    if !binary.is_file() {
-        return false;
-    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::metadata(binary)
-            .map(|m| m.permissions().mode() & 0o111 != 0)
+            .map(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
             .unwrap_or(false)
     }
     #[cfg(not(unix))]
     {
-        true
+        binary.is_file()
     }
 }
 
