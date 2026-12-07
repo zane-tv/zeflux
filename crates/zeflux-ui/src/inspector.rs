@@ -1950,6 +1950,8 @@ fn render_queue_tab(
                 .gap(px(6.0))
                 .child(
                     div()
+                        .flex_none()
+                        .whitespace_nowrap()
                         .text_size(px(12.0))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(palette.text_primary)
@@ -2258,7 +2260,8 @@ fn render_queue_tab(
                                 .gap(px(6.0))
                                 .child(
                                     div()
-                                        .line_clamp(1)
+                                        .flex_none()
+                                        .whitespace_nowrap()
                                         .text_size(px(12.0))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(palette.text_primary)
