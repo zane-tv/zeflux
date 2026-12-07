@@ -4,8 +4,8 @@
 
 | Version | Supported |
 |---|---|
-| `0.3.x` (`main`) | Yes |
-| `< 0.3.0` | No |
+| `0.4.x` (`main`) | Yes |
+| `< 0.4.0` | No |
 
 ## Security Architecture
 

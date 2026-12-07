@@ -1,7 +1,10 @@
 use crate::auth::TempCookieFile;
-use crate::http::{configure_background_tokio_command, validate_ytdlp_target};
+use crate::http::{
+    configure_background_tokio_command, validate_ytdlp_target, ProcessGroupGuard,
+};
 use crate::ytdlp::{
-    find_ffmpeg_binary, find_ytdlp_binary, format_ytdlp_error, should_retry_ytdlp_error,
+    ffmpeg_location_dir, find_ffmpeg_binary, find_ytdlp_binary, format_ytdlp_error,
+    should_retry_ytdlp_error,
 };
 use anyhow::{anyhow, Context, Result};
 use chrono::Utc;
@@ -52,8 +55,12 @@ pub fn build_ytdlp_download_args(
         "--no-playlist".to_string(),
         "--no-warnings".to_string(),
         "--windows-filenames".to_string(),
-        "--ffmpeg-location".to_string(),
-        ffmpeg_path.to_string_lossy().to_string(),
+    ];
+    if let Some(ff_dir) = ffmpeg_location_dir(ffmpeg_path) {
+        args.push("--ffmpeg-location".to_string());
+        args.push(ff_dir.to_string_lossy().to_string());
+    }
+    args.extend([
         "--embed-thumbnail".to_string(),
         "--embed-metadata".to_string(),
         "--embed-chapters".to_string(),
@@ -61,7 +68,7 @@ pub fn build_ytdlp_download_args(
         format!("after_move:{OUTPUT_PATH_MARKER}%(filepath)s"),
         "-o".to_string(),
         output_template,
-    ];
+    ]);
 
     if kind.is_audio_only() {
         let fmt = kind.audio_format_arg().unwrap_or("m4a");
@@ -253,8 +260,6 @@ struct DownloadManagerInner {
     semaphore: Arc<Semaphore>,
     store: Option<Arc<ZefluxStore>>,
     runtime: Option<TokioHandle>,
-    ytdlp_bin: PathBuf,
-    ffmpeg_bin: PathBuf,
 }
 
 impl std::fmt::Debug for DownloadManager {
@@ -305,8 +310,6 @@ impl DownloadManager {
                 semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_DOWNLOADS)),
                 store,
                 runtime,
-                ytdlp_bin: find_ytdlp_binary(),
-                ffmpeg_bin: find_ffmpeg_binary(),
             }),
         }
     }
@@ -578,12 +581,16 @@ impl DownloadManager {
 
         let attempts: Vec<(bool, Option<&str>)> = if temp_cookie_guard.is_some() {
             vec![
+                (true, Some("web_safari,default,-tv_samsung,-tv")),
+                (false, Some("default,-tv_samsung,-tv")),
+                (false, Some("web_safari,default,-tv_samsung,-tv")),
                 (true, Some("tv,web_safari,default")),
-                (false, None),
-                (false, Some("tv,web_safari,default")),
             ]
         } else {
-            vec![(false, None), (false, Some("tv,web_safari,default"))]
+            vec![
+                (false, Some("default,-tv_samsung,-tv")),
+                (false, Some("web_safari,default,-tv_samsung,-tv")),
+            ]
         };
 
         let mut last_failure_msg = String::new();
@@ -591,12 +598,15 @@ impl DownloadManager {
         let mut cancelled = false;
         let captured_path: Arc<RwLock<Option<PathBuf>>> = Arc::new(RwLock::new(None));
 
+        let ytdlp_bin = find_ytdlp_binary();
+        let ffmpeg_bin = find_ffmpeg_binary();
+
         for (attempt_idx, (use_cookies, player_client)) in attempts.iter().enumerate() {
             let mut args = build_ytdlp_download_args(
                 &target_url,
                 kind,
                 &output_dir,
-                &self.inner.ffmpeg_bin,
+                &ffmpeg_bin,
             );
             if let Some(client) = player_client {
                 args.insert(0, format!("youtube:player_client={client}"));
@@ -617,7 +627,7 @@ impl DownloadManager {
                 player_client
             );
 
-            let mut cmd = Command::new(&self.inner.ytdlp_bin);
+            let mut cmd = Command::new(&ytdlp_bin);
             configure_background_tokio_command(&mut cmd);
             let mut child = match cmd
                 .args(&args)
@@ -634,6 +644,7 @@ impl DownloadManager {
                 }
             };
 
+            let mut pg_guard = ProcessGroupGuard::new(child.id());
             let stdout = child.stdout.take();
             let stderr = child.stderr.take();
             let last_err: Arc<RwLock<Option<String>>> = Arc::new(RwLock::new(None));
@@ -671,11 +682,15 @@ impl DownloadManager {
             let outcome = tokio::select! {
                 biased;
                 _ = &mut cancel_rx => {
+                    pg_guard.kill_now();
                     let _ = child.kill().await;
                     let _ = child.wait().await;
                     None
                 }
-                status = child.wait() => Some(status),
+                status = child.wait() => {
+                    pg_guard.disarm();
+                    Some(status)
+                }
             };
 
             if let Some(t) = stdout_task {
@@ -878,6 +893,34 @@ mod tests {
             ffmpeg,
         );
         assert!(v720.iter().any(|a| a.contains("height<=720")));
+
+        // Verify --ffmpeg-location passes the parent directory when ffmpeg exists on disk,
+        // and is omitted for bare fallback names.
+        let tmp_bin =
+            std::env::temp_dir().join(format!("zeflux-dl-ffloc-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_bin).unwrap();
+        let bundled_ff = tmp_bin.join("ffmpeg");
+        std::fs::write(&bundled_ff, b"stub").unwrap();
+        let with_bundled = build_ytdlp_download_args(
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            DownloadKind::AudioM4a,
+            audio_dir,
+            &bundled_ff,
+        );
+        let idx = with_bundled
+            .iter()
+            .position(|a| a == "--ffmpeg-location")
+            .expect("expected --ffmpeg-location for real ffmpeg file");
+        assert_eq!(with_bundled[idx + 1], tmp_bin.to_string_lossy());
+
+        let bare_ff = build_ytdlp_download_args(
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            DownloadKind::AudioM4a,
+            audio_dir,
+            Path::new("ffmpeg"),
+        );
+        assert!(!bare_ff.contains(&"--ffmpeg-location".to_string()));
+        let _ = std::fs::remove_dir_all(&tmp_bin);
 
         let v4k = build_ytdlp_download_args(
             "https://www.youtube.com/watch?v=dQw4w9WgXcQ",

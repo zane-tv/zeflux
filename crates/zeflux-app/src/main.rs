@@ -136,21 +136,43 @@ fn run_cli_benchmark() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Ensure Homebrew & `/usr/local/bin` are on `PATH` when `Zeflux.app` is launched
-/// directly from Finder, Spotlight, or the Dock (macOS LaunchServices provides only `/usr/bin:/bin`).
+/// Ensure bundled runtime tools come first on `PATH` and append Homebrew / `/usr/local/bin`
+/// after existing `PATH` as a fallback when `Zeflux.app` is launched from Finder or the Dock.
 #[cfg(target_os = "macos")]
 fn ensure_macos_gui_path() {
     let current = std::env::var("PATH").unwrap_or_default();
-    let mut parts: Vec<&str> = current.split(':').filter(|s| !s.is_empty()).collect();
-    let mut prefix: Vec<&str> = Vec::new();
-    for dir in ["/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin"] {
-        if !parts.contains(&dir) {
-            prefix.push(dir);
+    let mut parts: Vec<String> = Vec::new();
+    let mut push_unique = |dir: String| {
+        if !dir.is_empty() && !parts.contains(&dir) {
+            parts.push(dir);
         }
+    };
+
+    if let Some(dir) = zeflux_core::managed_override_bin_dir()
+        .filter(|p| p.is_dir())
+        .and_then(|p| p.to_str().map(str::to_owned))
+    {
+        push_unique(dir);
     }
-    if !prefix.is_empty() {
-        prefix.append(&mut parts);
-        std::env::set_var("PATH", prefix.join(":"));
+    for dir in zeflux_core::bundled_bin_dirs()
+        .into_iter()
+        .filter(|p| p.is_dir())
+        .filter_map(|p| p.to_str().map(str::to_owned))
+    {
+        push_unique(dir);
+    }
+
+    for entry in current.split(':') {
+        push_unique(entry.to_string());
+    }
+
+    for dir in ["/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin"] {
+        push_unique(dir.to_string());
+    }
+
+    let joined = parts.join(":");
+    if joined != current {
+        std::env::set_var("PATH", joined);
     }
 }
 

@@ -7,6 +7,8 @@ target/
 # Packaged macOS release artifacts & installers
 /dist
 dist/
+/.cache
+.cache/
 *.dmg
 *.app
 *.app/
@@ -32,7 +34,8 @@ cookies/
 *.p12
 secrets.*
 
-# Logs, temporary & scratch files
+# Logs, caches, temporary & scratch files
+.cache/
 *.log
 tmp/
 /tmp

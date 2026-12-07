@@ -6,9 +6,11 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 DIST_DIR="$REPO_ROOT/dist"
 APP_NAME="Zeflux"
 BIN_NAME="zeflux"
-RAW_VERSION="${VERSION:-0.2.0}"
+CARGO_VERSION="$(grep -m1 '^version = ' "$REPO_ROOT/Cargo.toml" | sed -E 's/.*"([^"]+)".*/\1/' || echo "0.3.0")"
+RAW_VERSION="${VERSION:-$CARGO_VERSION}"
 VERSION="${RAW_VERSION#v}"
 TARGET_TRIPLE="${TARGET_TRIPLE:-}"
+TOOLS_TARGET="${TARGET_TRIPLE:-x86_64-unknown-linux-gnu}"
 ARCH_LABEL="${ARCH_LABEL:-x86_64}"
 DEB_ARCH="${DEB_ARCH:-amd64}"
 
@@ -41,6 +43,12 @@ fi
 
 mkdir -p "$DIST_DIR"
 
+TOOLS_BIN_DIR=""
+if [[ "${BUNDLE_RUNTIME_TOOLS:-1}" != "0" ]]; then
+  TOOLS_BIN_DIR="$WORK_DIR/runtime-bin"
+  "$SCRIPT_DIR/fetch-runtime-tools.sh" "$TOOLS_TARGET" "$TOOLS_BIN_DIR"
+fi
+
 ICON_PNG="$REPO_ROOT/assets/brand/icon-512.png"
 if [[ ! -f "$ICON_PNG" ]] && command -v rsvg-convert >/dev/null 2>&1; then
   ICON_PNG="$WORK_DIR/icon-512.png"
@@ -68,6 +76,15 @@ TAR_DIR="$WORK_DIR/${APP_NAME}-${VERSION}-linux-${ARCH_LABEL}"
 mkdir -p "$TAR_DIR"
 cp "$BIN_PATH" "$TAR_DIR/$BIN_NAME"
 chmod 0755 "$TAR_DIR/$BIN_NAME"
+if [[ -n "$TOOLS_BIN_DIR" && -d "$TOOLS_BIN_DIR" ]]; then
+  mkdir -p "$TAR_DIR/bin"
+  for tool in ffmpeg ffprobe yt-dlp; do
+    cp -f "$TOOLS_BIN_DIR/$tool" "$TAR_DIR/bin/$tool"
+    chmod 0755 "$TAR_DIR/bin/$tool"
+  done
+  cp -f "$TOOLS_BIN_DIR/FFMPEG-LICENSE.txt" "$TAR_DIR/bin/FFMPEG-LICENSE.txt"
+  chmod 0644 "$TAR_DIR/bin/FFMPEG-LICENSE.txt"
+fi
 cp "$DESKTOP_FILE" "$TAR_DIR/zeflux.desktop"
 if [[ -f "$ICON_PNG" ]]; then
   cp "$ICON_PNG" "$TAR_DIR/icon-512.png"
@@ -80,18 +97,33 @@ cat > "$TAR_DIR/install.sh" <<'EOF'
 set -euo pipefail
 
 PREFIX="${PREFIX:-$HOME/.local}"
+APP_LIB_DIR="$PREFIX/lib/zeflux"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-mkdir -p "$PREFIX/bin" "$PREFIX/share/applications" "$PREFIX/share/icons/hicolor/512x512/apps"
-install -m 0755 "$SCRIPT_DIR/zeflux" "$PREFIX/bin/zeflux"
+mkdir -p "$PREFIX/bin" "$APP_LIB_DIR" "$PREFIX/share/applications" "$PREFIX/share/icons/hicolor/512x512/apps"
+install -m 0755 "$SCRIPT_DIR/zeflux" "$APP_LIB_DIR/zeflux"
+if [[ -d "$SCRIPT_DIR/bin" ]]; then
+  rm -rf "$APP_LIB_DIR/bin"
+  mkdir -p "$APP_LIB_DIR/bin"
+  for tool in ffmpeg ffprobe yt-dlp; do
+    if [[ -f "$SCRIPT_DIR/bin/$tool" ]]; then
+      install -m 0755 "$SCRIPT_DIR/bin/$tool" "$APP_LIB_DIR/bin/$tool"
+    fi
+  done
+  if [[ -f "$SCRIPT_DIR/bin/FFMPEG-LICENSE.txt" ]]; then
+    install -m 0644 "$SCRIPT_DIR/bin/FFMPEG-LICENSE.txt" "$APP_LIB_DIR/bin/FFMPEG-LICENSE.txt"
+  fi
+fi
+ln -sfn "$APP_LIB_DIR/zeflux" "$PREFIX/bin/zeflux"
+
 if [[ -f "$SCRIPT_DIR/icon-512.png" ]]; then
   install -m 0644 "$SCRIPT_DIR/icon-512.png" "$PREFIX/share/icons/hicolor/512x512/apps/zeflux.png"
 fi
 sed "s|Exec=/usr/bin/zeflux|Exec=$PREFIX/bin/zeflux|" "$SCRIPT_DIR/zeflux.desktop" \
   > "$PREFIX/share/applications/zeflux.desktop"
 
-echo "Installed Zeflux into $PREFIX/bin/zeflux"
-echo "Make sure ffmpeg and yt-dlp are installed (e.g. sudo apt install ffmpeg yt-dlp)."
+echo "Installed Zeflux into $APP_LIB_DIR (symlinked at $PREFIX/bin/zeflux)"
+echo "Bundled ffmpeg, ffprobe, and yt-dlp are ready — zero extra setup required."
 EOF
 chmod 0755 "$TAR_DIR/install.sh"
 
@@ -106,11 +138,21 @@ if command -v dpkg-deb >/dev/null 2>&1; then
   mkdir -p \
     "$DEB_ROOT/DEBIAN" \
     "$DEB_ROOT/usr/bin" \
+    "$DEB_ROOT/usr/lib/zeflux" \
     "$DEB_ROOT/usr/share/applications" \
     "$DEB_ROOT/usr/share/icons/hicolor/512x512/apps" \
     "$DEB_ROOT/usr/share/doc/zeflux"
 
-  install -m 0755 "$BIN_PATH" "$DEB_ROOT/usr/bin/zeflux"
+  install -m 0755 "$BIN_PATH" "$DEB_ROOT/usr/lib/zeflux/zeflux"
+  if [[ -n "$TOOLS_BIN_DIR" && -d "$TOOLS_BIN_DIR" ]]; then
+    mkdir -p "$DEB_ROOT/usr/lib/zeflux/bin"
+    for tool in ffmpeg ffprobe yt-dlp; do
+      install -m 0755 "$TOOLS_BIN_DIR/$tool" "$DEB_ROOT/usr/lib/zeflux/bin/$tool"
+    done
+    install -m 0644 "$TOOLS_BIN_DIR/FFMPEG-LICENSE.txt" "$DEB_ROOT/usr/lib/zeflux/bin/FFMPEG-LICENSE.txt"
+    install -m 0644 "$TOOLS_BIN_DIR/FFMPEG-LICENSE.txt" "$DEB_ROOT/usr/share/doc/zeflux/FFMPEG-LICENSE.txt"
+  fi
+  ln -s ../lib/zeflux/zeflux "$DEB_ROOT/usr/bin/zeflux"
   install -m 0644 "$DESKTOP_FILE" "$DEB_ROOT/usr/share/applications/zeflux.desktop"
   if [[ -f "$ICON_PNG" ]]; then
     install -m 0644 "$ICON_PNG" "$DEB_ROOT/usr/share/icons/hicolor/512x512/apps/zeflux.png"
@@ -125,13 +167,12 @@ Section: sound
 Priority: optional
 Architecture: ${DEB_ARCH}
 Installed-Size: ${INSTALLED_KB}
-Recommends: ffmpeg, yt-dlp
 Maintainer: Zeflux Contributors <https://github.com/zane-tv/zeflux>
 Homepage: https://github.com/zane-tv/zeflux
 Description: Native YouTube & Music Studio with real-time DSP and GPU shaders
  Zeflux is a fluid, whisper-quiet native desktop instrument for YouTube and
  YouTube Music with 10-band parametric EQ, real-time visualizers, synchronized
- lyrics, and offline downloads.
+ lyrics, offline downloads, and self-contained bundled media tools.
 EOF
 
   rm -f "$DEB_PATH"

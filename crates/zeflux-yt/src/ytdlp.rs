@@ -21,118 +21,68 @@ where
     Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
-fn find_platform_binary(name: &str) -> PathBuf {
-    #[cfg(target_os = "macos")]
-    {
-        for dir in ["/opt/homebrew/bin", "/usr/local/bin"] {
-            let candidate = Path::new(dir).join(name);
-            if candidate.is_file() {
-                return candidate;
-            }
-        }
-        if let Some(home) = std::env::var_os("HOME") {
-            let local = PathBuf::from(home).join(".local").join("bin").join(name);
-            if local.is_file() {
-                return local;
-            }
-        }
-        PathBuf::from(name)
-    }
-
-    #[cfg(target_os = "linux")]
-    {
-        for dir in ["/usr/bin", "/usr/local/bin"] {
-            let candidate = Path::new(dir).join(name);
-            if candidate.is_file() {
-                return candidate;
-            }
-        }
-        if let Some(home) = std::env::var_os("HOME") {
-            let local = PathBuf::from(home).join(".local").join("bin").join(name);
-            if local.is_file() {
-                return local;
-            }
-        }
-        PathBuf::from(name)
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        let exe = format!("{name}.exe");
-        if let Ok(cur) = std::env::current_exe() {
-            if let Some(parent) = cur.parent() {
-                let sibling = parent.join(&exe);
-                if sibling.is_file() {
-                    return sibling;
-                }
-            }
-        }
-        if let Some(local_app) = std::env::var_os("LOCALAPPDATA") {
-            let winget = PathBuf::from(local_app)
-                .join("Microsoft")
-                .join("WinGet")
-                .join("Links")
-                .join(&exe);
-            if winget.is_file() {
-                return winget;
-            }
-        }
-        if let Some(profile) = std::env::var_os("USERPROFILE") {
-            let scoop = PathBuf::from(profile)
-                .join("scoop")
-                .join("shims")
-                .join(&exe);
-            if scoop.is_file() {
-                return scoop;
-            }
-        }
-        let choco = PathBuf::from(r"C:\ProgramData\chocolatey\bin").join(&exe);
-        if choco.is_file() {
-            return choco;
-        }
-        PathBuf::from(exe)
-    }
-
-    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-    {
-        PathBuf::from(name)
-    }
-}
-
-/// Check whether a resolved tool binary path exists directly on disk or can be found on `PATH`
-/// (zero subprocess overhead — safe to invoke during startup health checks).
+/// Check whether a tool binary is available on disk (either via an explicit executable path
+/// or via `zeflux_core::is_managed_tool_available` when given a bare tool name).
 pub fn is_tool_available(binary: &Path) -> bool {
-    if binary.is_file() {
-        return true;
+    if binary.components().count() == 1 {
+        let name = binary.to_string_lossy();
+        let trimmed = name
+            .strip_suffix(".exe")
+            .or_else(|| name.strip_suffix(".EXE"))
+            .unwrap_or(&name);
+        return zeflux_core::is_managed_tool_available(trimmed);
     }
-    if binary.is_absolute() {
+    if !binary.is_file() {
         return false;
     }
-    let Some(path_var) = std::env::var_os("PATH") else {
-        return false;
-    };
-    for dir in std::env::split_paths(&path_var) {
-        if dir.join(binary).is_file() {
-            return true;
-        }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(binary)
+            .map(|m| m.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false)
     }
-    false
+    #[cfg(not(unix))]
+    {
+        true
+    }
 }
 
-/// Locate the `yt-dlp` binary across macOS (Homebrew/local), Linux (`/usr/bin`, `/usr/local/bin`,
-/// `~/.local/bin`), and Windows (`yt-dlp.exe` via portable dir, WinGet, Scoop, Chocolatey, `PATH`).
+/// Return the parent directory of `ffmpeg_path` (or `ffmpeg_path` itself if it is already a
+/// directory) whenever it resolves to a real path on disk, suitable for passing to
+/// `yt-dlp --ffmpeg-location <dir>` so standalone `yt-dlp` finds both `ffmpeg` and `ffprobe`.
+pub fn ffmpeg_location_dir(ffmpeg_path: &Path) -> Option<PathBuf> {
+    if ffmpeg_path.is_dir() {
+        return Some(ffmpeg_path.to_path_buf());
+    }
+    if ffmpeg_path.is_file() {
+        return ffmpeg_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf);
+    }
+    None
+}
+
+/// Resolve the parent directory of the managed `ffmpeg` binary if it exists on disk.
+pub fn resolved_ffmpeg_location() -> Option<PathBuf> {
+    ffmpeg_location_dir(&find_ffmpeg_binary())
+}
+
+/// Locate the `yt-dlp` binary via `zeflux_core::resolve_managed_tool("yt-dlp")`
+/// (priority: user override dir -> app bundle `bin/` -> system `PATH`/standard dirs -> bare fallback).
 pub fn find_ytdlp_binary() -> PathBuf {
-    find_platform_binary("yt-dlp")
+    zeflux_core::resolve_managed_tool("yt-dlp")
 }
 
-/// Locate the `ffmpeg` binary across macOS, Linux, and Windows (`ffmpeg.exe`).
+/// Locate the `ffmpeg` binary via `zeflux_core::resolve_managed_tool("ffmpeg")`.
 pub fn find_ffmpeg_binary() -> PathBuf {
-    find_platform_binary("ffmpeg")
+    zeflux_core::resolve_managed_tool("ffmpeg")
 }
 
-/// Locate the `ffprobe` binary across macOS, Linux, and Windows (`ffprobe.exe`).
+/// Locate the `ffprobe` binary via `zeflux_core::resolve_managed_tool("ffprobe")`.
 pub fn find_ffprobe_binary() -> PathBuf {
-    find_platform_binary("ffprobe")
+    zeflux_core::resolve_managed_tool("ffprobe")
 }
 
 /// A timed subtitle or automatic caption track exposed by YouTube (`json3` or `vtt`).
@@ -757,16 +707,26 @@ pub struct YtDlpAttempt {
     pub player_client: Option<&'static str>,
 }
 
+/// Safe YouTube player_client list avoiding `tv_samsung`/`tv` (`c=TVHTML5`) streams, which
+/// return HTTP 403 Forbidden to `ffmpeg` when `yt-dlp >= 2026` runs with a JS runtime (`deno`).
+const CLIENT_SAFE_DEFAULT: &str = "default,-tv_samsung,-tv";
+const CLIENT_WEB_SAFARI_SAFE: &str = "web_safari,default,-tv_samsung,-tv";
+const CLIENT_MOBILE_FALLBACK: &str = "android_vr,ios,tv_simply";
+const CLIENT_AUTH_LAST_RESORT: &str = "tv,web_safari,default";
+
 /// Build an ordered resilient multi-tier fallback plan for `yt-dlp` stream resolution.
 ///
-/// - When `has_cookies && prefer_cookies_first` (e.g. YouTube Premium): tries authenticated
-///   `tv,web_safari,default` first, then falls back cleanly to cookie-free `default` and
-///   alternative player clients so rotated/PO-token-rejected cookies never break public videos.
-/// - When `has_cookies && !prefer_cookies_first` (e.g. signed-in standard account): tries fast
-///   cookie-free `default` first (avoiding `"The page needs to be reloaded."`), and automatically
-///   falls back to `--cookies` if the video is age-restricted, private, or members-only.
-/// - When `!has_cookies` (signed-out / Incognito): tries `default`, then `tv,web_safari,default`,
-///   then `android_vr,ios,tv_simply`.
+/// Primary tiers explicitly exclude `tv_samsung` and `tv` (`default,-tv_samsung,-tv` /
+/// `web_safari,default,-tv_samsung,-tv`) so `yt-dlp 2026+` with JS runtimes never selects
+/// `c=TVHTML5` URLs that 403 in `ffmpeg`.
+/// - When `has_cookies && prefer_cookies_first` (YouTube Premium): tries authenticated safe
+///   `web_safari,default,-tv_samsung,-tv`, then cookie-free `default,-tv_samsung,-tv`,
+///   then mobile fallback, and keeps `tv,web_safari,default` strictly as last-resort auth fallback.
+/// - When `has_cookies && !prefer_cookies_first` (standard signed-in): tries fast cookie-free
+///   `default,-tv_samsung,-tv` first, then authenticated `web_safari,default,-tv_samsung,-tv`
+///   for age-gated/private videos, then mobile fallback, then last-resort auth fallback.
+/// - When `!has_cookies` (signed-out / Incognito): tries `default,-tv_samsung,-tv`, then
+///   `web_safari,default,-tv_samsung,-tv`, then `android_vr,ios,tv_simply`.
 pub fn build_resolve_attempt_plan(
     has_cookies: bool,
     prefer_cookies_first: bool,
@@ -775,53 +735,53 @@ pub fn build_resolve_attempt_plan(
         vec![
             YtDlpAttempt {
                 use_cookies: true,
-                player_client: Some("tv,web_safari,default"),
+                player_client: Some(CLIENT_WEB_SAFARI_SAFE),
             },
             YtDlpAttempt {
                 use_cookies: false,
-                player_client: None,
+                player_client: Some(CLIENT_SAFE_DEFAULT),
             },
             YtDlpAttempt {
                 use_cookies: false,
-                player_client: Some("tv,web_safari,default"),
+                player_client: Some(CLIENT_MOBILE_FALLBACK),
             },
             YtDlpAttempt {
-                use_cookies: false,
-                player_client: Some("android_vr,ios,tv_simply"),
+                use_cookies: true,
+                player_client: Some(CLIENT_AUTH_LAST_RESORT),
             },
         ]
     } else if has_cookies {
         vec![
             YtDlpAttempt {
                 use_cookies: false,
-                player_client: None,
+                player_client: Some(CLIENT_SAFE_DEFAULT),
             },
             YtDlpAttempt {
                 use_cookies: true,
-                player_client: Some("tv,web_safari,default"),
+                player_client: Some(CLIENT_WEB_SAFARI_SAFE),
             },
             YtDlpAttempt {
                 use_cookies: false,
-                player_client: Some("tv,web_safari,default"),
+                player_client: Some(CLIENT_MOBILE_FALLBACK),
             },
             YtDlpAttempt {
-                use_cookies: false,
-                player_client: Some("android_vr,ios,tv_simply"),
+                use_cookies: true,
+                player_client: Some(CLIENT_AUTH_LAST_RESORT),
             },
         ]
     } else {
         vec![
             YtDlpAttempt {
                 use_cookies: false,
-                player_client: None,
+                player_client: Some(CLIENT_SAFE_DEFAULT),
             },
             YtDlpAttempt {
                 use_cookies: false,
-                player_client: Some("tv,web_safari,default"),
+                player_client: Some(CLIENT_WEB_SAFARI_SAFE),
             },
             YtDlpAttempt {
                 use_cookies: false,
-                player_client: Some("android_vr,ios,tv_simply"),
+                player_client: Some(CLIENT_MOBILE_FALLBACK),
             },
         ]
     }
@@ -1008,6 +968,10 @@ impl YtDlpResolver {
                 "--no-playlist".to_string(),
                 "--no-warnings".to_string(),
             ];
+            if let Some(ff_dir) = resolved_ffmpeg_location() {
+                args.push("--ffmpeg-location".to_string());
+                args.push(ff_dir.to_string_lossy().to_string());
+            }
             if let Some(p) = ck {
                 args.push("--cookies".to_string());
                 args.push(p.to_string_lossy().to_string());
@@ -1092,8 +1056,20 @@ impl YtDlpResolver {
         let spec = format!("ytsearch{count}:{clean_query}");
         debug!("Searching via {:?}: {spec}", self.binary);
 
+        let mut args = vec![
+            "--flat-playlist".to_string(),
+            "-J".to_string(),
+            "--no-warnings".to_string(),
+        ];
+        if let Some(ff_dir) = resolved_ffmpeg_location() {
+            args.push("--ffmpeg-location".to_string());
+            args.push(ff_dir.to_string_lossy().to_string());
+        }
+        args.push("--".to_string());
+        args.push(spec);
+
         let mut cmd = Command::new(&self.binary);
-        cmd.args(["--flat-playlist", "-J", "--no-warnings", "--", &spec]);
+        cmd.args(&args);
 
         let output = run_command_with_timeout(
             cmd,
@@ -1122,16 +1098,22 @@ impl YtDlpResolver {
     ) -> Result<Vec<MediaItem>> {
         let validated_url = validate_ytdlp_playlist_url(playlist_url)?;
         let limit = max_items.clamp(1, 100).to_string();
+        let mut args = vec![
+            "--flat-playlist".to_string(),
+            "-J".to_string(),
+            "--no-warnings".to_string(),
+            "--playlist-end".to_string(),
+            limit,
+        ];
+        if let Some(ff_dir) = resolved_ffmpeg_location() {
+            args.push("--ffmpeg-location".to_string());
+            args.push(ff_dir.to_string_lossy().to_string());
+        }
+        args.push("--".to_string());
+        args.push(validated_url);
+
         let mut cmd = Command::new(&self.binary);
-        cmd.args([
-            "--flat-playlist",
-            "-J",
-            "--no-warnings",
-            "--playlist-end",
-            &limit,
-            "--",
-            &validated_url,
-        ]);
+        cmd.args(&args);
 
         let output = run_command_with_timeout(
             cmd,
@@ -1384,22 +1366,32 @@ mod tests {
 
     #[test]
     fn builds_resilient_fallback_plans_and_error_classification() {
-        // Premium signed-in plan: cookies first, then fast cookie-free fallback.
+        // Premium signed-in plan: safe authenticated tier first (excluding tv_samsung/tv 403s),
+        // then cookie-free safe default, mobile fallback, and tv only as last-resort auth fallback.
         let prem = build_resolve_attempt_plan(true, true);
         assert!(prem[0].use_cookies);
-        assert_eq!(prem[0].player_client, Some("tv,web_safari,default"));
+        assert_eq!(
+            prem[0].player_client,
+            Some("web_safari,default,-tv_samsung,-tv")
+        );
         assert!(!prem[1].use_cookies);
-        assert_eq!(prem[1].player_client, None);
+        assert_eq!(prem[1].player_client, Some("default,-tv_samsung,-tv"));
+        assert!(prem.last().is_some_and(|a| a.use_cookies));
 
-        // Standard signed-in plan: fast cookie-free default first, then cookies fallback for private/age-gated.
+        // Standard signed-in plan: fast cookie-free safe default first, then authenticated safe tier.
         let std_acct = build_resolve_attempt_plan(true, false);
         assert!(!std_acct[0].use_cookies);
-        assert_eq!(std_acct[0].player_client, None);
+        assert_eq!(std_acct[0].player_client, Some("default,-tv_samsung,-tv"));
         assert!(std_acct[1].use_cookies);
+        assert_eq!(
+            std_acct[1].player_client,
+            Some("web_safari,default,-tv_samsung,-tv")
+        );
 
-        // Anonymous / Incognito plan: never uses cookies.
+        // Anonymous / Incognito plan: never uses cookies and never invokes tv_samsung/tv.
         let anon = build_resolve_attempt_plan(false, false);
         assert!(anon.iter().all(|a| !a.use_cookies));
+        assert_eq!(anon[0].player_client, Some("default,-tv_samsung,-tv"));
         assert!(anon.len() >= 3);
 
         // Retry classification
@@ -1443,5 +1435,16 @@ mod tests {
         assert!(!is_tool_available(Path::new(
             "zeflux-definitely-nonexistent-binary-99999"
         )));
+
+        // ffmpeg_location_dir returns parent directory for a real file on disk, and None for bare/missing paths.
+        let tmp_dir =
+            std::env::temp_dir().join(format!("zeflux-ffloc-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let fake_ffmpeg = tmp_dir.join("ffmpeg");
+        std::fs::write(&fake_ffmpeg, b"binary").unwrap();
+        assert_eq!(ffmpeg_location_dir(&fake_ffmpeg), Some(tmp_dir.clone()));
+        assert_eq!(ffmpeg_location_dir(&tmp_dir), Some(tmp_dir.clone()));
+        assert_eq!(ffmpeg_location_dir(Path::new("ffmpeg")), None);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

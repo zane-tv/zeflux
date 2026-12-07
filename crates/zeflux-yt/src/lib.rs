@@ -24,10 +24,10 @@ use zeflux_core::{
 
 pub use auth::{
     build_full_sapisid_authorization, build_innertube_auth_headers, build_sapisidhash,
-    format_browser_cookie_error, parse_account_menu_json, parse_netscape_cookies_txt,
-    parse_shebang_python_line, sha1_hex, split_browser_spec, AccountIdentity, AuthManager,
-    DeviceCodePollStatus, DeviceCodeSession, OAuthClientConfig, ParsedNetscapeCookies,
-    TempCookieFile, YOUTUBE_MUSIC_ORIGIN, YOUTUBE_ORIGIN,
+    detect_ytdlp_python_interpreter, format_browser_cookie_error, parse_account_menu_json,
+    parse_netscape_cookies_txt, parse_shebang_python_line, sha1_hex, split_browser_spec,
+    AccountIdentity, AuthManager, DeviceCodePollStatus, DeviceCodeSession, OAuthClientConfig,
+    ParsedNetscapeCookies, TempCookieFile, YOUTUBE_MUSIC_ORIGIN, YOUTUBE_ORIGIN,
 };
 pub use details::{
     build_thumbnail_hd_candidates, is_valid_image_bytes, merge_player_details_json,
@@ -40,9 +40,9 @@ pub use download::{
 };
 pub use http::{
     build_http_client, configure_background_std_command, configure_background_tokio_command,
-    is_valid_channel_id, is_valid_playlist_id, sanitize_ytdlp_search_query,
-    validate_ytdlp_playlist_url, validate_ytdlp_target, HTTP_CONNECT_TIMEOUT,
-    HTTP_REQUEST_TIMEOUT, MAX_RESPONSE_BYTES,
+    is_valid_channel_id, is_valid_playlist_id, kill_process_group, sanitize_ytdlp_search_query,
+    validate_ytdlp_playlist_url, validate_ytdlp_target, ProcessGroupGuard, HTTP_CONNECT_TIMEOUT,
+    HTTP_REQUEST_TIMEOUT, MAX_RESPONSE_BYTES, MAX_SUBPROCESS_STDOUT_BYTES,
 };
 pub use innertube::{
     canonical_16_9_thumbnail, extract_continuation_token, is_letterboxed_4_3_thumbnail,
@@ -70,10 +70,10 @@ pub use sync::{
 };
 pub use text::{decode_html_entities, sanitize_display_text, sanitize_multiline_text};
 pub use ytdlp::{
-    build_resolve_attempt_plan, find_ffmpeg_binary, find_ffprobe_binary, find_ytdlp_binary,
-    format_ytdlp_error, is_tool_available, parse_ytdlp_info_json,
-    parse_ytdlp_info_json_with_max_height, should_retry_ytdlp_error, CaptionTrack, ResolvedMedia,
-    YtDlpAttempt, YtDlpResolver,
+    build_resolve_attempt_plan, ffmpeg_location_dir, find_ffmpeg_binary, find_ffprobe_binary,
+    find_ytdlp_binary, format_ytdlp_error, is_tool_available, parse_ytdlp_info_json,
+    parse_ytdlp_info_json_with_max_height, resolved_ffmpeg_location, should_retry_ytdlp_error,
+    CaptionTrack, ResolvedMedia, YtDlpAttempt, YtDlpResolver,
 };
 
 const STREAM_CACHE_TTL: Duration = Duration::from_secs(3 * 3600);
@@ -1262,5 +1262,95 @@ mod tests {
             mus_p1.items[0].duration_sec,
             mus_p2.continuation.is_some()
         );
+    }
+
+    #[tokio::test]
+    #[ignore = "live bundled yt-dlp + ffmpeg 403/11MiB regression check"]
+    async fn live_bundled_ytdlp_ffmpeg_no_403_and_large_json() {
+        let bundled_ytdlp = Path::new("../../dist/Zeflux.app/Contents/Resources/bin/yt-dlp");
+        let bundled_ffmpeg = Path::new("../../dist/Zeflux.app/Contents/Resources/bin/ffmpeg");
+        let resolver = if bundled_ytdlp.is_file() {
+            YtDlpResolver::with_binary(bundled_ytdlp.to_path_buf())
+        } else {
+            YtDlpResolver::new()
+        };
+        let ffmpeg_bin = if bundled_ffmpeg.is_file() {
+            bundled_ffmpeg.to_path_buf()
+        } else {
+            find_ffmpeg_binary()
+        };
+
+        for vid in ["2MS2A872EJY", "FM38ZmsMXU0", "dQw4w9WgXcQ"] {
+            let resolved = resolver
+                .resolve_stream(vid)
+                .await
+                .unwrap_or_else(|e| panic!("resolve_stream({vid}) failed: {e}"));
+            let astream = resolved
+                .audio_stream
+                .as_ref()
+                .unwrap_or_else(|| panic!("expected audio stream for {vid}"));
+            let vstream = resolved
+                .video_stream
+                .as_ref()
+                .unwrap_or_else(|| panic!("expected video stream for {vid}"));
+            assert!(
+                !vstream.url.contains("c=TVHTML5") && !astream.url.contains("c=TVHTML5"),
+                "stream URL for {vid} must not select 403-prone c=TVHTML5 client"
+            );
+
+            // Prove bundled ffmpeg decodes BOTH audio & video streams with rc=0 (no HTTP 403!).
+            let v_out = tokio::process::Command::new(&ffmpeg_bin)
+                .args([
+                    "-nostdin",
+                    "-loglevel",
+                    "error",
+                    "-i",
+                    &vstream.url,
+                    "-an",
+                    "-frames:v",
+                    "1",
+                    "-f",
+                    "null",
+                    "-",
+                ])
+                .output()
+                .await
+                .expect("spawn ffmpeg video probe");
+            assert!(
+                v_out.status.success(),
+                "bundled ffmpeg video probe failed for {vid}: {}",
+                String::from_utf8_lossy(&v_out.stderr)
+            );
+
+            let a_out = tokio::process::Command::new(&ffmpeg_bin)
+                .args([
+                    "-nostdin",
+                    "-loglevel",
+                    "error",
+                    "-i",
+                    &astream.url,
+                    "-vn",
+                    "-t",
+                    "0.2",
+                    "-f",
+                    "null",
+                    "-",
+                ])
+                .output()
+                .await
+                .expect("spawn ffmpeg audio probe");
+            assert!(
+                a_out.status.success(),
+                "bundled ffmpeg audio probe failed for {vid}: {}",
+                String::from_utf8_lossy(&a_out.stderr)
+            );
+
+            println!(
+                "Bundled 0-403 OK for {vid}: title='{}', audio={}, video={}",
+                resolved.item.title,
+                astream.badge_label(),
+                vstream.badge_label()
+            );
+        }
     }
 }

@@ -1063,23 +1063,24 @@ pub fn parse_shebang_python_line(first_line: &str) -> Option<PathBuf> {
     }
 }
 
-fn detect_ytdlp_python_interpreter(ytdlp_path: &Path) -> Option<PathBuf> {
-    if ytdlp_path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
-    {
+/// Inspect only the first 2 bytes of `ytdlp_path` and return its Python shebang interpreter
+/// ONLY when the file actually begins with `b"#!"`. Standalone native PyInstaller executables
+/// (`yt-dlp_macos` Mach-O, `yt-dlp_linux` ELF, `yt-dlp.exe` PE) immediately return `None`.
+pub fn detect_ytdlp_python_interpreter(ytdlp_path: &Path) -> Option<PathBuf> {
+    use std::io::{BufRead, BufReader, Read};
+    let mut file = std::fs::File::open(ytdlp_path).ok()?;
+    let mut magic = [0u8; 2];
+    if file.read_exact(&mut magic).is_err() || magic != *b"#!" {
         return None;
     }
-    use std::io::{BufRead, BufReader};
-    let file = std::fs::File::open(ytdlp_path).ok()?;
-    let mut reader = BufReader::new(file);
-    let mut line = String::new();
-    let n = reader.read_line(&mut line).ok()?;
-    if n == 0 || !line.starts_with("#!") {
+    let mut reader = BufReader::new(file.take(512));
+    let mut rest = String::new();
+    let n = reader.read_line(&mut rest).ok()?;
+    if n == 0 {
         return None;
     }
-    let interp = parse_shebang_python_line(&line)?;
+    let full_line = format!("#!{rest}");
+    let interp = parse_shebang_python_line(&full_line)?;
     if interp.is_absolute() && !interp.is_file() {
         return None;
     }
@@ -1506,6 +1507,37 @@ mod tests {
             split_browser_spec("chromium:/Users/test/Library/Application Support/Arc/User Data"),
             ("chromium", Some("/Users/test/Library/Application Support/Arc/User Data"))
         );
+    }
+
+    #[test]
+    fn native_standalone_binary_headers_skip_python_shebang_fast_path() {
+        let dir = std::env::temp_dir().join(format!("zeflux-magic-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let cases: &[(&str, &[u8])] = &[
+            ("yt-dlp_macho64", &[0xCF, 0xFA, 0xED, 0xFE, 0x0C, 0x00, 0x00, 0x01]),
+            ("yt-dlp_fat", &[0xCA, 0xFE, 0xBA, 0xBE, 0x00, 0x00, 0x00, 0x02]),
+            ("yt-dlp_elf", &[0x7F, b'E', b'L', b'F', 0x02, 0x01, 0x01, 0x00]),
+            ("yt-dlp.exe", &[b'M', b'Z', 0x90, 0x00, 0x03, 0x00, 0x00, 0x00]),
+        ];
+        for (name, bytes) in cases {
+            let p = dir.join(name);
+            std::fs::write(&p, bytes).unwrap();
+            assert_eq!(
+                detect_ytdlp_python_interpreter(&p),
+                None,
+                "native executable {name} must skip Python #! fast path"
+            );
+        }
+
+        let script = dir.join("yt-dlp-script");
+        std::fs::write(&script, b"#!/usr/bin/env python3\nimport sys\n").unwrap();
+        assert_eq!(
+            detect_ytdlp_python_interpreter(&script),
+            Some(PathBuf::from("python3"))
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

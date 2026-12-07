@@ -704,7 +704,7 @@ mod tests {
     #[test]
     fn media_engine_set_playback_speed_reanchors_cleanly_on_active_video() {
         let ffmpeg = resolve_ffmpeg_bin();
-        if Command::new(ffmpeg)
+        if Command::new(&ffmpeg)
             .arg("-version")
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -718,7 +718,7 @@ mod tests {
             "zeflux_speed_test_{}.mp4",
             std::process::id()
         ));
-        let gen_status = Command::new(ffmpeg)
+        let gen_status = Command::new(&ffmpeg)
             .args([
                 "-y",
                 "-nostdin",
@@ -970,7 +970,7 @@ mod tests {
     #[test]
     fn videotoolbox_local_mp4_decodes_bgra_frame_and_computes_aura() {
         let ffmpeg = resolve_ffmpeg_bin();
-        if Command::new(ffmpeg)
+        if Command::new(&ffmpeg)
             .arg("-version")
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -986,7 +986,7 @@ mod tests {
         ));
 
         // Synthesize a tiny 1.0s 320x180 H.264 orange video + 440Hz tone MP4
-        let gen_status = Command::new(ffmpeg)
+        let gen_status = Command::new(&ffmpeg)
             .args([
                 "-y",
                 "-nostdin",
@@ -1086,7 +1086,7 @@ mod tests {
     #[test]
     fn vp9_webm_video_decodes_cleanly_without_videotoolbox_stall() {
         let ffmpeg = resolve_ffmpeg_bin();
-        if Command::new(ffmpeg)
+        if Command::new(&ffmpeg)
             .arg("-version")
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -1102,7 +1102,7 @@ mod tests {
         ));
 
         // Synthesize a 1.0s 320x180 VP9 electric-blue video + Opus audio WebM (mirrors YouTube VP9/Opus)
-        let gen_status = Command::new(ffmpeg)
+        let gen_status = Command::new(&ffmpeg)
             .args([
                 "-y",
                 "-nostdin",
@@ -1166,14 +1166,8 @@ mod tests {
     #[test]
     #[ignore = "live YouTube network smoke test (run with ZEFLUX_MUTE=1 cargo test -p zeflux-media -- --ignored --nocapture)"]
     fn live_youtube_cinema_video_streams_non_black_frames_and_clears_on_prepare_switch() {
-        let ytdlp = if cfg!(windows) {
-            "yt-dlp.exe"
-        } else if Path::new("/opt/homebrew/bin/yt-dlp").exists() {
-            "/opt/homebrew/bin/yt-dlp"
-        } else {
-            "yt-dlp"
-        };
-        let out = Command::new(ytdlp)
+        let ytdlp = zeflux_core::resolve_managed_tool("yt-dlp");
+        let out = Command::new(&ytdlp)
             .args([
                 "-g",
                 "--no-playlist",

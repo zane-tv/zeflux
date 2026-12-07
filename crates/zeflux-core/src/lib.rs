@@ -4,6 +4,7 @@ pub mod model;
 pub mod rich_text;
 pub mod store;
 pub mod theme;
+pub mod tools;
 
 pub use auth::{
     AccountProfile, AuthMethod, AuthSecrets, BrowserKind, KeychainStore, KEYCHAIN_SERVICE,
@@ -29,4 +30,8 @@ pub use theme::{
     cubic_bezier_optics, hsla_to_rgb_f32, hsla_to_rgba_f32, lerp_palette, lerp_palette_between,
     resolve_palette, SpringParams, ZefluxPalette, OPTICS_ATMOSPHERE_MS, SPRING_MORPH,
     SPRING_SNAPPY,
+};
+pub use tools::{
+    bundled_bin_dirs, bundled_bin_dirs_for, is_managed_tool_available, managed_override_bin_dir,
+    normalized_tool_filename, resolve_managed_tool, resolve_managed_tool_with_dirs,
 };

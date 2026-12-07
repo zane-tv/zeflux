@@ -7092,64 +7092,16 @@ pub fn sync_video_fullscreen_flags(
     false
 }
 
-/// Check if a CLI tool (`yt-dlp` / `yt-dlp.exe`) exists in `PATH` or common OS install locations.
-fn is_executable_discoverable(base_name: &str) -> bool {
-    #[cfg(windows)]
-    let exe_name = format!("{base_name}.exe");
-    #[cfg(not(windows))]
-    let exe_name = base_name.to_string();
-
-    if let Some(path_var) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            if dir.join(&exe_name).is_file() {
-                return true;
-            }
-        }
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        for dir in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"] {
-            if std::path::Path::new(dir).join(&exe_name).is_file() {
-                return true;
-            }
-        }
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        for dir in ["/usr/bin", "/usr/local/bin"] {
-            if std::path::Path::new(dir).join(&exe_name).is_file() {
-                return true;
-            }
-        }
-        if let Some(home) = std::env::var_os("HOME") {
-            if PathBuf::from(home).join(".local/bin").join(&exe_name).is_file() {
-                return true;
-            }
-        }
-    }
-    #[cfg(windows)]
-    {
-        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-            if PathBuf::from(local)
-                .join("Microsoft/WinGet/Links")
-                .join(&exe_name)
-                .is_file()
-            {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-/// Non-blocking startup dependency check returning missing tools (`ffmpeg`, `yt-dlp`) (#225).
+/// Non-blocking startup dependency check returning missing tools (`ffmpeg`, `yt-dlp`) (#225, #285).
+/// Delegates directly to `zeflux_core::is_managed_tool_available` so bundled app-container binaries
+/// (`Zeflux.app/Contents/Resources/bin/`, Windows `bin/`, Linux `/usr/lib/zeflux/bin/`) and
+/// app-data overrides are discovered seamlessly without false startup warnings.
 pub fn detect_missing_runtime_deps() -> Vec<&'static str> {
     let mut missing = Vec::new();
-    if !zeflux_media::is_ffmpeg_available() {
+    if !zeflux_core::is_managed_tool_available("ffmpeg") {
         missing.push("ffmpeg");
     }
-    if !is_executable_discoverable("yt-dlp") {
+    if !zeflux_core::is_managed_tool_available("yt-dlp") {
         missing.push("yt-dlp");
     }
     missing

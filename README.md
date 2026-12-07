@@ -19,8 +19,8 @@
 <p>
   A whisper-quiet, fluid native desktop instrument for <strong>YouTube</strong> and <strong>YouTube Music</strong> across
   <strong>macOS</strong>, <strong>Windows</strong>, and <strong>Linux</strong>.
-  Zero Electron, zero browser clutter — instant launch, 120Hz motion, real-time acoustic visuals,
-  and studio-grade 64-bit audio in a single <strong>~21 MB</strong> native binary.
+  Zero Electron, zero browser clutter, zero setup — instant launch, 120Hz motion, real-time acoustic visuals,
+  studio-grade 64-bit audio, and a complete media engine bundled right inside every release.
 </p>
 
 <p>
@@ -194,29 +194,33 @@
 
 ## Install &amp; Build
 
-### Pre-Built Releases ([GitHub Releases](https://github.com/zane-tv/zeflux/releases/latest))
+### All-in-One Releases — Zero Setup ([GitHub Releases](https://github.com/zane-tv/zeflux/releases/latest))
 
-| Platform | Artifacts | Runtime Media Tools |
+Every official release bundles static **`ffmpeg`**, **`ffprobe`**, and standalone **`yt-dlp`** directly inside the app package — just download, install, and press Play with **zero terminal setup**.
+
+| Platform | Artifacts | What's Bundled |
 |---|---|---|
-| **macOS** *(Apple Silicon &amp; Intel, 13.0+)* | `Zeflux-<ver>-macos-arm64.dmg` &middot; `macos-x86_64.dmg` | `brew install ffmpeg yt-dlp` |
-| **Windows** *(x64)* | `Zeflux-<ver>-windows-x86_64.exe` &middot; `.zip` | `winget install Gyan.FFmpeg yt-dlp.yt-dlp` |
-| **Linux** *(x64)* | `Zeflux-<ver>-linux-x86_64.deb` &middot; `.tar.gz` | `sudo apt install ffmpeg yt-dlp` |
+| **macOS** *(Apple Silicon &amp; Intel, 13.0+)* | `Zeflux-<ver>-macos-arm64.dmg` &middot; `macos-x86_64.dmg` | `ffmpeg`, `ffprobe`, `yt-dlp` signed inside `Zeflux.app` |
+| **Windows** *(x64)* | `Zeflux-<ver>-windows-x86_64.exe` *(Inno Setup)* &middot; `.zip` *(Portable)* | No-admin installer &amp; portable bundle with all media tools |
+| **Linux** *(x64)* | `Zeflux-<ver>-linux-x86_64.deb` &middot; `.tar.gz` | Self-contained `/usr/lib/zeflux` package &amp; tarball with `install.sh` |
 
 > **macOS Gatekeeper note:** First launch of an ad-hoc signed `.app` requires right-click **Zeflux.app → Open** (or `xattr -dr com.apple.quarantine /Applications/Zeflux.app`).
 
 ### Compile &amp; Package from Source (Rust `1.89+`)
 
+When running unbundled from `cargo run`, install `ffmpeg` and `yt-dlp` via your package manager (`brew install ffmpeg yt-dlp` / `winget install Gyan.FFmpeg yt-dlp.yt-dlp` / `sudo apt install ffmpeg yt-dlp`) — or build a full All-in-One package using the scripts below (which fetch and bundle the static runtime tools automatically):
+
 ```bash
 git clone https://github.com/zane-tv/zeflux.git
 cd zeflux
 
-# Launch optimized release app
+# Launch optimized release app from source
 cargo run --release --locked -p zeflux-app
 
-# Package native installer (macOS / Linux / Windows)
+# Package self-contained All-in-One installers (auto-bundles ffmpeg, ffprobe & yt-dlp)
 ./scripts/build-macos-app.sh       # macOS .app + .dmg
 ./scripts/package-linux.sh         # Linux .tar.gz + .deb
-./scripts/package-windows.ps1      # Windows .exe + .zip
+./scripts/package-windows.ps1      # Windows Inno Setup .exe + Portable .zip
 
 # Run silent test suite & local hardware benchmarks
 ZEFLUX_MUTE=1 cargo test --workspace --locked

@@ -6,6 +6,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.4.0] — 2026-12-07
+
+### Added
+- **Zero-Setup All-in-One Runtime Bundling:** Every macOS (`.dmg`), Windows (Inno Setup `.exe` & Portable `.zip`), and Linux (`.deb` & `.tar.gz`) release now bundles static `ffmpeg`, `ffprobe`, and standalone `yt-dlp` directly inside the package — zero Homebrew, WinGet, or apt setup required!
+- **Authoritative Cross-Platform Tool Resolver (`zeflux-core::tools`):** Automatically prioritizes user override binaries (`app_data/bin/`) → bundled app binaries (`Contents/Resources/bin/`, `bin/`, `/usr/lib/zeflux/bin/`) → system `PATH`, with `--ffmpeg-location` propagation and native PyInstaller binary detection for `yt-dlp` cookie extraction.
+- **Windows Inno Setup 6 Installer (`Zeflux-0.4.0-windows-x86_64.exe`):** Per-user (`PrivilegesRequired=lowest`, no admin UAC required) installer with native Zeflux icon, Start Menu & optional Desktop shortcuts, bundled `bin/` tools, and clean uninstaller alongside the portable `.zip`.
+
 ## [0.3.0] — 2026-12-07
 
 ### Added

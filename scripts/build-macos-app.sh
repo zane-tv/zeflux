@@ -8,7 +8,8 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 DIST_DIR="$REPO_ROOT/dist"
 APP_NAME="Zeflux"
 BUNDLE_ID="com.zeflux.app"
-RAW_VERSION="${VERSION:-0.2.0}"
+CARGO_VERSION="$(grep -m1 '^version = ' "$REPO_ROOT/Cargo.toml" | sed -E 's/.*"([^"]+)".*/\1/' || echo "0.3.0")"
+RAW_VERSION="${VERSION:-$CARGO_VERSION}"
 VERSION="${RAW_VERSION#v}"
 TARGET_TRIPLE="${TARGET_TRIPLE:-${1:-}}"
 
@@ -18,10 +19,16 @@ if [[ -n "$TARGET_TRIPLE" ]]; then
     x86_64-apple-darwin)  PKG_ARCH="macos-x86_64" ;;
     *)                    PKG_ARCH="$TARGET_TRIPLE" ;;
   esac
+  TOOLS_TARGET="$TARGET_TRIPLE"
   BIN_PATH="$REPO_ROOT/target/${TARGET_TRIPLE}/release/zeflux"
   DMG_PATH="$DIST_DIR/${DMG_NAME:-${APP_NAME}-${VERSION}-${PKG_ARCH}.dmg}"
 else
   ARCH="$(uname -m)"
+  case "$ARCH" in
+    arm64)  TOOLS_TARGET="aarch64-apple-darwin" ;;
+    x86_64) TOOLS_TARGET="x86_64-apple-darwin" ;;
+    *)      TOOLS_TARGET="${ARCH}-apple-darwin" ;;
+  esac
   BIN_PATH="$REPO_ROOT/target/release/zeflux"
   DMG_PATH="$DIST_DIR/${DMG_NAME:-${APP_NAME}-${VERSION}-${ARCH}.dmg}"
 fi
@@ -220,6 +227,10 @@ chmod +x "$APP_BUNDLE/Contents/MacOS/$APP_NAME"
 cp "$ICNS_PATH" "$APP_BUNDLE/Contents/Resources/${APP_NAME}.icns"
 printf 'APPL????' > "$APP_BUNDLE/Contents/PkgInfo"
 
+if [[ "${BUNDLE_RUNTIME_TOOLS:-1}" != "0" ]]; then
+  "$SCRIPT_DIR/fetch-runtime-tools.sh" "$TOOLS_TARGET" "$APP_BUNDLE/Contents/Resources/bin"
+fi
+
 cat > "$APP_BUNDLE/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -256,7 +267,7 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<EOF
     <key>LSEnvironment</key>
     <dict>
         <key>PATH</key>
-        <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+        <string>/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin</string>
     </dict>
     <key>CFBundleDocumentTypes</key>
     <array>
@@ -312,6 +323,16 @@ EOF
 
 echo "==> [5/6] Validating Info.plist & ad-hoc code signing $APP_BUNDLE..."
 plutil -lint "$APP_BUNDLE/Contents/Info.plist"
+if command -v xattr >/dev/null 2>&1; then
+  xattr -cr "$APP_BUNDLE" 2>/dev/null || true
+fi
+if [[ -d "$APP_BUNDLE/Contents/Resources/bin" ]]; then
+  for tool in ffmpeg ffprobe yt-dlp; do
+    if [[ -f "$APP_BUNDLE/Contents/Resources/bin/$tool" ]]; then
+      codesign --force --sign - "$APP_BUNDLE/Contents/Resources/bin/$tool"
+    fi
+  done
+fi
 codesign --force --deep --sign - "$APP_BUNDLE"
 codesign --verify --deep --strict "$APP_BUNDLE"
 

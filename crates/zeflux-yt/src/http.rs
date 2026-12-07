@@ -12,8 +12,9 @@ use url::Url;
 /// malformed or hostile responses even without a `Content-Length` header.
 pub const MAX_RESPONSE_BYTES: usize = 10 * 1024 * 1024;
 
-/// Maximum stdout captured from short-lived `yt-dlp` / `ffprobe` metadata subprocesses (`10 MiB`).
-pub const MAX_SUBPROCESS_STDOUT_BYTES: usize = 10 * 1024 * 1024;
+/// Maximum stdout captured from short-lived `yt-dlp` / `ffprobe` metadata subprocesses (`32 MiB`).
+/// Raised from `10 MiB` because multi-language / 190+ format `yt-dlp -J` payloads can exceed `11 MiB`.
+pub const MAX_SUBPROCESS_STDOUT_BYTES: usize = 32 * 1024 * 1024;
 
 /// Maximum stderr captured from short-lived subprocesses (`512 KiB`).
 pub const MAX_SUBPROCESS_STDERR_BYTES: usize = 512 * 1024;
@@ -30,16 +31,78 @@ pub const DEFAULT_USER_AGENT: &str =
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-/// Apply platform-specific hidden-window creation flags (`CREATE_NO_WINDOW` on Windows)
-/// to a `tokio::process::Command` so background subprocesses never flash console windows.
+/// Apply platform-specific background subprocess settings to a `tokio::process::Command`:
+/// - Windows: `CREATE_NO_WINDOW` (`0x0800_0000`) so subprocesses never flash console windows.
+/// - Unix: `process_group(0)` so multi-process tools (e.g. standalone PyInstaller `yt-dlp`
+///   bootloader + Python worker child) can be terminated as one atomic process group.
 pub fn configure_background_tokio_command(cmd: &mut Command) {
     #[cfg(windows)]
     {
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    #[cfg(not(windows))]
+    #[cfg(unix)]
+    {
+        cmd.process_group(0);
+    }
+    #[cfg(not(any(windows, unix)))]
     {
         let _ = cmd;
+    }
+}
+
+/// Terminate an entire Unix process group (`-pgid`) with `SIGKILL` so PyInstaller bootloader
+/// parent + unpacked worker children are killed atomically with zero lingering orphans.
+pub fn kill_process_group(pid: u32) {
+    #[cfg(unix)]
+    {
+        if pid == 0 || pid > i32::MAX as u32 {
+            return;
+        }
+        let kill_bin = if std::path::Path::new("/bin/kill").is_file() {
+            "/bin/kill"
+        } else if std::path::Path::new("/usr/bin/kill").is_file() {
+            "/usr/bin/kill"
+        } else {
+            "kill"
+        };
+        let _ = std::process::Command::new(kill_bin)
+            .args(["-9", &format!("-{pid}")])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+    }
+}
+
+/// RAII guard that kills a spawned child's Unix process group if dropped before `disarm()`
+/// (e.g. when a Tokio task is cancelled mid-resolve or on app quit).
+pub struct ProcessGroupGuard {
+    pgid: Option<u32>,
+}
+
+impl ProcessGroupGuard {
+    pub fn new(pid: Option<u32>) -> Self {
+        Self { pgid: pid }
+    }
+
+    pub fn kill_now(&mut self) {
+        if let Some(pid) = self.pgid.take() {
+            kill_process_group(pid);
+        }
+    }
+
+    pub fn disarm(&mut self) {
+        self.pgid = None;
+    }
+}
+
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        self.kill_now();
     }
 }
 
@@ -146,6 +209,7 @@ pub async fn run_command_with_timeout(
         .kill_on_drop(true);
 
     let mut child = cmd.spawn().context("failed to spawn subprocess")?;
+    let mut pg_guard = ProcessGroupGuard::new(child.id());
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
 
@@ -164,6 +228,7 @@ pub async fn run_command_with_timeout(
 
     match tokio::time::timeout(timeout, child.wait()).await {
         Ok(Ok(status)) => {
+            pg_guard.disarm();
             let stdout = stdout_task.await.unwrap_or_else(|_| Ok(Vec::new()))?;
             let stderr = stderr_task.await.unwrap_or_else(|_| Ok(Vec::new()))?;
             Ok(BoundedCommandOutput {
@@ -173,6 +238,7 @@ pub async fn run_command_with_timeout(
             })
         }
         Ok(Err(err)) => {
+            pg_guard.kill_now();
             let _ = child.kill().await;
             let _ = child.wait().await;
             stdout_task.abort();
@@ -180,6 +246,7 @@ pub async fn run_command_with_timeout(
             Err(anyhow!("subprocess wait failed: {err}"))
         }
         Err(_) => {
+            pg_guard.kill_now();
             let _ = child.kill().await;
             let _ = child.wait().await;
             stdout_task.abort();
@@ -405,5 +472,40 @@ mod tests {
             .expect("command should succeed");
         assert!(out.status.success());
         assert_eq!(out.stdout, b"01234567");
+        const _: () = assert!(MAX_SUBPROCESS_STDOUT_BYTES >= 32 * 1024 * 1024);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_command_with_timeout_kills_nested_process_group_children() {
+        let pid_file =
+            std::env::temp_dir().join(format!("zeflux-pg-test-{}.pid", uuid::Uuid::new_v4()));
+        let script = format!("sleep 30 & echo $! > '{}' ; wait", pid_file.display());
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", &script]);
+
+        let err = run_command_with_timeout(cmd, Duration::from_millis(250), 4096, 4096)
+            .await
+            .expect_err("nested child process group must time out");
+        assert!(err.to_string().contains("timed out"));
+
+        // Brief yield so OS finishes reaping the SIGKILLed nested sleep child.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        if let Ok(raw_pid) = std::fs::read_to_string(&pid_file) {
+            if let Ok(child_pid) = raw_pid.trim().parse::<u32>() {
+                let alive = std::process::Command::new("/bin/kill")
+                    .args(["-0", &child_pid.to_string()])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false);
+                assert!(
+                    !alive,
+                    "nested process-group child PID {child_pid} must be terminated on timeout"
+                );
+            }
+        }
+        let _ = std::fs::remove_file(&pid_file);
     }
 }
