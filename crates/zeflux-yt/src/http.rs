@@ -66,7 +66,7 @@ pub fn kill_process_group(pid: u32) {
             "kill"
         };
         let _ = std::process::Command::new(kill_bin)
-            .args(["-9", &format!("-{pid}")])
+            .args(["-s", "KILL", "--", &format!("-{pid}")])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -489,17 +489,23 @@ mod tests {
             .expect_err("nested child process group must time out");
         assert!(err.to_string().contains("timed out"));
 
-        // Brief yield so OS finishes reaping the SIGKILLed nested sleep child.
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        // Poll briefly so init/kernel finishes reaping the SIGKILLed nested sleep child on loaded CI runners.
         if let Ok(raw_pid) = std::fs::read_to_string(&pid_file) {
             if let Ok(child_pid) = raw_pid.trim().parse::<u32>() {
-                let alive = std::process::Command::new("/bin/kill")
-                    .args(["-0", &child_pid.to_string()])
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status()
-                    .map(|s| s.success())
-                    .unwrap_or(false);
+                let mut alive = true;
+                for _ in 0..15 {
+                    alive = std::process::Command::new("/bin/kill")
+                        .args(["-0", &child_pid.to_string()])
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status()
+                        .map(|s| s.success())
+                        .unwrap_or(false);
+                    if !alive {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
                 assert!(
                     !alive,
                     "nested process-group child PID {child_pid} must be terminated on timeout"
