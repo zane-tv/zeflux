@@ -35,7 +35,7 @@ sha2 = "0.10"
 # Audio & DSP
 cpal = "0.15"
 rustfft = "6"
-ringbuf = "0.4"
+ringbuf = "0.6"
 symphonia = { version = "0.5", features = ["all"] }
 
 # Storage & Serialization
