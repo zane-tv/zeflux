@@ -459,7 +459,7 @@ pub async fn scan_directory(dir: impl AsRef<Path>, recursive: bool) -> Result<Ve
         }
     }
 
-    items.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()));
+    items.sort_by_key(|a| a.title.to_lowercase());
     Ok(items)
 }
 

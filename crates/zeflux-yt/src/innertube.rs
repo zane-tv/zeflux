@@ -1755,7 +1755,7 @@ pub fn is_letterboxed_4_3_thumbnail(url: &str, width: u32, height: u32) -> bool 
     // Without explicit 16:9 dimensions, check known 4:3 letterboxed filenames (when no `sqp=` crop param).
     let path_part = lower.split('?').next().unwrap_or(&lower);
     let has_sqp = lower.contains("sqp=");
-    if !has_sqp
+    !has_sqp
         && (path_part.ends_with("/hqdefault.jpg")
             || path_part.ends_with("/hqdefault.webp")
             || path_part.ends_with("/sddefault.jpg")
@@ -1765,10 +1765,6 @@ pub fn is_letterboxed_4_3_thumbnail(url: &str, width: u32, height: u32) -> bool 
             || path_part.ends_with("/1.jpg")
             || path_part.ends_with("/2.jpg")
             || path_part.ends_with("/3.jpg"))
-    {
-        return true;
-    }
-    false
 }
 
 /// Select the highest-quality true 16:9 thumbnail (or square Google Music album art when

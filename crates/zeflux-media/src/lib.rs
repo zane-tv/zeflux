@@ -1213,7 +1213,7 @@ mod tests {
                 if bytes.len() == (f.width * f.height * 4) as usize {
                     // Check sampled pixels for alpha == 255 and non-black content
                     let mut bright = 0usize;
-                    for px in bytes.chunks_exact(4).step_by(2048) {
+                    for px in bytes.as_chunks::<4>().0.iter().step_by(2048) {
                         assert_eq!(px[3], 255, "video pixel alpha must be 255");
                         if px[0] > 10 || px[1] > 10 || px[2] > 10 {
                             bright += 1;

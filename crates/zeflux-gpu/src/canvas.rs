@@ -1658,11 +1658,11 @@ pub fn paint_pulse_visualizer(
     let compass_rot = angle_base * 0.25;
     let mut minor_ticks = PathBuilder::stroke(px(1.0));
     let mut major_ticks = PathBuilder::stroke(px(1.45));
-    for i in 0..12 {
+    for i in 0usize..12 {
         let theta = compass_rot - std::f32::consts::FRAC_PI_2
             + (i as f32) * (std::f32::consts::TAU / 12.0);
         let (sin_t, cos_t) = theta.sin_cos();
-        let is_cardinal = i % 3 == 0;
+        let is_cardinal = i.is_multiple_of(3);
         if is_cardinal {
             let r_a = ring2_r - 4.0 * scale;
             let r_b = ring3_r + 7.0 * scale;

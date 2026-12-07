@@ -29,7 +29,7 @@ mod tests {
         let size = std::mem::size_of::<AudioFrameUniforms>();
         let align = std::mem::align_of::<AudioFrameUniforms>();
         assert_eq!(size, 512, "AudioFrameUniforms must be exactly 512 bytes");
-        assert_eq!(size % 16, 0, "Uniform struct size must be 16-byte multiple");
+        assert!(size.is_multiple_of(16), "Uniform struct size must be 16-byte multiple");
         assert!(align >= 4);
 
         // Verify key WGSL uniform block offsets
@@ -56,8 +56,8 @@ mod tests {
             centroid: 0.52,
             bands: [0.0; 64],
         };
-        for i in 0..64 {
-            metrics.bands[i] = (i as f32) / 63.0;
+        for (i, slot) in metrics.bands.iter_mut().enumerate() {
+            *slot = (i as f32) / 63.0;
         }
 
         let mut u = AudioFrameUniforms::default();
@@ -86,8 +86,8 @@ mod tests {
         // Full (0.75x clamped to 1440x960) >= Balanced (0.65x) > Eco (0.50x)
         assert!(full.0 >= bal.0 && bal.0 > eco.0);
         assert!(full.1 >= bal.1 && bal.1 > eco.1);
-        assert_eq!(full.0 % 2, 0);
-        assert_eq!(full.1 % 2, 0);
+        assert!(full.0.is_multiple_of(2));
+        assert!(full.1.is_multiple_of(2));
     }
 
     #[test]
@@ -162,7 +162,9 @@ mod tests {
                 assert_eq!(frame.bgra[3], 255);
                 let luma_sum: u64 = frame
                     .bgra
-                    .chunks_exact(4)
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
                     .map(|px| px[0] as u64 + px[1] as u64 + px[2] as u64)
                     .sum();
                 assert!(luma_sum > 0, "rendered frame for {mode:?} must not be blank");
@@ -393,7 +395,7 @@ mod tests {
                 };
                 let frame = engine.render_frame(&req).expect("preview frame");
                 let mut rgba = frame.bgra.clone();
-                for px in rgba.chunks_exact_mut(4) {
+                for px in rgba.as_chunks_mut::<4>().0 {
                     px.swap(0, 2);
                 }
                 let img = image::RgbaImage::from_raw(frame.width, frame.height, rgba)
@@ -438,8 +440,8 @@ mod tests {
         let xdr = resolve_target_extent(3008, 1692, 2.0, EcoRenderPolicy::Full120Fps)
             .expect("6K bounded extent");
         assert!(xdr.0 <= 1600 && xdr.1 <= 1066);
-        assert_eq!(xdr.0 % 2, 0);
-        assert_eq!(xdr.1 % 2, 0);
+        assert!(xdr.0.is_multiple_of(2));
+        assert!(xdr.1.is_multiple_of(2));
         let xdr_aspect = (xdr.0 as f32) / (xdr.1 as f32);
         assert!(
             (xdr_aspect - (16.0 / 9.0)).abs() < 0.03,

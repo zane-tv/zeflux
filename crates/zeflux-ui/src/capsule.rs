@@ -653,8 +653,9 @@ pub fn render_capsule(
                                         .gap(px(7.0))
                                         .child(
                                             div()
-                                                .w(px(34.0))
+                                                .min_w(px(34.0))
                                                 .flex_none()
+                                                .whitespace_nowrap()
                                                 .text_right()
                                                 .text_size(px(11.0))
                                                 .text_color(palette.text_muted)
@@ -760,8 +761,9 @@ pub fn render_capsule(
                                         )
                                         .child(
                                             div()
-                                                .w(px(36.0))
+                                                .min_w(px(36.0))
                                                 .flex_none()
+                                                .whitespace_nowrap()
                                                 .text_size(px(11.0))
                                                 .text_color(palette.text_muted)
                                                 .child(format_duration(duration_sec)),

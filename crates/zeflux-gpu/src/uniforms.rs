@@ -70,7 +70,7 @@ pub struct AudioFrameUniforms {
 // Compile-time layout assertions matching `src/shaders/common.wgsl`.
 const _: () = {
     assert!(std::mem::size_of::<AudioFrameUniforms>() == 512);
-    assert!(std::mem::size_of::<AudioFrameUniforms>() % 16 == 0);
+    assert!(std::mem::size_of::<AudioFrameUniforms>().is_multiple_of(16));
     assert!(std::mem::offset_of!(AudioFrameUniforms, resolution) == 16);
     assert!(std::mem::offset_of!(AudioFrameUniforms, sub_bass) == 32);
     assert!(std::mem::offset_of!(AudioFrameUniforms, vocal) == 48);
@@ -135,8 +135,8 @@ impl AudioFrameUniforms {
         self.flux = sanitize01(metrics.flux);
         self.centroid = sanitize01(metrics.centroid);
 
-        for (i, chunk) in metrics.bands.chunks_exact(4).enumerate() {
-            self.bark_bands[i] = [
+        for (dst, chunk) in self.bark_bands.iter_mut().zip(metrics.bands.as_chunks::<4>().0) {
+            *dst = [
                 sanitize01(chunk[0]),
                 sanitize01(chunk[1]),
                 sanitize01(chunk[2]),

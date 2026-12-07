@@ -841,10 +841,8 @@ fn unwrap_comment_view_model(node: &Value) -> &Value {
 fn parse_comment_thread(thread: &Value, index: &EntityIndex<'_>) -> Option<VideoComment> {
     let mut comment = if let Some(vm_node) = thread.get("commentViewModel") {
         parse_comment_view_model(unwrap_comment_view_model(vm_node), index)?
-    } else if let Some(cr) = thread.pointer("/comment/commentRenderer") {
-        parse_legacy_comment_renderer(cr)?
     } else {
-        return None;
+        parse_legacy_comment_renderer(thread.pointer("/comment/commentRenderer")?)?
     };
 
     if let Some(replies_renderer) = thread.pointer("/replies/commentRepliesRenderer") {

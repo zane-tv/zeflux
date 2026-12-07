@@ -8,6 +8,14 @@ updates:
     open-pull-requests-limit: 5
     commit-message:
       prefix: "chore(deps)"
+    # Hold libc at <= 0.2.189 (and mio <= 1.2.4 which bumps libc >= 0.2.190)
+    # until gpui upgrades zed-async-tar/xattr past xattr 0.2.3 (which requires
+    # libc::ENOATTR on Linux, removed in libc 0.2.190).
+    ignore:
+      - dependency-name: "libc"
+        versions: [">= 0.2.190"]
+      - dependency-name: "mio"
+        versions: [">= 1.2.5"]
 
   - package-ecosystem: "github-actions"
     directory: "/"

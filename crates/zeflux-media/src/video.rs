@@ -325,11 +325,7 @@ pub fn url_supports_videotoolbox(url: &str, probed_codec: Option<&str>) -> bool 
 
         // Also skip VideoToolbox for `.webm` URLs/paths (almost always VP8/VP9/AV1)
         let lower_url = url.to_ascii_lowercase();
-        if lower_url.contains("mime=video%2fwebm") || lower_url.ends_with(".webm") {
-            return false;
-        }
-
-        true
+        !(lower_url.contains("mime=video%2fwebm") || lower_url.ends_with(".webm"))
     }
 }
 
@@ -1237,7 +1233,7 @@ mod tests {
         let w = 32u32;
         let h = 18u32;
         let mut bgra = vec![0u8; (w * h * 4) as usize];
-        for px in bgra.chunks_exact_mut(4) {
+        for px in bgra.as_chunks_mut::<4>().0 {
             px[0] = 20;  // B
             px[1] = 80;  // G
             px[2] = 240; // R
