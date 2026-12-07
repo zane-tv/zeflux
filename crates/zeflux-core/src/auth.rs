@@ -489,15 +489,12 @@ fn hex_encode(bytes: &[u8]) -> String {
 
 fn hex_decode(hex: &str) -> Result<Vec<u8>> {
     let hex = hex.trim();
-    if hex.len() % 2 != 0 {
+    if !hex.len().is_multiple_of(2) {
         bail!("odd-length hex string");
     }
     let mut out = Vec::with_capacity(hex.len() / 2);
-    let bytes = hex.as_bytes();
-    for pair in bytes.chunks_exact(2) {
-        let [hi_b, lo_b] = *pair else {
-            bail!("unexpected hex chunk length");
-        };
+    let (chunks, _) = hex.as_bytes().as_chunks::<2>();
+    for &[hi_b, lo_b] in chunks {
         let hi = decode_nibble(hi_b)?;
         let lo = decode_nibble(lo_b)?;
         out.push((hi << 4) | lo);

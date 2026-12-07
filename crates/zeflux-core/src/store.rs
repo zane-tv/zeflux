@@ -814,8 +814,10 @@ impl ZefluxStore {
             .optional()?;
         Ok(blob.map(|bytes| {
             bytes
-                .chunks_exact(4)
-                .filter_map(|chunk| <[u8; 4]>::try_from(chunk).ok())
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .copied()
                 .map(f32::from_le_bytes)
                 .collect()
         }))

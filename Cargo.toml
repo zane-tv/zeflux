@@ -8,7 +8,6 @@ edition = "2021"
 rust-version = "1.89"
 license = "MIT"
 repository = "https://github.com/zane-tv/zeflux"
-homepage = "https://github.com/zane-tv/zeflux"
 description = "Native YouTube & Music Studio with real-time audio DSP and Metal/Vulkan/DX12 shaders"
 
 [workspace.dependencies]

@@ -959,7 +959,7 @@ impl<'de> Deserialize<'de> for AudioMetrics {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let proxy = AudioMetricsSerde::deserialize(deserializer)?;
         let mut bands = [0.0f32; 64];
-        for (dst, src) in bands.iter_mut().zip(proxy.bands.into_iter()) {
+        for (dst, src) in bands.iter_mut().zip(proxy.bands) {
             *dst = src;
         }
         Ok(Self {

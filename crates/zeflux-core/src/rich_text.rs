@@ -90,10 +90,7 @@ fn try_match_url(input: &str, start: usize) -> Option<(usize, String)> {
     let mut raw = rest.get(..end)?;
 
     // Trim trailing sentence punctuation and unmatched closing brackets/parentheses.
-    loop {
-        let Some(last) = raw.chars().next_back() else {
-            break;
-        };
+    while let Some(last) = raw.chars().next_back() {
         let should_trim = match last {
             '.' | ',' | ';' | ':' | '!' | '?' | '”' | '’' => true,
             ')' => count_char(raw, '(') < count_char(raw, ')'),
