@@ -37,6 +37,19 @@ impl BrowserKind {
         Self::Edge,
     ];
 
+    /// Canonical lowercase browser identifier (`"chrome"`, `"arc"`, `"brave"`, `"safari"`,
+    /// `"firefox"`, `"edge"`) compatible with `extract_native_browser_cookies_netscape`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Chrome => "chrome",
+            Self::Arc => "arc",
+            Self::Brave => "brave",
+            Self::Safari => "safari",
+            Self::Firefox => "firefox",
+            Self::Edge => "edge",
+        }
+    }
+
     /// Browser identifier compatible with `yt-dlp --cookies-from-browser <arg>`.
     pub fn ytdlp_arg(self) -> &'static str {
         match self {
@@ -518,6 +531,12 @@ mod tests {
     #[test]
     fn browser_kind_mappings_cover_all_variants() {
         assert_eq!(BrowserKind::ALL.len(), 6);
+        assert_eq!(BrowserKind::Chrome.as_str(), "chrome");
+        assert_eq!(BrowserKind::Arc.as_str(), "arc");
+        assert_eq!(BrowserKind::Brave.as_str(), "brave");
+        assert_eq!(BrowserKind::Safari.as_str(), "safari");
+        assert_eq!(BrowserKind::Firefox.as_str(), "firefox");
+        assert_eq!(BrowserKind::Edge.as_str(), "edge");
         assert_eq!(BrowserKind::Chrome.ytdlp_arg(), "chrome");
         assert_eq!(BrowserKind::Arc.ytdlp_arg(), "chromium");
         assert_eq!(BrowserKind::Brave.ytdlp_arg(), "brave");

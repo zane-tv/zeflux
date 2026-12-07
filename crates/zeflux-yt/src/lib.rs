@@ -30,7 +30,8 @@ use zeflux_core::{
 
 pub use auth::{
     build_full_sapisid_authorization, build_innertube_auth_headers, build_sapisidhash,
-    detect_ytdlp_python_interpreter, format_browser_cookie_error, parse_account_menu_json,
+    detect_ytdlp_python_interpreter, format_browser_cookie_error,
+    format_native_cookie_fallback_error, parse_account_menu_json,
     parse_cookie_header_or_curl_to_netscape, parse_netscape_cookies_txt, parse_shebang_python_line,
     sha1_hex, split_browser_spec, AccountIdentity, AuthManager, DeviceCodePollStatus,
     DeviceCodeSession, OAuthClientConfig, ParsedNetscapeCookies, TempCookieFile,
@@ -42,8 +43,9 @@ pub use details::{
     parse_player_tags_json, parse_video_details_json, VideoDetailsClient,
 };
 pub use download::{
-    build_ytdlp_download_args, parse_ytdlp_progress_line, reveal_in_finder, DownloadManager,
-    DownloadProgressUpdate,
+    build_native_ffmpeg_mux_args, build_ytdlp_download_args, extract_clen_from_url,
+    parse_ytdlp_progress_line, plan_range_chunks, reveal_in_finder, sanitize_download_filename,
+    DownloadManager, DownloadProgressUpdate, NATIVE_DOWNLOAD_CHUNK_BYTES,
 };
 pub use http::{
     build_http_client, configure_background_std_command, configure_background_tokio_command,
@@ -54,12 +56,12 @@ pub use http::{
 };
 pub use innertube::{
     canonical_16_9_thumbnail, extract_continuation_token, extract_playlist_id,
-    extract_stream_url_expiry, is_letterboxed_4_3_thumbnail, is_resolved_media_fresh,
-    is_stream_url_fresh, is_valid_video_id, parse_duration_text, parse_innertube_player_json,
-    parse_view_count, parse_watch_next_up_next_json, parse_youtube_playlist_page_json,
-    parse_youtube_url, select_best_16_9_thumbnail, should_follow_lazy_continuation,
-    upgrade_thumbnail_url, watch_filter_search_spec, InnerTubeClient, PagedFeed, ParsedYouTubeUrl,
-    ResolvedPlaylistPage, UpNextPage,
+    extract_stream_url_expiry, has_playlist_error_alert, is_letterboxed_4_3_thumbnail,
+    is_resolved_media_fresh, is_stream_url_fresh, is_valid_video_id, parse_duration_text,
+    parse_innertube_player_json, parse_view_count, parse_watch_next_up_next_json,
+    parse_youtube_playlist_page_json, parse_youtube_url, select_best_16_9_thumbnail,
+    should_follow_lazy_continuation, upgrade_thumbnail_url, watch_filter_search_spec,
+    InnerTubeClient, PagedFeed, ParsedYouTubeUrl, ResolvedPlaylistPage, UpNextPage,
 };
 pub use local::{
     is_audio_file, is_supported_media_file, is_video_file, local_item_from_path_fallback,
@@ -81,16 +83,19 @@ pub use sync::{
 };
 pub use text::{decode_html_entities, sanitize_display_text, sanitize_multiline_text};
 pub use updater::{
+    expected_ytdlp_release_asset_name, expected_ytdlp_release_asset_name_for,
     is_trusted_github_url, sanitize_update_filename, select_update_candidate_from_json,
-    write_and_verify_chunks, ParsedUpdateCandidate, UpdateApplyOutcome, UpdaterClient,
-    GITHUB_LATEST_RELEASE_URL, LINUX_APPLY_SCRIPT, MACOS_APPLY_SCRIPT, MAX_UPDATE_ASSET_BYTES,
-    UPDATE_DOWNLOAD_TIMEOUT,
+    select_ytdlp_sha256, write_and_verify_chunks, ParsedUpdateCandidate, UpdateApplyOutcome,
+    UpdaterClient, GITHUB_LATEST_RELEASE_URL, LINUX_APPLY_SCRIPT, MACOS_APPLY_SCRIPT,
+    MAX_UPDATE_ASSET_BYTES, UPDATE_DOWNLOAD_TIMEOUT, YTDLP_LATEST_DOWNLOAD_BASE,
+    YTDLP_SHA256SUMS_URL,
 };
 pub use ytdlp::{
-    build_resolve_attempt_plan, ffmpeg_location_dir, find_ffmpeg_binary, find_ffprobe_binary,
-    find_ytdlp_binary, format_ytdlp_error, is_tool_available, parse_ytdlp_info_json,
-    parse_ytdlp_info_json_with_max_height, resolved_ffmpeg_location, should_retry_ytdlp_error,
-    CaptionTrack, ResolvedMedia, YtDlpAttempt, YtDlpResolver,
+    build_playlist_ytdlp_args, build_resolve_attempt_plan, ffmpeg_location_dir, find_ffmpeg_binary,
+    find_ffprobe_binary, find_ytdlp_binary, format_playlist_ytdlp_error, format_ytdlp_error,
+    is_tool_available, parse_ytdlp_info_json, parse_ytdlp_info_json_with_max_height,
+    resolved_ffmpeg_location, should_retry_ytdlp_error, CaptionTrack, ResolvedMedia, YtDlpAttempt,
+    YtDlpResolver,
 };
 
 const STREAM_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
@@ -496,15 +501,17 @@ impl ZefluxYt {
             .await
     }
 
-    /// Directly invoke the native Rust InnerTube `ANDROID_VR` `/youtubei/v1/player` fast-path
-    /// without falling back to `yt-dlp`.
+    /// Directly invoke the pure-Rust multi-client InnerTube `/youtubei/v1/player` cascade
+    /// (`ANDROID_VR` -> `IOS` incl. live `hlsManifestUrl` -> authenticated `/player` when signed in)
+    /// without invoking `yt-dlp`.
     pub async fn resolve_stream_innertube_fast(
         &self,
         video_id: &str,
         max_video_height: Option<u32>,
     ) -> Result<ResolvedMedia> {
+        let headers = self.auth_headers(YOUTUBE_ORIGIN);
         self.innertube
-            .resolve_stream_innertube_fast(video_id, max_video_height)
+            .resolve_stream_innertube_cascade(video_id, max_video_height, &headers)
             .await
     }
 
@@ -646,24 +653,41 @@ impl ZefluxYt {
         max_video_height: Option<u32>,
         auth_mgr: Option<&AuthManager>,
     ) -> Result<ResolvedMedia> {
-        // 1. Native Rust InnerTube ANDROID_VR `/player` fast-path (~0.4-0.5s, 0 subprocesses).
-        if is_valid_video_id(base_id) {
+        let auth_headers = auth_mgr
+            .map(|a| a.auth_headers_for_origin(YOUTUBE_ORIGIN))
+            .unwrap_or_default();
+
+        // 1. Pure-Rust Multi-Client InnerTube `/player` cascade:
+        //    ANDROID_VR (~370ms) -> IOS (+ live hlsManifestUrl) -> Authenticated /player (private/age-gated/Premium).
+        let native_err = if is_valid_video_id(base_id) {
             match self
                 .innertube
-                .resolve_stream_innertube_fast(base_id, max_video_height)
+                .resolve_stream_innertube_cascade(base_id, max_video_height, &auth_headers)
                 .await
             {
                 Ok(resolved) => return Ok(resolved),
                 Err(err) => {
                     debug!(
-                        "InnerTube /player fast-path fallback to yt-dlp for '{base_id}': {err}"
+                        "Pure-Rust InnerTube cascade failed for '{base_id}': {err}"
                     );
+                    Some(err)
                 }
             }
+        } else {
+            None
+        };
+
+        // 2. Optional yt-dlp fallback — ONLY invoked when `yt-dlp` is actually installed on disk.
+        if !zeflux_core::is_managed_tool_available("yt-dlp") {
+            let reason = native_err
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "Unsupported stream URL".to_string());
+            return Err(anyhow::anyhow!(
+                "Could not play this video with the native engine ({reason}). If it is private or age-restricted, refresh your YouTube sign-in or install optional yt-dlp in Settings."
+            ));
         }
 
-        // 2. Resilient yt-dlp fallback (handles private, age-gated, cipher-only, and live HLS streams).
-        // Materialize transient 0600 temp cookies for yt-dlp (wiped immediately on drop!).
+        // Materialize transient 0600 temp cookies for optional yt-dlp (wiped immediately on drop!).
         let is_premium = auth_mgr
             .filter(|a| !a.is_incognito())
             .and_then(|a| a.active_account())
@@ -860,36 +884,103 @@ impl ZefluxYt {
             .await
     }
 
-    /// Resolve a YouTube playlist URL into `Vec<MediaItem>`.
+    /// Resolve a YouTube playlist URL into `Vec<MediaItem>` via optional `yt-dlp`
+    /// (passing transient `0600` account cookies when signed in & not Incognito).
     pub async fn resolve_playlist(
         &self,
         playlist_url: &str,
         max_items: usize,
         is_music: bool,
     ) -> Result<Vec<MediaItem>> {
-        self.ytdlp
-            .resolve_playlist(playlist_url, max_items, is_music)
-            .await
+        let auth_mgr = self.auth.read().clone();
+        let temp_cookies = auth_mgr
+            .as_ref()
+            .and_then(|a| a.materialize_temp_cookies_for_ytdlp());
+        let cookies_path = temp_cookies.as_ref().map(|c| c.path());
+        let items = self
+            .ytdlp
+            .resolve_playlist_with_cookies(playlist_url, max_items, is_music, cookies_path)
+            .await?;
+        drop(temp_cookies);
+        Ok(items)
     }
 
     /// Fast InnerTube YouTube / YouTube Music playlist page fetcher (`VL<playlist_id>` +
-    /// continuation hops up to `max_items`, e.g. `200/page`, with authenticated headers when
-    /// signed in & `!incognito` and automatic `yt-dlp` fallback).
+    /// continuation hops up to `max_items`, e.g. `200/page`):
+    /// 1. Tries authenticated `WEB` (`/browse` with `YOUTUBE_ORIGIN`)
+    /// 2. Tries authenticated `WEB_REMIX` (`music.youtube.com/youtubei/v1/browse` with `YOUTUBE_MUSIC_ORIGIN`)
+    /// 3. Returns genuinely empty playlists (`!title.is_empty()` with `0` items) cleanly without error
+    /// 4. Falls back to `yt-dlp --cookies` ONLY if InnerTube found no playlist header AND `yt-dlp` is installed.
     pub async fn fetch_youtube_playlist_page(
         &self,
         playlist_id_or_url: &str,
         continuation: Option<&str>,
         max_items: usize,
     ) -> Result<ResolvedPlaylistPage> {
-        let headers = self.auth_headers(YOUTUBE_ORIGIN);
-        self.innertube
-            .fetch_youtube_playlist_page_with_headers(
+        let web_headers = self.auth_headers(YOUTUBE_ORIGIN);
+        let music_headers = self.auth_headers(YOUTUBE_MUSIC_ORIGIN);
+        let initial_is_none = continuation
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_none();
+        let cap = max_items.clamp(1, 500);
+
+        let (mut combined, has_valid_header, is_music_hint) = self
+            .innertube
+            .fetch_youtube_playlist_innertube(
                 playlist_id_or_url,
                 continuation,
-                max_items,
-                &headers,
+                cap,
+                &web_headers,
+                &music_headers,
             )
-            .await
+            .await?;
+
+        if initial_is_none && combined.items.is_empty() && !has_valid_header {
+            if zeflux_core::is_managed_tool_available("yt-dlp") {
+                let auth_mgr = self.auth.read().clone();
+                let temp_cookies = auth_mgr
+                    .as_ref()
+                    .and_then(|a| a.materialize_temp_cookies_for_ytdlp());
+                let cookies_path = temp_cookies.as_ref().map(|c| c.path());
+                let canonical_url = if is_music_hint {
+                    format!(
+                        "https://music.youtube.com/playlist?list={}",
+                        combined.playlist_id
+                    )
+                } else {
+                    format!(
+                        "https://www.youtube.com/playlist?list={}",
+                        combined.playlist_id
+                    )
+                };
+                let fallback_items = self
+                    .ytdlp
+                    .resolve_playlist_with_cookies(&canonical_url, cap, is_music_hint, cookies_path)
+                    .await?;
+                drop(temp_cookies);
+                if combined.thumbnail_url.is_none() {
+                    combined.thumbnail_url = fallback_items
+                        .first()
+                        .and_then(|i| i.thumbnail_url.clone());
+                }
+                combined.items = fallback_items;
+                combined.continuation = None;
+            } else {
+                return Err(anyhow::anyhow!(
+                    "This playlist is private, empty, or unavailable. If it's a private playlist, try refreshing your YouTube sign-in (or install optional yt-dlp in Settings)."
+                ));
+            }
+        }
+
+        if combined.title.is_empty() {
+            combined.title = format!("YouTube Playlist ({})", combined.playlist_id);
+        }
+        if combined.thumbnail_url.is_none() {
+            combined.thumbnail_url = combined.items.first().and_then(|i| i.thumbnail_url.clone());
+        }
+
+        Ok(combined)
     }
 
     /// Resolve playable stream formats and chapters for any `MediaItem` (YouTube or LocalFile).
@@ -1022,6 +1113,22 @@ impl ZefluxYt {
         release: &UpdateRelease,
     ) -> Result<UpdateApplyOutcome> {
         self.updater.stage_and_apply_update(verified_path, release)
+    }
+
+    /// Download, SHA-256 verify against official `SHA2-256SUMS`, and atomically install the
+    /// optional `yt-dlp` fallback binary into `zeflux_core::managed_override_bin_dir()`.
+    pub async fn install_optional_ytdlp_fallback<F>(&self, on_progress: F) -> Result<PathBuf>
+    where
+        F: Fn(UpdateProgress) + Send + Sync + 'static,
+    {
+        self.updater
+            .install_optional_ytdlp_fallback(on_progress)
+            .await
+    }
+
+    /// Remove the optional user-installed `yt-dlp` fallback binary from `managed_override_bin_dir()`.
+    pub fn remove_optional_ytdlp_fallback(&self) -> Result<()> {
+        self.updater.remove_optional_ytdlp_fallback()
     }
 
     /// Fetch synced LRC lyrics from LRCLIB (empty Vec if unavailable/offline),

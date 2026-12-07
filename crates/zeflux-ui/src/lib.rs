@@ -146,6 +146,7 @@ impl Render for ZefluxAppShell {
                     || shell.playlist_picker_item.is_some()
                     || shell.eq_preset_input_open
                     || shell.new_playlist_input_open
+                    || shell.playlist_import_bar_open
                     || shell.playlist_import_input_active
                     || shell.comment_input_active
                 {
@@ -313,12 +314,20 @@ impl Render for ZefluxAppShell {
                                 .flex_1()
                                 .h_full()
                                 .min_w_0()
+                                .min_h_0()
                                 .relative()
+                                .flex()
+                                .flex_col()
                                 .overflow_hidden()
                                 .child(
                                     div()
-                                        .size_full()
+                                        .flex_1()
+                                        .w_full()
                                         .min_w_0()
+                                        .min_h_0()
+                                        .flex()
+                                        .flex_col()
+                                        .overflow_hidden()
                                         .pt(px(10.0 * (1.0 - route_enter)))
                                         .opacity(0.65 + 0.35 * route_enter)
                                         .child(match &self.route {

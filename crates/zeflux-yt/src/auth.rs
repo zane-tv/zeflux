@@ -1437,15 +1437,84 @@ pub fn format_browser_cookie_error(browser: BrowserKind, raw_stderr: &str) -> St
     format!("Could not read YouTube cookies from {name}: {cleaned}")
 }
 
-/// Extract YouTube/Google cookies from `browser` into Netscape format via a transient `0600`
-/// file (immediately overwritten and unlinked on `Drop`).
-/// Safari cookie extraction is strictly gated to macOS; Chrome/Edge/Brave/Firefox work cross-platform.
+/// Format crisp OS-specific sign-in guidance when pure-Rust native browser cookie reading fails
+/// and optional `yt-dlp` is not installed.
+pub fn format_native_cookie_fallback_error(browser: BrowserKind, native_err: &str) -> String {
+    let trimmed = native_err.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("paste cookie") || lower.contains("firefox") || lower.contains("keychain") {
+        return trimmed.to_string();
+    }
+    let name = browser.label();
+    if browser == BrowserKind::Safari {
+        return "Safari binary cookies require macOS Full Disk Access. For instant 1-click sign-in, use Chrome, Arc, Brave, Firefox, or Paste Cookie / cURL.".to_string();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if matches!(
+            browser,
+            BrowserKind::Chrome | BrowserKind::Edge | BrowserKind::Brave | BrowserKind::Arc
+        ) {
+            return format!(
+                "{name} encrypts cookies with Windows App-Bound Encryption. Use 1-click Paste Cookie / cURL (DevTools -> Copy as cURL) or sign in with Firefox."
+            );
+        }
+    }
+    if trimmed.is_empty() {
+        format!(
+            "Could not read YouTube cookies from {name}. Sign in to youtube.com in {name}, or use Firefox or 1-click Paste Cookie / cURL."
+        )
+    } else {
+        format!(
+            "Could not read YouTube cookies from {name}: {trimmed} (Try Firefox or 1-click Paste Cookie / cURL.)"
+        )
+    }
+}
+
+/// Extract YouTube/Google cookies from `browser` into Netscape format:
+/// 1. Pure-Rust native cookie reader (`zeflux_core::extract_native_browser_cookies_netscape`,
+///    ~30 ms, ZERO Python — supports Firefox across macOS/Windows/Linux and Chrome/Edge/Brave/Arc on macOS).
+/// 2. Secondary fallback to `yt-dlp --cookies-from-browser` ONLY if optional `yt-dlp` is installed.
 async fn extract_browser_cookies_netscape(browser: BrowserKind) -> Result<String> {
     #[cfg(not(target_os = "macos"))]
     if browser == BrowserKind::Safari {
         bail!(
-            "Safari cookie sign-in is only supported on macOS. Sign in with Chrome, Edge, Brave, Firefox, or cookies.txt."
+            "Safari cookie sign-in is only supported on macOS. Sign in with Firefox, Paste Cookie / cURL, or cookies.txt."
         );
+    }
+
+    // 1. Native Pure-Rust Cookie Reader (~30 ms, zero Python subprocess).
+    let browser_name = browser.as_str().to_string();
+    let native_res = tokio::task::spawn_blocking(move || {
+        zeflux_core::extract_native_browser_cookies_netscape(&browser_name)
+    })
+    .await;
+
+    let native_err_msg = match native_res {
+        Ok(Ok(raw_cookies)) if has_cookie_entries(&raw_cookies) => {
+            debug!(
+                "Extracted YouTube cookies from {} via pure-Rust native reader",
+                browser.label()
+            );
+            return Ok(raw_cookies);
+        }
+        Ok(Ok(_)) => format!(
+            "No YouTube sign-in cookies found in {}. Make sure you are signed in to youtube.com.",
+            browser.label()
+        ),
+        Ok(Err(err)) => {
+            debug!(
+                "Pure-Rust native cookie reader could not read {}: {err}",
+                browser.label()
+            );
+            err.to_string()
+        }
+        Err(join_err) => join_err.to_string(),
+    };
+
+    // 2. Only fall back to `yt-dlp --cookies-from-browser` if optional `yt-dlp` is actually installed.
+    if !zeflux_core::is_managed_tool_available("yt-dlp") {
+        bail!("{}", format_native_cookie_fallback_error(browser, &native_err_msg));
     }
 
     let ytdlp = find_ytdlp_binary();
@@ -1904,5 +1973,22 @@ mod tests {
         // 5. Missing YouTube auth cookies must fail cleanly
         assert!(parse_cookie_header_or_curl_to_netscape("Cookie: PREF=tz=UTC; VISITOR_INFO1_LIVE=xyz").is_err());
         assert!(parse_cookie_header_or_curl_to_netscape("curl 'https://www.youtube.com/' -H 'accept: */*'").is_err());
+    }
+
+    #[test]
+    fn formats_native_cookie_fallback_guidance_with_paste_curl_and_firefox() {
+        let safari_msg = format_native_cookie_fallback_error(BrowserKind::Safari, "unsupported");
+        assert!(safari_msg.contains("Paste Cookie / cURL"));
+        assert!(safari_msg.contains("Firefox"));
+
+        let empty_chrome = format_native_cookie_fallback_error(BrowserKind::Chrome, "");
+        assert!(empty_chrome.contains("Paste Cookie / cURL"));
+        assert!(empty_chrome.contains("Firefox"));
+
+        let passthrough = format_native_cookie_fallback_error(
+            BrowserKind::Edge,
+            "Use 1-click Paste Cookie / cURL on Windows.",
+        );
+        assert!(passthrough.contains("Paste Cookie / cURL"));
     }
 }

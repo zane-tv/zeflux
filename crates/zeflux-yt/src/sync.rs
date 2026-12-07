@@ -327,6 +327,93 @@ fn extract_web_playlist(r: &Value, is_music: bool) -> Option<RemotePlaylist> {
     })
 }
 
+fn clean_playlist_browse_id(raw: &str, require_vl_or_prefix: bool) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with("UC") || trimmed.starts_with("FE") {
+        return None;
+    }
+    let has_vl = trimmed.starts_with("VL");
+    let stripped = trimmed.strip_prefix("VL").unwrap_or(trimmed).trim();
+    if !is_valid_playlist_id(stripped) {
+        return None;
+    }
+    if require_vl_or_prefix && !has_vl {
+        let is_known = stripped.starts_with("PL")
+            || stripped.starts_with("OLAK5uy_")
+            || stripped.starts_with("RD")
+            || stripped.starts_with("UU")
+            || stripped.starts_with("FL")
+            || stripped.starts_with("LP")
+            || stripped.starts_with("EL")
+            || matches!(stripped, "LL" | "WL" | "LM" | "SE");
+        if !is_known {
+            return None;
+        }
+    }
+    Some(stripped.to_string())
+}
+
+fn find_playlist_id_in_commands(val: &Value) -> Option<String> {
+    match val {
+        Value::Object(map) => {
+            if let Some(pid) = val
+                .pointer("/watchEndpoint/playlistId")
+                .and_then(Value::as_str)
+                .and_then(|s| clean_playlist_browse_id(s, false))
+            {
+                return Some(pid);
+            }
+            if let Some(bid) = val
+                .pointer("/browseEndpoint/browseId")
+                .and_then(Value::as_str)
+                .and_then(|s| clean_playlist_browse_id(s, true))
+            {
+                return Some(bid);
+            }
+            map.values().find_map(find_playlist_id_in_commands)
+        }
+        Value::Array(arr) => arr.iter().find_map(find_playlist_id_in_commands),
+        _ => None,
+    }
+}
+
+fn extract_lockup_playlist_id(lvm: &Value) -> Option<String> {
+    // 1. Direct tap command on the lockup card (watchEndpoint.playlistId -> browseEndpoint.browseId)
+    if let Some(pid) = lvm
+        .pointer("/rendererContext/commandContext/onTap/innertubeCommand/watchEndpoint/playlistId")
+        .and_then(Value::as_str)
+        .and_then(|s| clean_playlist_browse_id(s, false))
+    {
+        return Some(pid);
+    }
+    if let Some(bid) = lvm
+        .pointer("/rendererContext/commandContext/onTap/innertubeCommand/browseEndpoint/browseId")
+        .and_then(Value::as_str)
+        .and_then(|s| clean_playlist_browse_id(s, true))
+    {
+        return Some(bid);
+    }
+
+    // 2. Metadata commandRuns ("View full playlist" -> browseEndpoint.browseId "VL..." or watchEndpoint.playlistId)
+    if let Some(meta) = lvm.pointer("/metadata/lockupMetadataViewModel") {
+        if let Some(found) = find_playlist_id_in_commands(meta) {
+            return Some(found);
+        }
+    }
+
+    // 3. Any nested command under rendererContext
+    if let Some(ctx) = lvm.get("rendererContext") {
+        if let Some(found) = find_playlist_id_in_commands(ctx) {
+            return Some(found);
+        }
+    }
+
+    // 4. Fallback to contentId (stripped of "VL")
+    lvm.get("contentId")
+        .and_then(Value::as_str)
+        .and_then(|s| clean_playlist_browse_id(s, false))
+}
+
 /// Extract a modern 2026 `lockupViewModel` playlist card from `FEplaylist_aggregation`
 /// (`contentType == "LOCKUP_CONTENT_TYPE_PLAYLIST"` or `collectionThumbnailViewModel`).
 fn extract_lockup_playlist(lvm: &Value, is_music: bool) -> Option<RemotePlaylist> {
@@ -339,11 +426,7 @@ fn extract_lockup_playlist(lvm: &Value, is_music: bool) -> Option<RemotePlaylist
         return None;
     }
 
-    let raw_id = lvm.get("contentId")?.as_str()?.trim();
-    let id = raw_id.strip_prefix("VL").unwrap_or(raw_id).trim();
-    if !is_valid_playlist_id(id) {
-        return None;
-    }
+    let id = extract_lockup_playlist_id(lvm)?;
 
     let meta = lvm.pointer("/metadata/lockupMetadataViewModel")?;
     let title = meta
@@ -377,12 +460,17 @@ fn extract_lockup_playlist(lvm: &Value, is_music: bool) -> Option<RemotePlaylist
         .pointer("/contentImage")
         .and_then(extract_lockup_playlist_item_count);
 
+    let effective_music = is_music
+        || id.starts_with("OLAK5uy_")
+        || id.starts_with("RDCLAK")
+        || id == "LM";
+
     Some(RemotePlaylist {
-        id: id.to_string(),
+        id,
         title,
         item_count,
         thumbnail_url,
-        is_music,
+        is_music: effective_music,
     })
 }
 
@@ -1735,5 +1823,88 @@ mod tests {
             pls[0].thumbnail_url.as_deref(),
             Some("https://i.ytimg.com/vi/abc/hq720.jpg")
         );
+    }
+
+    #[test]
+    fn lockup_playlist_prefers_watch_or_browse_endpoint_id_over_mismatched_content_id() {
+        let fe_pl = json!({
+            "contents": [
+                {
+                    "lockupViewModel": {
+                        "contentId": "PLshortWrong1",
+                        "contentType": "LOCKUP_CONTENT_TYPE_PLAYLIST",
+                        "rendererContext": {
+                            "commandContext": {
+                                "onTap": {
+                                    "innertubeCommand": {
+                                        "watchEndpoint": {
+                                            "videoId": "dQw4w9WgXcQ",
+                                            "playlistId": "PLrealFullPlaylistId1234567890abcdef"
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                        "metadata": {
+                            "lockupMetadataViewModel": {
+                                "title": { "content": "WatchEndpoint Playlist" }
+                            }
+                        }
+                    }
+                },
+                {
+                    "lockupViewModel": {
+                        "contentId": "PLshortWrong2",
+                        "contentType": "LOCKUP_CONTENT_TYPE_PLAYLIST",
+                        "metadata": {
+                            "lockupMetadataViewModel": {
+                                "title": { "content": "Metadata CommandRuns Playlist" },
+                                "metadata": {
+                                    "contentMetadataViewModel": {
+                                        "metadataRows": [
+                                            {
+                                                "metadataParts": [{
+                                                    "text": {
+                                                        "content": "Channel Name",
+                                                        "commandRuns": [{
+                                                            "onTap": {
+                                                                "innertubeCommand": {
+                                                                    "browseEndpoint": { "browseId": "UCchannelShouldNotWin123" }
+                                                                }
+                                                            }
+                                                        }]
+                                                    }
+                                                }]
+                                            },
+                                            {
+                                                "metadataParts": [{
+                                                    "text": {
+                                                        "content": "View full playlist",
+                                                        "commandRuns": [{
+                                                            "onTap": {
+                                                                "innertubeCommand": {
+                                                                    "browseEndpoint": { "browseId": "VLOLAK5uy_realMusicAlbum999" }
+                                                                }
+                                                            }
+                                                        }]
+                                                    }
+                                                }]
+                                            }
+                                        ]
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            ]
+        });
+
+        let pls = parse_remote_playlists_json(&fe_pl, false);
+        assert_eq!(pls.len(), 2);
+        assert_eq!(pls[0].id, "PLrealFullPlaylistId1234567890abcdef");
+        assert!(!pls[0].is_music);
+        assert_eq!(pls[1].id, "OLAK5uy_realMusicAlbum999");
+        assert!(pls[1].is_music);
     }
 }

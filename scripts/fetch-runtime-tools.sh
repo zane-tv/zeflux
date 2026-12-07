@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Fetch and cache verified official static runtime media tools (ffmpeg, ffprobe, onedir yt-dlp)
-# for bundling into Zeflux macOS and Linux release packages.
+# Fetch and cache verified official static runtime media tools (ffmpeg + ffprobe by default;
+# optional onedir yt-dlp via INCLUDE_YTDLP=1) for bundling into Zeflux macOS and Linux packages.
 #
 # Usage:
 #   ./scripts/fetch-runtime-tools.sh <target-triple> <output-bin-dir>
+#   INCLUDE_YTDLP=1 ./scripts/fetch-runtime-tools.sh <target-triple> <output-bin-dir>
 #
 # Supported targets:
 #   - aarch64-apple-darwin
@@ -18,6 +19,7 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 FFMPEG_STATIC_TAG="b6.1.1"
 FFMPEG_BASE_URL="https://github.com/eugeneware/ffmpeg-static/releases/download/${FFMPEG_STATIC_TAG}"
 YTDLP_BASE_URL="https://github.com/yt-dlp/yt-dlp/releases/latest/download"
+INCLUDE_YTDLP="${INCLUDE_YTDLP:-0}"
 MIN_FFMPEG_BYTES=1048576
 MIN_YTDLP_BIN_BYTES=65536
 
@@ -213,11 +215,13 @@ ensure_cached_license() {
   fi
 }
 
-echo "==> Staging bundled runtime media tools for ${TARGET_TRIPLE} into ${OUT_DIR}..."
+echo "==> Staging bundled runtime media tools for ${TARGET_TRIPLE} into ${OUT_DIR} (INCLUDE_YTDLP=${INCLUDE_YTDLP})..."
 ensure_cached_gz_binary "ffmpeg" "${FFMPEG_BASE_URL}/ffmpeg-${FFMPEG_SUFFIX}.gz"
 ensure_cached_gz_binary "ffprobe" "${FFMPEG_BASE_URL}/ffprobe-${FFMPEG_SUFFIX}.gz"
-ensure_cached_ytdlp_onedir "${YTDLP_BASE_URL}/${YTDLP_ZIP_ASSET}"
 ensure_cached_license "${FFMPEG_BASE_URL}/${FFMPEG_SUFFIX}.LICENSE"
+if [[ "$INCLUDE_YTDLP" == "1" ]]; then
+  ensure_cached_ytdlp_onedir "${YTDLP_BASE_URL}/${YTDLP_ZIP_ASSET}"
+fi
 
 for tool in ffmpeg ffprobe; do
   cp -f "$CACHE_DIR/$tool" "$OUT_DIR/$tool"
@@ -229,15 +233,20 @@ for tool in ffmpeg ffprobe; do
   fi
 done
 
-# Stage fast-boot onedir yt-dlp + _internal/ (preserving symlinks via cp -RP)
-cp -f "$CACHE_DIR/yt-dlp-onedir/$YTDLP_BIN_NAME" "$OUT_DIR/yt-dlp"
-chmod 0755 "$OUT_DIR/yt-dlp"
-rm -rf "$OUT_DIR/_internal"
-cp -RP "$CACHE_DIR/yt-dlp-onedir/_internal" "$OUT_DIR/_internal"
+if [[ "$INCLUDE_YTDLP" == "1" ]]; then
+  # Optional fast-boot onedir yt-dlp + _internal/ (preserving symlinks via cp -RP)
+  cp -f "$CACHE_DIR/yt-dlp-onedir/$YTDLP_BIN_NAME" "$OUT_DIR/yt-dlp"
+  chmod 0755 "$OUT_DIR/yt-dlp"
+  rm -rf "$OUT_DIR/_internal"
+  cp -RP "$CACHE_DIR/yt-dlp-onedir/_internal" "$OUT_DIR/_internal"
 
-if [[ ! -x "$OUT_DIR/yt-dlp" || ! -d "$OUT_DIR/_internal" ]]; then
-  echo "ERROR: staged yt-dlp onedir incomplete in ${OUT_DIR}" >&2
-  exit 1
+  if [[ ! -x "$OUT_DIR/yt-dlp" || ! -d "$OUT_DIR/_internal" ]]; then
+    echo "ERROR: staged yt-dlp onedir incomplete in ${OUT_DIR}" >&2
+    exit 1
+  fi
+else
+  # Zero-Python default: ensure no stale yt-dlp or Python _internal runtime lingers in OUT_DIR
+  rm -rf "$OUT_DIR/yt-dlp" "$OUT_DIR/_internal"
 fi
 
 cp -f "$CACHE_DIR/FFMPEG-LICENSE.txt" "$OUT_DIR/FFMPEG-LICENSE.txt"
@@ -247,5 +256,9 @@ if command -v xattr >/dev/null 2>&1; then
   xattr -cr "$OUT_DIR" 2>/dev/null || true
 fi
 
-ls -lh "$OUT_DIR/ffmpeg" "$OUT_DIR/ffprobe" "$OUT_DIR/yt-dlp" "$OUT_DIR/FFMPEG-LICENSE.txt"
-du -sh "$OUT_DIR/_internal"
+if [[ "$INCLUDE_YTDLP" == "1" ]]; then
+  ls -lh "$OUT_DIR/ffmpeg" "$OUT_DIR/ffprobe" "$OUT_DIR/yt-dlp" "$OUT_DIR/FFMPEG-LICENSE.txt"
+  du -sh "$OUT_DIR/_internal"
+else
+  ls -lh "$OUT_DIR/ffmpeg" "$OUT_DIR/ffprobe" "$OUT_DIR/FFMPEG-LICENSE.txt"
+fi

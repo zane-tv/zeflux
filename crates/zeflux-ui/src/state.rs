@@ -39,7 +39,7 @@ use zeflux_yt::{
 };
 
 const LOADING_FEED_SENTINEL: FeedState = FeedState::Loading;
-pub const MAX_REMOTE_PLAYLIST_CACHE: usize = 16;
+pub const MAX_REMOTE_PLAYLIST_CACHE: usize = 12;
 
 /// Cached remote YouTube playlist preview (`<= 16` bounded entries) (#324).
 #[derive(Clone, Debug)]
@@ -125,6 +125,11 @@ enum UpdateWorkerEvent {
     Finished(Result<PathBuf, String>),
 }
 
+enum YtDlpFallbackEvent {
+    Progress(UpdateProgress),
+    Finished(Result<PathBuf, String>),
+}
+
 /// Active top-level navigation route in the desktop shell.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum ActiveRoute {
@@ -146,6 +151,17 @@ impl ActiveRoute {
             Self::Channel(_) => "Channel",
         }
     }
+}
+
+/// Scroll container identifier used for instant jump-to-top and Back-to-Top (`↑`) pill gating (#367).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScrollTarget {
+    Watch,
+    Listen,
+    Channel,
+    Library,
+    PlaylistSidebar,
+    PlaylistTracks,
 }
 
 /// Active tab inside the Library view.
@@ -229,9 +245,9 @@ impl SettingsTab {
 }
 
 /// Strict LRU/FIFO caps for long-lived UI metadata caches (#206, #248).
-pub const MAX_VIDEO_DETAILS_CACHE: usize = 32;
-pub const MAX_CHANNEL_PAGE_CACHE: usize = 16;
-pub const MAX_AUTOPLAY_CACHE: usize = 24;
+pub const MAX_VIDEO_DETAILS_CACHE: usize = 16;
+pub const MAX_CHANNEL_PAGE_CACHE: usize = 12;
+pub const MAX_AUTOPLAY_CACHE: usize = 16;
 pub const MAX_AUTOPLAY_RECENT_IDS: usize = 40;
 const AUTOPLAY_ENABLED_PREF_KEY: &str = "autoplay_enabled";
 
@@ -648,7 +664,8 @@ pub struct ZefluxAppShell {
     pub eq_preset_name_input: String,
     pub new_playlist_input_open: bool,
     pub new_playlist_name_input: String,
-    // YouTube Playlist Import & 1-Click Re-Sync (#324)
+    // YouTube Playlist Import & 1-Click Re-Sync (#324, #367)
+    pub playlist_import_bar_open: bool,
     pub playlist_import_input_active: bool,
     pub playlist_import_url_input: String,
     pub playlist_import_busy: bool,
@@ -709,6 +726,10 @@ pub struct ZefluxAppShell {
     pub cmd_scroll: ScrollHandle,
     pub inspector_scroll: ScrollHandle,
     pub channel_scroll: ScrollHandle,
+    pub library_scroll: ScrollHandle,
+    pub playlist_sidebar_scroll: ScrollHandle,
+    pub playlist_tracks_scroll: ScrollHandle,
+    pub back_to_top_visible: bool,
 
     // Wave 2: AppSettings, Floating Settings Modal, Multi-Account Auth, Smart Inbox, Sync & Marquee
     pub settings: AppSettings,
@@ -739,6 +760,13 @@ pub struct ZefluxAppShell {
     pub update_state: UpdateUiState,
     pub update_modal_open: bool,
     pub update_check_generation: u64,
+
+    // Optional yt-dlp Fallback Installer State (#374)
+    pub ytdlp_installed_any: bool,
+    pub ytdlp_installed_managed: bool,
+    pub ytdlp_install_busy: bool,
+    pub ytdlp_install_progress: f32,
+    pub ytdlp_install_error: Option<String>,
 
     // Startup benchmark & 0-FPS idle power gating
     pub first_frame_logged: bool,
@@ -948,6 +976,7 @@ impl ZefluxAppShell {
             eq_preset_name_input: String::new(),
             new_playlist_input_open: false,
             new_playlist_name_input: String::new(),
+            playlist_import_bar_open: false,
             playlist_import_input_active: false,
             playlist_import_url_input: String::new(),
             playlist_import_busy: false,
@@ -1003,6 +1032,10 @@ impl ZefluxAppShell {
             cmd_scroll: ScrollHandle::new(),
             inspector_scroll: ScrollHandle::new(),
             channel_scroll: ScrollHandle::new(),
+            library_scroll: ScrollHandle::new(),
+            playlist_sidebar_scroll: ScrollHandle::new(),
+            playlist_tracks_scroll: ScrollHandle::new(),
+            back_to_top_visible: false,
             settings,
             settings_open: false,
             settings_tab: SettingsTab::Appearance,
@@ -1029,6 +1062,11 @@ impl ZefluxAppShell {
             update_state: UpdateUiState::Idle,
             update_modal_open: false,
             update_check_generation: 0,
+            ytdlp_installed_any: false,
+            ytdlp_installed_managed: false,
+            ytdlp_install_busy: false,
+            ytdlp_install_progress: 0.0,
+            ytdlp_install_error: None,
             first_frame_logged: false,
             pre_mute_volume: prefs.volume.max(0.5),
             window_is_active: true,
@@ -2165,7 +2203,118 @@ impl ZefluxAppShell {
         self.command_palette_open = false;
         self.modal_spring.snap(0.0);
         self.modal_spring.set_target(1.0);
+        self.refresh_ytdlp_fallback_status_async(cx);
         cx.notify();
+    }
+
+    /// Asynchronously probe optional `yt-dlp` fallback availability (off the UI thread, #374).
+    pub fn refresh_ytdlp_fallback_status_async(&self, cx: &mut Context<Self>) {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.services.runtime.spawn_blocking(move || {
+            let status = detect_ytdlp_fallback_status();
+            let _ = tx.send(status);
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok((any, managed)) = rx.await {
+                let _ = this.update(cx, |shell, cx| {
+                    if shell.ytdlp_installed_any != any || shell.ytdlp_installed_managed != managed
+                    {
+                        shell.ytdlp_installed_any = any;
+                        shell.ytdlp_installed_managed = managed;
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Download, SHA-256 verify, and install the official standalone `yt-dlp` fallback binary
+    /// into `<app_data>/bin/` with live progress updates (#374).
+    pub fn install_optional_ytdlp_fallback(&mut self, cx: &mut Context<Self>) {
+        if self.ytdlp_install_busy {
+            return;
+        }
+        self.ytdlp_install_busy = true;
+        self.ytdlp_install_progress = 0.0;
+        self.ytdlp_install_error = None;
+        cx.notify();
+
+        let yt = self.services.yt.clone();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<YtDlpFallbackEvent>();
+        self.services.runtime.spawn(async move {
+            let tx_prog = tx.clone();
+            let res = yt
+                .install_optional_ytdlp_fallback(move |prog| {
+                    let _ = tx_prog.send(YtDlpFallbackEvent::Progress(prog));
+                })
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(YtDlpFallbackEvent::Finished(res));
+        });
+
+        cx.spawn(async move |this, cx| {
+            while let Some(ev) = rx.recv().await {
+                let _ = this.update(cx, |shell, cx| match ev {
+                    YtDlpFallbackEvent::Progress(prog) => {
+                        shell.ytdlp_install_progress = prog.fraction().clamp(0.0, 1.0);
+                        cx.notify();
+                    }
+                    YtDlpFallbackEvent::Finished(Ok(_path)) => {
+                        shell.ytdlp_install_busy = false;
+                        shell.ytdlp_install_progress = 1.0;
+                        shell.ytdlp_installed_any = true;
+                        shell.ytdlp_installed_managed = true;
+                        shell.ytdlp_install_error = None;
+                        let msg = shell.strings().ytdlp_installed_notice.to_string();
+                        shell.set_notice(msg, cx);
+                        cx.notify();
+                    }
+                    YtDlpFallbackEvent::Finished(Err(err)) => {
+                        shell.ytdlp_install_busy = false;
+                        shell.ytdlp_install_error = Some(err);
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Remove the optional app-managed `yt-dlp` binary from `<app_data>/bin/` (#374).
+    pub fn remove_optional_ytdlp_fallback(&mut self, cx: &mut Context<Self>) {
+        if self.ytdlp_install_busy {
+            return;
+        }
+        self.ytdlp_install_error = None;
+        let yt = self.services.yt.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.services.runtime.spawn_blocking(move || {
+            let res = yt
+                .remove_optional_ytdlp_fallback()
+                .map_err(|e| e.to_string());
+            let status = detect_ytdlp_fallback_status();
+            let _ = tx.send((res, status));
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok((res, (any, managed))) = rx.await {
+                let _ = this.update(cx, |shell, cx| {
+                    shell.ytdlp_installed_any = any;
+                    shell.ytdlp_installed_managed = managed;
+                    match res {
+                        Ok(()) => {
+                            let msg = shell.strings().ytdlp_removed_notice.to_string();
+                            shell.set_notice(msg, cx);
+                        }
+                        Err(err) => {
+                            shell.ytdlp_install_error = Some(err);
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
     pub fn open_sign_in_modal(&mut self, cx: &mut Context<Self>) {
@@ -2923,7 +3072,15 @@ impl ZefluxAppShell {
 
     /// Switch active Watch filter tab (`All · Music · Live · Long · Inbox`) with instant
     /// cached switching and live server-backed fetch on first visit (#313).
+    /// Re-clicking the active filter smoothly jumps the Watch viewport back to top (#367).
     pub fn select_watch_filter(&mut self, idx: usize, cx: &mut Context<Self>) {
+        let same_filter = self.watch_filter == idx;
+        self.watch_scroll.set_offset(point(px(0.0), px(0.0)));
+        self.back_to_top_visible = false;
+        if same_filter {
+            cx.notify();
+            return;
+        }
         self.watch_filter = idx;
         self.watch_hero_index = 0;
         for (i, dot) in self.hero_dot_springs.iter_mut().enumerate() {
@@ -3240,6 +3397,36 @@ impl ZefluxAppShell {
             }
         })
         .detach();
+    }
+
+    /// Resolve the `ScrollHandle` for any scrollable view container (#367).
+    pub fn scroll_handle_for(&self, target: ScrollTarget) -> &ScrollHandle {
+        match target {
+            ScrollTarget::Watch => &self.watch_scroll,
+            ScrollTarget::Listen => &self.listen_scroll,
+            ScrollTarget::Channel => &self.channel_scroll,
+            ScrollTarget::Library => &self.library_scroll,
+            ScrollTarget::PlaylistSidebar => &self.playlist_sidebar_scroll,
+            ScrollTarget::PlaylistTracks => &self.playlist_tracks_scroll,
+        }
+    }
+
+    /// Instantly jump a view's scroll container back to top and clear the floating `↑` pill (#367).
+    pub fn scroll_to_top(&mut self, target: ScrollTarget, cx: &mut Context<Self>) {
+        self.scroll_handle_for(target)
+            .set_offset(point(px(0.0), px(0.0)));
+        self.back_to_top_visible = false;
+        cx.notify();
+    }
+
+    /// Notify GPUI strictly when a scroll container crosses the `320px` Back-to-Top threshold,
+    /// keeping idle rendering at true `0 FPS` (#367).
+    pub fn sync_back_to_top(&mut self, target: ScrollTarget, cx: &mut Context<Self>) {
+        let visible = crate::views::is_scrolled_past_top_threshold(self.scroll_handle_for(target));
+        if visible != self.back_to_top_visible {
+            self.back_to_top_visible = visible;
+            cx.notify();
+        }
     }
 
     /// Check scroll proximity on Watch, Listen, Smart Inbox & Search to trigger automatic
@@ -5987,6 +6174,9 @@ impl ZefluxAppShell {
     pub fn select_playlist(&mut self, playlist_id: String, cx: &mut Context<Self>) {
         self.selected_remote_playlist_id = None;
         self.remote_playlist_preview_loading = false;
+        self.playlist_tracks_scroll
+            .set_offset(point(px(0.0), px(0.0)));
+        self.back_to_top_visible = false;
         self.selected_playlist_items = self
             .services
             .store
@@ -6019,7 +6209,26 @@ impl ZefluxAppShell {
         self.remote_playlist_cache.insert(key, entry);
     }
 
+    /// Toggle the collapsible YouTube Playlist Import URL bar in `Library -> Playlists` (#367).
+    pub fn toggle_playlist_import_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.playlist_import_bar_open = !self.playlist_import_bar_open;
+        self.input_marked_range = None;
+        self.input_select_all = false;
+        if self.playlist_import_bar_open {
+            self.playlist_import_input_active = true;
+            self.new_playlist_input_open = false;
+            self.eq_preset_input_open = false;
+            self.comment_input_active = false;
+            window.focus(&self.inline_input_focus);
+        } else {
+            self.playlist_import_input_active = false;
+            window.focus(&self.focus_handle);
+        }
+        cx.notify();
+    }
+
     pub fn focus_playlist_import_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.playlist_import_bar_open = true;
         self.playlist_import_input_active = true;
         self.new_playlist_input_open = false;
         self.eq_preset_input_open = false;
@@ -6116,6 +6325,7 @@ impl ZefluxAppShell {
                                         .list_playlists()
                                         .unwrap_or_default();
                                     shell.playlist_import_url_input.clear();
+                                    shell.playlist_import_bar_open = false;
                                     if let Some(ref cover) = cover_thumb {
                                         shell.ensure_thumbnail(cover, cx);
                                     }
@@ -6147,6 +6357,9 @@ impl ZefluxAppShell {
     /// Select & preview a signed-in user's YouTube Playlist (200 tracks/page, cached) (#324).
     pub fn select_remote_playlist(&mut self, remote_id: String, cx: &mut Context<Self>) {
         self.selected_remote_playlist_id = Some(remote_id.clone());
+        self.playlist_tracks_scroll
+            .set_offset(point(px(0.0), px(0.0)));
+        self.back_to_top_visible = false;
         if let Some(cached) = self.remote_playlist_cache.get(&remote_id).cloned() {
             self.remote_playlist_preview_loading = false;
             let thumbs: Vec<String> = cached
@@ -6731,6 +6944,7 @@ impl ZefluxAppShell {
         self.playlist_picker_item = None;
         self.eq_preset_input_open = false;
         self.new_playlist_input_open = false;
+        self.playlist_import_bar_open = false;
         self.playlist_import_input_active = false;
         self.comment_input_active = false;
         self.input_marked_range = None;
@@ -6767,6 +6981,7 @@ impl ZefluxAppShell {
         self.input_select_all = false;
         if self.new_playlist_input_open {
             self.eq_preset_input_open = false;
+            self.playlist_import_bar_open = false;
             self.playlist_import_input_active = false;
             self.comment_input_active = false;
             window.focus(&self.inline_input_focus);
@@ -6912,6 +7127,7 @@ impl ZefluxAppShell {
         self.playlist_picker_item = None;
         self.eq_preset_input_open = false;
         self.new_playlist_input_open = false;
+        self.playlist_import_bar_open = false;
         self.playlist_import_input_active = false;
         self.comment_input_active = false;
         self.input_marked_range = None;
@@ -8420,7 +8636,8 @@ pub fn resolve_watch_page_items(
     }
 }
 
-/// Non-blocking startup dependency check returning missing tools (`ffmpeg`, `yt-dlp`) (#225, #285).
+/// Non-blocking startup dependency check returning missing required tools (`ffmpeg` only) (#225, #285, #374).
+/// Zeflux runs on a 99% Native Rust YouTube engine, so missing `yt-dlp` NEVER warns at startup.
 /// Delegates directly to `zeflux_core::is_managed_tool_available` so bundled app-container binaries
 /// (`Zeflux.app/Contents/Resources/bin/`, Windows `bin/`, Linux `/usr/lib/zeflux/bin/`) and
 /// app-data overrides are discovered seamlessly without false startup warnings.
@@ -8429,22 +8646,28 @@ pub fn detect_missing_runtime_deps() -> Vec<&'static str> {
     if !zeflux_core::is_managed_tool_available("ffmpeg") {
         missing.push("ffmpeg");
     }
-    if !zeflux_core::is_managed_tool_available("yt-dlp") {
-        missing.push("yt-dlp");
-    }
     missing
 }
 
-/// Format a crisp, localized OS-specific install notice for missing `ffmpeg` / `yt-dlp` (#225).
+/// Probe optional `yt-dlp` fallback availability: returns `(installed_anywhere, installed_in_app_data)` (#374).
+pub fn detect_ytdlp_fallback_status() -> (bool, bool) {
+    let managed = zeflux_core::managed_override_bin_dir()
+        .map(|d| d.join(if cfg!(windows) { "yt-dlp.exe" } else { "yt-dlp" }))
+        .is_some_and(|p| p.is_file());
+    let any = managed || zeflux_core::is_managed_tool_available("yt-dlp");
+    (any, managed)
+}
+
+/// Format a crisp, localized OS-specific install notice for missing `ffmpeg` (#225, #374).
 pub fn missing_deps_install_hint(missing: &[&str], lang: AppLanguage) -> String {
     let s = strings(lang);
     let list = missing.join(" & ");
     let cmd = if cfg!(target_os = "macos") {
-        "brew install ffmpeg yt-dlp"
+        "brew install ffmpeg"
     } else if cfg!(target_os = "windows") {
-        "winget install Gyan.FFmpeg yt-dlp.yt-dlp"
+        "winget install Gyan.FFmpeg"
     } else {
-        "sudo apt install ffmpeg yt-dlp"
+        "sudo apt install ffmpeg"
     };
     format!("{} {list} · {} {cmd}", s.missing_deps_prefix, s.missing_deps_install)
 }
@@ -8750,11 +8973,13 @@ mod tests {
     }
 
     #[test]
-    fn missing_deps_hint_includes_os_install_command() {
-        let en = missing_deps_install_hint(&["ffmpeg", "yt-dlp"], AppLanguage::En);
+    fn missing_deps_hint_includes_os_install_command_and_never_flags_ytdlp() {
+        let en = missing_deps_install_hint(&["ffmpeg"], AppLanguage::En);
         let vi = missing_deps_install_hint(&["ffmpeg"], AppLanguage::Vi);
-        assert!(en.contains("ffmpeg") && en.contains("yt-dlp"));
+        assert!(en.contains("ffmpeg") && !en.contains("yt-dlp"));
         assert!(vi.contains("Thiếu") && vi.contains("ffmpeg"));
+        let detected = detect_missing_runtime_deps();
+        assert!(!detected.contains(&"yt-dlp"));
     }
 
     #[test]

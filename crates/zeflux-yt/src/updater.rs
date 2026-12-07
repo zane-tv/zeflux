@@ -11,11 +11,16 @@ use url::Url;
 use zeflux_core::{
     default_app_data_dir, detect_current_install_mode, ensure_private_dir,
     expected_linux_deb_asset_name, expected_release_asset_name, is_newer_version,
-    parse_sha256sums, SemVer, Sha256Hasher, UpdateInstallMode, UpdateProgress, UpdateRelease,
+    managed_override_bin_dir, normalized_tool_filename, parse_sha256sums, SemVer, Sha256Hasher,
+    UpdateInstallMode, UpdateProgress, UpdateRelease,
 };
 
 pub const GITHUB_LATEST_RELEASE_URL: &str =
     "https://api.github.com/repos/zane-tv/zeflux/releases/latest";
+pub const YTDLP_LATEST_DOWNLOAD_BASE: &str =
+    "https://github.com/yt-dlp/yt-dlp/releases/latest/download";
+pub const YTDLP_SHA256SUMS_URL: &str =
+    "https://github.com/yt-dlp/yt-dlp/releases/latest/download/SHA2-256SUMS";
 
 /// Hard transfer cap (`256 MiB`) for All-in-One bundled release downloads (~75–115 MiB).
 pub const MAX_UPDATE_ASSET_BYTES: u64 = 256 * 1024 * 1024;
@@ -753,6 +758,202 @@ impl UpdaterClient {
             }
         }
     }
+
+    /// Download, verify (mandatory SHA-256 against official `SHA2-256SUMS`), and atomically
+    /// install the optional `yt-dlp` fallback binary into `zeflux_core::managed_override_bin_dir()`.
+    pub async fn install_optional_ytdlp_fallback<F>(&self, on_progress: F) -> Result<PathBuf>
+    where
+        F: Fn(UpdateProgress) + Send + Sync + 'static,
+    {
+        let asset_name = expected_ytdlp_release_asset_name();
+        let asset_url = format!("{YTDLP_LATEST_DOWNLOAD_BASE}/{asset_name}");
+        if !is_trusted_github_url(YTDLP_SHA256SUMS_URL) || !is_trusted_github_url(&asset_url) {
+            bail!("Refusing to download optional yt-dlp from untrusted URL");
+        }
+
+        // 1. Fetch & parse official yt-dlp SHA2-256SUMS manifest.
+        let sums_resp = self
+            .http
+            .get(YTDLP_SHA256SUMS_URL)
+            .header("User-Agent", format!("Zeflux/{}", env!("CARGO_PKG_VERSION")))
+            .send()
+            .await
+            .context("Failed to fetch official yt-dlp SHA2-256SUMS")?;
+        if !sums_resp.status().is_success() {
+            bail!(
+                "Official yt-dlp SHA2-256SUMS returned HTTP {}",
+                sums_resp.status()
+            );
+        }
+        let sums_text = read_bounded_text(sums_resp, MAX_SHA256SUMS_BYTES)
+            .await
+            .context("Failed reading yt-dlp SHA2-256SUMS")?;
+        let expected_sha256 = select_ytdlp_sha256(&sums_text, asset_name)?;
+
+        // 2. Prepare user-writable override bin dir (`<app_data>/bin`).
+        let bin_dir = managed_override_bin_dir()
+            .ok_or_else(|| anyhow!("Could not locate user override bin directory"))?;
+        ensure_private_dir(&bin_dir)?;
+        let dest_name = normalized_tool_filename("yt-dlp", cfg!(windows));
+        let dest_path = bin_dir.join(&dest_name);
+        let part_path = bin_dir.join(format!("{dest_name}.part"));
+
+        // 3. Stream-download & hash on the fly, reporting live progress.
+        let mut resp = self
+            .http
+            .get(&asset_url)
+            .header("User-Agent", format!("Zeflux/{}", env!("CARGO_PKG_VERSION")))
+            .timeout(UPDATE_DOWNLOAD_TIMEOUT)
+            .send()
+            .await
+            .context("Failed to download official yt-dlp binary")?;
+        if !resp.status().is_success() {
+            bail!("yt-dlp binary download returned HTTP {}", resp.status());
+        }
+        let total_bytes = resp.content_length().unwrap_or(0);
+        if total_bytes > MAX_UPDATE_ASSET_BYTES {
+            bail!("yt-dlp binary exceeds maximum allowed size ({MAX_UPDATE_ASSET_BYTES} bytes)");
+        }
+
+        let mut file = tokio::fs::File::create(&part_path)
+            .await
+            .with_context(|| format!("Failed to create {}", part_path.display()))?;
+        let mut hasher = Sha256Hasher::new();
+        let mut downloaded: u64 = 0;
+        let started = Instant::now();
+        let mut last_emit = Instant::now()
+            .checked_sub(Duration::from_millis(200))
+            .unwrap_or(started);
+
+        loop {
+            match resp.chunk().await {
+                Ok(Some(chunk)) => {
+                    let next_total = downloaded.saturating_add(chunk.len() as u64);
+                    if next_total > MAX_UPDATE_ASSET_BYTES {
+                        drop(file);
+                        let _ = tokio::fs::remove_file(&part_path).await;
+                        bail!("yt-dlp download exceeded maximum allowed size");
+                    }
+                    if let Err(err) = file.write_all(&chunk).await {
+                        drop(file);
+                        let _ = tokio::fs::remove_file(&part_path).await;
+                        return Err(err).context("Failed writing yt-dlp download chunk");
+                    }
+                    hasher.update(&chunk);
+                    downloaded = next_total;
+
+                    if last_emit.elapsed() >= Duration::from_millis(100) {
+                        let elapsed = started.elapsed().as_secs_f64().max(0.001);
+                        on_progress(UpdateProgress {
+                            downloaded_bytes: downloaded,
+                            total_bytes: total_bytes.max(downloaded),
+                            speed_bps: downloaded as f64 / elapsed,
+                        });
+                        last_emit = Instant::now();
+                    }
+                }
+                Ok(None) => break,
+                Err(err) => {
+                    drop(file);
+                    let _ = tokio::fs::remove_file(&part_path).await;
+                    return Err(err).context("yt-dlp download stream failed");
+                }
+            }
+        }
+
+        if let Err(err) = file.flush().await {
+            drop(file);
+            let _ = tokio::fs::remove_file(&part_path).await;
+            return Err(err).context("Failed flushing yt-dlp download");
+        }
+        drop(file);
+
+        let actual_sha256 = hasher.finalize_hex();
+        if actual_sha256 != expected_sha256 {
+            let _ = tokio::fs::remove_file(&part_path).await;
+            bail!(
+                "SHA-256 verification failed for '{asset_name}' (expected {}, got {}); deleted unverified download",
+                &expected_sha256[..12],
+                &actual_sha256[..12]
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let perms = std::fs::Permissions::from_mode(0o755);
+            std::fs::set_permissions(&part_path, perms).with_context(|| {
+                format!(
+                    "Failed setting executable permissions on {}",
+                    part_path.display()
+                )
+            })?;
+        }
+
+        let elapsed = started.elapsed().as_secs_f64().max(0.001);
+        on_progress(UpdateProgress {
+            downloaded_bytes: downloaded,
+            total_bytes: total_bytes.max(downloaded),
+            speed_bps: downloaded as f64 / elapsed,
+        });
+
+        if dest_path.exists() {
+            let _ = tokio::fs::remove_file(&dest_path).await;
+        }
+        tokio::fs::rename(&part_path, &dest_path)
+            .await
+            .with_context(|| format!("Failed installing verified yt-dlp to {}", dest_path.display()))?;
+
+        Ok(dest_path)
+    }
+
+    /// Remove the optional user-installed `yt-dlp` fallback binary from `managed_override_bin_dir()`.
+    pub fn remove_optional_ytdlp_fallback(&self) -> Result<()> {
+        let Some(bin_dir) = managed_override_bin_dir() else {
+            return Ok(());
+        };
+        let dest_name = normalized_tool_filename("yt-dlp", cfg!(windows));
+        let dest_path = bin_dir.join(&dest_name);
+        let part_path = bin_dir.join(format!("{dest_name}.part"));
+        if part_path.exists() {
+            let _ = std::fs::remove_file(&part_path);
+        }
+        if dest_path.exists() {
+            std::fs::remove_file(&dest_path).with_context(|| {
+                format!(
+                    "Failed removing optional yt-dlp binary at {}",
+                    dest_path.display()
+                )
+            })?;
+        }
+        Ok(())
+    }
+}
+
+/// Official `yt-dlp/yt-dlp` standalone release asset name for the current platform.
+pub fn expected_ytdlp_release_asset_name() -> &'static str {
+    expected_ytdlp_release_asset_name_for(std::env::consts::OS, std::env::consts::ARCH)
+}
+
+/// Pure OS/arch selector for official `yt-dlp/yt-dlp` standalone release binaries.
+pub fn expected_ytdlp_release_asset_name_for(os: &str, arch: &str) -> &'static str {
+    match os {
+        "macos" => "yt-dlp_macos",
+        "windows" => "yt-dlp.exe",
+        _ if arch == "aarch64" => "yt-dlp_linux_aarch64",
+        _ => "yt-dlp_linux",
+    }
+}
+
+/// Extract and validate the 64-hex SHA-256 digest for `asset_name` from official `SHA2-256SUMS`.
+pub fn select_ytdlp_sha256(sums_text: &str, asset_name: &str) -> Result<String> {
+    let digest = parse_sha256sums(sums_text, asset_name).ok_or_else(|| {
+        anyhow!("Official yt-dlp SHA2-256SUMS did not contain a valid digest for '{asset_name}'")
+    })?;
+    if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("Invalid SHA-256 digest format for '{asset_name}'");
+    }
+    Ok(digest.to_ascii_lowercase())
 }
 
 fn safe_asset_preview(name: &str) -> &str {
@@ -1184,5 +1385,41 @@ mod tests {
             outcome,
             UpdateApplyOutcome::OpenReleasePage(rel.html_url)
         );
+    }
+
+    #[test]
+    fn selects_platform_ytdlp_asset_and_verifies_sha256sums_manifest() {
+        assert_eq!(
+            expected_ytdlp_release_asset_name_for("macos", "aarch64"),
+            "yt-dlp_macos"
+        );
+        assert_eq!(
+            expected_ytdlp_release_asset_name_for("windows", "x86_64"),
+            "yt-dlp.exe"
+        );
+        assert_eq!(
+            expected_ytdlp_release_asset_name_for("linux", "x86_64"),
+            "yt-dlp_linux"
+        );
+        assert_eq!(
+            expected_ytdlp_release_asset_name_for("linux", "aarch64"),
+            "yt-dlp_linux_aarch64"
+        );
+
+        let sums = format!(
+            "{}  yt-dlp_macos\n{}  yt-dlp_linux\n{}  yt-dlp.exe\n",
+            "a".repeat(64),
+            "b".repeat(64),
+            "c".repeat(64),
+        );
+        assert_eq!(
+            select_ytdlp_sha256(&sums, "yt-dlp_macos").unwrap(),
+            "a".repeat(64)
+        );
+        assert_eq!(
+            select_ytdlp_sha256(&sums, "yt-dlp.exe").unwrap(),
+            "c".repeat(64)
+        );
+        assert!(select_ytdlp_sha256(&sums, "yt-dlp_missing").is_err());
     }
 }

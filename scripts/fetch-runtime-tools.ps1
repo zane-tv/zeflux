@@ -2,11 +2,13 @@ param(
     [string]$TargetTriple = "x86_64-pc-windows-msvc",
     [Parameter(Mandatory = $true)]
     [string]$OutDir,
-    [string]$CacheRoot = ""
+    [string]$CacheRoot = "",
+    [switch]$IncludeYtDlp
 )
 
 $ErrorActionPreference = "Stop"
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+$WantYtDlp = $IncludeYtDlp.IsPresent -or ($env:INCLUDE_YTDLP -eq "1")
 
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $RepoRoot = Split-Path -Parent $ScriptDir
@@ -197,11 +199,13 @@ function Ensure-CachedLicense {
     }
 }
 
-Write-Host "==> Staging bundled runtime media tools for $TargetTriple into $OutDir..."
+Write-Host "==> Staging bundled runtime media tools for $TargetTriple into $OutDir (IncludeYtDlp=$WantYtDlp)..."
 Ensure-CachedGzBinary -Name "ffmpeg.exe" -Url "$FfmpegBaseUrl/ffmpeg-win32-x64.gz"
 Ensure-CachedGzBinary -Name "ffprobe.exe" -Url "$FfmpegBaseUrl/ffprobe-win32-x64.gz"
-Ensure-CachedYtDlpOnedir -Url "$YtDlpBaseUrl/yt-dlp_win.zip"
 Ensure-CachedLicense -Url "$FfmpegBaseUrl/win32-x64.LICENSE"
+if ($WantYtDlp) {
+    Ensure-CachedYtDlpOnedir -Url "$YtDlpBaseUrl/yt-dlp_win.zip"
+}
 
 foreach ($Tool in @("ffmpeg.exe", "ffprobe.exe")) {
     $Src = Join-Path $CacheDir $Tool
@@ -214,19 +218,28 @@ foreach ($Tool in @("ffmpeg.exe", "ffprobe.exe")) {
     Write-Host ("    {0} ({1:N2} MiB)" -f $Tool, ($Len / 1MB))
 }
 
-$OneDirSrc = Join-Path $CacheDir "yt-dlp-onedir"
 $YtDlpDst = Join-Path $OutDir "yt-dlp.exe"
 $InternalDst = Join-Path $OutDir "_internal"
-Copy-Item -Force (Join-Path $OneDirSrc "yt-dlp.exe") $YtDlpDst
-if (Test-Path $InternalDst) {
-    Remove-Item -Recurse -Force $InternalDst
-}
-Copy-Item -Recurse -Force (Join-Path $OneDirSrc "_internal") $InternalDst
+if ($WantYtDlp) {
+    $OneDirSrc = Join-Path $CacheDir "yt-dlp-onedir"
+    Copy-Item -Force (Join-Path $OneDirSrc "yt-dlp.exe") $YtDlpDst
+    if (Test-Path $InternalDst) {
+        Remove-Item -Recurse -Force $InternalDst
+    }
+    Copy-Item -Recurse -Force (Join-Path $OneDirSrc "_internal") $InternalDst
 
-if (-not (Test-Path $YtDlpDst) -or -not (Test-Path $InternalDst)) {
-    throw "Staged yt-dlp onedir incomplete in $OutDir."
+    if (-not (Test-Path $YtDlpDst) -or -not (Test-Path $InternalDst)) {
+        throw "Staged yt-dlp onedir incomplete in $OutDir."
+    }
+    $YtLen = (Get-Item $YtDlpDst).Length
+    Write-Host ("    yt-dlp.exe ({0:N2} MiB) + _internal\" -f ($YtLen / 1MB))
+} else {
+    if (Test-Path $YtDlpDst) {
+        Remove-Item -Force $YtDlpDst
+    }
+    if (Test-Path $InternalDst) {
+        Remove-Item -Recurse -Force $InternalDst
+    }
 }
-$YtLen = (Get-Item $YtDlpDst).Length
-Write-Host ("    yt-dlp.exe ({0:N2} MiB) + _internal\" -f ($YtLen / 1MB))
 
 Copy-Item -Force (Join-Path $CacheDir "FFMPEG-LICENSE.txt") (Join-Path $OutDir "FFMPEG-LICENSE.txt")

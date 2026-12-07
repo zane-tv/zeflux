@@ -1,5 +1,6 @@
 pub mod auth;
 pub mod brand;
+pub mod browser_cookies;
 pub mod model;
 pub mod rich_text;
 pub mod store;
@@ -12,6 +13,12 @@ pub use auth::{
 };
 pub use brand::{
     BrandMarkVariant, BRAND_GRID_SIZE, LOWER_BLADE, OPTICAL_BEAM, OPTICAL_BEAM_MIN_PX, UPPER_BLADE,
+};
+pub use browser_cookies::{
+    aes128_cbc_decrypt_pkcs7, chromium_expires_to_unix_secs,
+    extract_native_browser_cookies_netscape, pbkdf2_hmac_sha1_16,
+    read_chromium_cookies_db_with_key, read_firefox_cookies_db, strip_chromium_v24_host_hash,
+    CHROMIUM_AES_CBC_IV, CHROMIUM_MACOS_PBKDF2_ITERATIONS, CHROMIUM_MACOS_PBKDF2_SALT,
 };
 pub use model::{
     AmbientSettings, AppLanguage, AppSettings, Atmosphere, AudioMetrics, ChannelSubscription,

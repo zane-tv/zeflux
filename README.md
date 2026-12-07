@@ -140,26 +140,26 @@
 - **Split Dual-Island Playbar:** Audio-reactive artwork aura, spinning circular vinyl halo with rotational inertia, and luminous Tactile Waveform Scrubber with optical lens magnifier, SponsorBlock markers, and chapter detents.
 - **6-Tab Expandable Inspector (`I`):** Dedicated **`Info`** tab featuring a full-bleed `16:9` HD thumbnail saver, collapsible smart description with clickable seek timestamps &amp; URLs, live `Geist Mono` stream telemetry &amp; clickable tags, and real YouTube comments (`Top` / `Newest`, expandable replies, and authenticated comment composer) alongside **Queue**, **Lyrics**, **Chapters**, **EQ**, and **Ambient**.
 - **Studio-Grade Audio DSP:** Lock-free 10-band `f64` parametric EQ with animated preset curves, `-14.0 LUFS` loudness normalization, `-0.5 dBFS` peak limiter, spatial width, procedural **Ambient Soundscape** mixer (*Vinyl Crackle*, *Warm Rain*, *Brown Noise*), cosine sleep timer, and live **Mic FFT** mode.
-- **Personal YouTube &amp; YouTube Music:** Multi-account login stored in **macOS Login Keychain** or your encrypted local vault (`Chrome`, `Arc`, `Brave`, `Safari` on macOS, `Firefox`, `Edge`, `cookies.txt`, 1-click **Paste Cookie / cURL**, Device Code), server-backed Watch filters (`All · Music · Live · Long`) with infinite scroll, activity-sorted **Subscriptions** &amp; **Channel Pages**, **Smart Inbox** (Shorts filter), **YouTube Playlist Import &amp; 1-Click Re-Sync** (`200/page` + pagination, `Play All`, `Shuffle`, `Download All`), two-way Likes/Watch Later sync, **Auto-Mix Radio**, **SponsorBlock** (`Z` undo), **Incognito**, and concurrent **Offline Downloads** (`M4A`/`MP3`/`OPUS`/`FLAC` &amp; `720p`–`4K` MP4).
+- **Personal YouTube &amp; YouTube Music (99% Native Rust — Zero Python):** Pure-Rust multi-client InnerTube engine (`ANDROID_VR` → `IOS` live HLS → Authenticated `/player`) with instant pure-Rust browser cookie import (`Firefox` across all OSes; `Chrome`, `Arc`, `Brave`, `Edge` on macOS) plus `cookies.txt`, 1-click **Paste Cookie / cURL**, and Device Code stored in **macOS Login Keychain** or your encrypted local vault; sticky headers + floating `↑` back-to-top, server-backed Watch filters (`All · Music · Live · Long`) with infinite scroll, **Subscriptions** &amp; **Channel Pages**, **Smart Inbox**, **YouTube Playlist Import &amp; 1-Click Re-Sync** (dual-pane independent scroll, `200/page` + pagination, private &amp; YT Music support, `Play All`, `Shuffle`, `Download All`), **Auto-Mix Radio**, **SponsorBlock** (`Z` undo), **Incognito**, and **100% Native Rust Parallel Offline Downloads** (`2 MiB` ranged chunks + `ffmpeg` muxing/tagging for `M4A`/`OPUS`/`MP3` &amp; `720p`–`4K` MP4; optional SHA-256 `yt-dlp` fallback in Settings).
 - **Native Desktop Craft &amp; Auto-Updates:** Command Palette (`⌘K`), Floating Settings (`⌘,`), **SHA-256 Verified In-App Auto-Updater** with release notes &amp; 1-click atomic upgrade, Right-Click Glass Context Menu, drag-and-drop Queue &amp; local audio/video playback, Picture-in-Picture (`P`), macOS Menu Bar controller, and live **English / Vietnamese (`EN` / `VI`)** localization.
 
 ---
 
 ## Benchmarks (Apple M1)
 
-> **100% Real Measured Data** from the signed All-in-One `--release` bundle (`dist/Zeflux.app`) on Apple M1 (8-core, 16 GB, macOS `arm64`, `rustc 1.89.0`, bare `PATH=/usr/bin:/bin`, zero Homebrew). Full before/after breakdown in [BENCHMARK.md](BENCHMARK.md).
+> **100% Real Measured Data** from the signed Zero-Python `--release` bundle (`dist/Zeflux.app`) on Apple M1 (8-core, 16 GB, macOS `arm64`, `rustc 1.89.0`, bare `PATH=/usr/bin:/bin`, zero Homebrew, zero Python). Full `vmmap` &amp; before/after breakdown in [BENCHMARK.md](BENCHMARK.md).
 
-### Zeflux v0.5.1 Native vs. Browser / Electron
+### Zeflux v0.6.0 Zero-Python Native Rust vs. Browser / Electron
 
-| Metric | Chrome / YouTube Tab *(Typical)* | Electron Media App *(Typical)* | **Zeflux v0.5.1 Native (Measured M1)** |
+| Metric | Chrome / YouTube Tab *(Typical)* | Electron Media App *(Typical)* | **Zeflux v0.6.0 Zero-Python (Measured M1)** |
 |---|---|---|---|
-| **All-in-One Installer** | `~450+ MB` (Chromium) | `~220 – 380 MB` | **`84.68 MiB` `.dmg`** (`21.19 MiB` Rust binary + bundled `ffmpeg`/`ffprobe`/onedir `yt-dlp`) |
-| **Warm Startup → First Frame** | `1,200 – 2,800 ms` | `1,500 – 3,500 ms` | **`175.3 ms`** *(warm, SSD cache + `user_version` DB)* &middot; **`281.9 ms`** *(cold; `0 MB` `wgpu`)* |
-| **Song Click → Stream Start** | `800 – 2,000 ms` *(JS + ads)* | `1,200 – 3,000 ms` | **`371.7 ms`** *(cold native InnerTube `/player`)* &middot; **`< 0.2 s`** *(prefetched next track)* |
-| **Bundled `yt-dlp` Fallback Boot** | — | — | **`256.1 ms`** *(warm)* &middot; **`374.6 ms`** *(cold onedir; `41.7×` faster than `--onefile`)* |
+| **All-in-One Installer** | `~450+ MB` (Chromium) | `~220 – 380 MB` | **`48.58 MiB` `.dmg`** (`109 MB` `.app` = `21.65 MiB` Rust binary + static `ffmpeg`/`ffprobe`; **ZERO Python**) |
+| **Warm Startup → First Frame** | `1,200 – 2,800 ms` | `1,500 – 3,500 ms` | **`176.8 ms`** *(warm, SSD cache + `user_version` DB)* &middot; **`212.8 ms`** *(cold; `0 MB` `wgpu`)* |
+| **Song Click → Stream Start** | `800 – 2,000 ms` *(JS + ads)* | `1,200 – 3,000 ms` | **`342.5 ms`** *(cold Zero-Python native InnerTube)* &middot; **`< 0.2 s`** *(prefetched next track)* |
 | **Process Count** | 5–10 OS processes | 4–6 OS processes | **1 native process** (+ on-demand HW `ffmpeg`, `0` orphans on `⌘Q`) |
-| **Idle / Browse-Playing CPU** | `3 – 9%` / `15 – 35%` | `3 – 7%` / `12 – 28%` | **`1.04%` idle** (`0 Hz` parked) &middot; **`6.5% – 7.0%`** browsing while playing (`24Hz` adaptive) |
-| **Idle / Active Memory** | `420 – 750 MB` | `320 – 580 MB` | **`130.0 MiB` avg idle RSS** &middot; **`150.0 MiB` RSS** playing 1080p + browsing |
+| **Physical Footprint (`vmmap`)** | `420 – 750 MB` | `320 – 580 MB` | **`288 MB`** Watch idle &middot; **`319.4 MB`** (`322.9 MB` peak) Watch+Listen+Lib &middot; **`324.6 MB`** + 1080p (**`-55.8%` peak**) |
+| **Metal GPU VRAM (`IOAccelerator`)** | `150 – 300 MB` | `120 – 250 MB` | **`53.0 – 59.4 MB`** dirty (**`-72.2%`** via compressed thumbnail store &amp; full atlas eviction) |
+| **Idle / Browse-Playing CPU** | `3 – 9%` / `15 – 35%` | `3 – 7%` / `12 – 28%` | **`1.04% – 1.5%` idle** (`0 Hz` parked) &middot; **`6.5% – 7.0%`** browsing while playing (`24Hz` adaptive) |
 | **Audio DSP + 2048-pt FFT** | Web Audio + GC pauses | Web Audio + GC pauses | **`95.9 µs` combined** (`f64` EQ + `rustfft`, 0 GC, `NaN`/denormal-safe) |
 
 ### Audio DSP, Memory-Mapped SQLite WAL &amp; Retina Metal Shaders (`1600×900`, All 4 Clear 120Hz)
@@ -196,21 +196,21 @@
 
 ## Install &amp; Build
 
-### All-in-One Releases — Zero Setup ([GitHub Releases](https://github.com/zane-tv/zeflux/releases/latest))
+### Zero-Python All-in-One Releases — Zero Setup ([GitHub Releases](https://github.com/zane-tv/zeflux/releases/latest))
 
-Every official release bundles static **`ffmpeg`**, **`ffprobe`**, and standalone **`yt-dlp`** directly inside the app package — just download, install, and press Play with **zero terminal setup**. Future releases notify you quietly via a Top Bar pill and verify every download against `SHA256SUMS.txt` before updating in-app.
+Every official release runs on Zeflux's **99% Native Rust YouTube Engine** and bundles static **`ffmpeg`** + **`ffprobe`** directly inside the app package (**zero Python, zero `yt-dlp` required** — optional 1-click SHA-256 `yt-dlp` fallback available in *Settings → Downloads*). Future releases notify you quietly via a Top Bar pill and verify every download against `SHA256SUMS.txt` before updating in-app.
 
 | Platform | Artifacts | What's Bundled |
 |---|---|---|
-| **macOS** *(Apple Silicon &amp; Intel, 13.0+)* | `Zeflux-<ver>-macos-arm64.dmg` &middot; `macos-x86_64.dmg` | `ffmpeg`, `ffprobe`, `yt-dlp` signed inside `Zeflux.app` |
-| **Windows** *(x64)* | `Zeflux-<ver>-windows-x86_64.exe` *(Inno Setup)* &middot; `.zip` *(Portable)* | No-admin installer &amp; portable bundle with all media tools |
+| **macOS** *(Apple Silicon &amp; Intel, 13.0+)* | `Zeflux-<ver>-macos-arm64.dmg` &middot; `macos-x86_64.dmg` | Native Rust engine + signed `ffmpeg` &amp; `ffprobe` (`~49 MB` DMG, zero Python) |
+| **Windows** *(x64)* | `Zeflux-<ver>-windows-x86_64.exe` *(Inno Setup)* &middot; `.zip` *(Portable)* | No-admin installer &amp; portable bundle with static `ffmpeg` &amp; `ffprobe` |
 | **Linux** *(x64)* | `Zeflux-<ver>-linux-x86_64.deb` &middot; `.tar.gz` | Self-contained `/usr/lib/zeflux` package &amp; tarball with `install.sh` |
 
 > **macOS Gatekeeper note:** First launch of an ad-hoc signed `.app` requires right-click **Zeflux.app → Open** (or `xattr -dr com.apple.quarantine /Applications/Zeflux.app`).
 
 ### Compile &amp; Package from Source (Rust `1.89+`)
 
-When running unbundled from `cargo run`, install `ffmpeg` and `yt-dlp` via your package manager (`brew install ffmpeg yt-dlp` / `winget install Gyan.FFmpeg yt-dlp.yt-dlp` / `sudo apt install ffmpeg yt-dlp`) — or build a full All-in-One package using the scripts below (which fetch and bundle the static runtime tools automatically):
+When running unbundled from `cargo run`, install `ffmpeg` via your package manager (`brew install ffmpeg` / `winget install Gyan.FFmpeg` / `sudo apt install ffmpeg`) — or build a full Zero-Python All-in-One package using the scripts below (which automatically bundle static `ffmpeg` + `ffprobe`; pass `INCLUDE_YTDLP=1` if you want a custom build with `yt-dlp` pre-bundled):
 
 ```bash
 git clone https://github.com/zane-tv/zeflux.git
@@ -219,8 +219,8 @@ cd zeflux
 # Launch optimized release app from source
 cargo run --release --locked -p zeflux-app
 
-# Package self-contained All-in-One installers (auto-bundles ffmpeg, ffprobe & yt-dlp)
-./scripts/build-macos-app.sh       # macOS .app + .dmg
+# Package slim Zero-Python All-in-One installers (auto-bundles static ffmpeg & ffprobe)
+./scripts/build-macos-app.sh       # macOS .app + .dmg (~49 MB)
 ./scripts/package-linux.sh         # Linux .tar.gz + .deb
 ./scripts/package-windows.ps1      # Windows Inno Setup .exe + Portable .zip
 

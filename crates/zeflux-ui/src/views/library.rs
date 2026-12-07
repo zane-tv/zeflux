@@ -1,11 +1,14 @@
 use crate::icons::{render_icon, IconKind};
-use crate::state::{ContextMenuOrigin, LibraryTab, ZefluxAppShell};
+use crate::state::{ContextMenuOrigin, LibraryTab, ScrollTarget, ZefluxAppShell};
 use crate::text::clean_clamp;
 use crate::tooltip::zeflux_tooltip;
-use crate::views::{inner_content_w, responsive_list_cols};
+use crate::views::{
+    inner_content_w, is_scrolled_past_top_threshold, render_back_to_top_pill,
+    responsive_list_cols, sticky_header_bg,
+};
 use gpui::{
-    canvas, div, img, prelude::*, px, rgba, Context, ElementInputHandler, FontWeight, MouseButton,
-    ObjectFit, SharedString,
+    canvas, div, img, point, prelude::*, px, rgba, Context, ElementInputHandler, FontWeight,
+    MouseButton, ObjectFit, SharedString,
 };
 use zeflux_core::{
     model::format_duration, DownloadStatus, MediaItem, MediaSource, PlaybackMode, ZefluxPalette,
@@ -23,134 +26,251 @@ pub fn render_library_view(
     let active_tab = shell.library_tab;
     let inner_w = inner_content_w(content_width);
     let list_cols = responsive_list_cols(inner_w);
+    let pal = *palette;
+    let view_w = content_width.max(320.0);
+    let header_bg = sticky_header_bg(shell.atmosphere_t, shell.glass_t);
+    let is_playlists_tab = active_tab == LibraryTab::Playlists;
+    let show_library_back_to_top =
+        !is_playlists_tab && is_scrolled_past_top_threshold(&shell.library_scroll);
 
     div()
-        .id("library-view-scroll")
-        .size_full()
+        .w(px(view_w))
+        .max_w_full()
+        .h_full()
         .min_w_0()
-        .overflow_y_scroll()
+        .min_h_0()
+        .relative()
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        // 1. Pinned Compact Sticky Library Top Bar (Clickable Title + Bounded 7-Tab Pill Bar)
         .child(
             div()
-                .w_full()
+                .w(px(view_w))
+                .max_w_full()
                 .min_w_0()
-                .px(px(32.0))
-                .pt(px(24.0))
-                .pb(px(120.0))
+                .flex_none()
+                .min_h(px(52.0))
+                .px(px(28.0))
+                .py(px(10.0))
+                .bg(header_bg)
+                .border_b_1()
+                .border_color(palette.border_hairline)
                 .flex()
-                .flex_col()
-                .gap(px(24.0))
-                // Header + Tab Pills
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
                 .child(
                     div()
-                        .w_full()
-                        .min_w_0()
-                        .flex()
-                        .flex_row()
-                        .flex_wrap()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(12.0))
-                .child(
-                    div()
-                        .text_size(px(34.0))
+                        .id("library-sticky-title")
+                        .flex_none()
+                        .text_size(px(22.0))
+                        .line_height(px(28.0))
                         .font_weight(FontWeight::LIGHT)
                         .text_color(palette.text_primary)
+                        .whitespace_nowrap()
+                        .cursor_pointer()
+                        .hover(|st| st.opacity(0.75))
+                        .tooltip(move |_, cx| zeflux_tooltip(s.back_to_top, None, pal, cx))
+                        .on_click(cx.listener(|shell, _, _, cx| {
+                            let target = if shell.library_tab == LibraryTab::Playlists {
+                                ScrollTarget::PlaylistTracks
+                            } else {
+                                ScrollTarget::Library
+                            };
+                            shell.scroll_to_top(target, cx);
+                        }))
                         .child(s.library),
                 )
                 .child(
                     div()
-                        .min_h(px(34.0))
-                        .p(px(3.0))
-                        .rounded_full()
-                        .bg(palette.panel)
-                        .border_1()
-                        .border_color(palette.border_hairline)
+                        .flex_1()
+                        .min_w_0()
                         .flex()
                         .flex_row()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(px(2.0))
-                        .children(LibraryTab::ALL.into_iter().map(|tab| {
-                            let active = tab == active_tab;
-                            let dl_count = if tab == LibraryTab::Downloads {
-                                shell.active_downloads_count()
-                            } else {
-                                0
-                            };
-                            let lbl = tab.label_i18n(&s);
-                            let label = if dl_count > 0 {
-                                format!("{lbl} ({dl_count})")
-                            } else {
-                                lbl.to_string()
-                            };
+                        .justify_end()
+                        .child(
                             div()
-                                .id(SharedString::from(format!("lib-tab-{}", tab.label())))
-                                .h(px(26.0))
-                                .px(px(11.0))
-                                .rounded_full()
+                                .max_w_full()
+                                .min_w_0()
+                                .min_h(px(32.0))
+                                .p(px(3.0))
+                                .rounded(px(18.0))
+                                .bg(palette.panel)
+                                .border_1()
+                                .border_color(palette.border_hairline)
                                 .flex()
+                                .flex_row()
+                                .flex_wrap()
                                 .items_center()
-                                .cursor_pointer()
-                                .bg(if active {
-                                    palette.cta_fill
-                                } else {
-                                    rgba(0x00000000).into()
-                                })
-                                .text_color(if active {
-                                    palette.cta_text
-                                } else {
-                                    palette.text_secondary
-                                })
-                                .text_size(px(11.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .on_click(cx.listener(move |shell, _, _, cx| {
-                                    shell.library_tab = tab;
-                                    shell.reload_library_data();
-                                    if matches!(tab, LibraryTab::WatchLater | LibraryTab::LikedMusic)
-                                        && shell.active_account.is_some()
-                                        && !shell.incognito_mode
-                                    {
-                                        shell.refresh_account_library(cx);
-                                    }
-                                    cx.notify();
-                                }))
-                                .child(label)
-                        })),
+                                .gap(px(2.0))
+                                .children(LibraryTab::ALL.into_iter().map(|tab| {
+                                    let active = tab == active_tab;
+                                    let dl_count = if tab == LibraryTab::Downloads {
+                                        shell.active_downloads_count()
+                                    } else {
+                                        0
+                                    };
+                                    let lbl = tab.label_i18n(&s);
+                                    let label = if dl_count > 0 {
+                                        format!("{lbl} ({dl_count})")
+                                    } else {
+                                        lbl.to_string()
+                                    };
+                                    div()
+                                        .id(SharedString::from(format!("lib-tab-{}", tab.label())))
+                                        .flex_none()
+                                        .h(px(26.0))
+                                        .px(px(11.0))
+                                        .rounded_full()
+                                        .flex()
+                                        .items_center()
+                                        .whitespace_nowrap()
+                                        .cursor_pointer()
+                                        .bg(if active {
+                                            palette.cta_fill
+                                        } else {
+                                            rgba(0x00000000).into()
+                                        })
+                                        .text_color(if active {
+                                            palette.cta_text
+                                        } else {
+                                            palette.text_secondary
+                                        })
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .when(active, |pill| {
+                                            pill.tooltip(move |_, cx| {
+                                                zeflux_tooltip(s.back_to_top, None, pal, cx)
+                                            })
+                                        })
+                                        .on_click(cx.listener(move |shell, _, _, cx| {
+                                            if shell.library_tab == tab {
+                                                let target = if tab == LibraryTab::Playlists {
+                                                    ScrollTarget::PlaylistTracks
+                                                } else {
+                                                    ScrollTarget::Library
+                                                };
+                                                shell.scroll_to_top(target, cx);
+                                                return;
+                                            }
+                                            shell.library_tab = tab;
+                                            shell.library_scroll.set_offset(point(px(0.0), px(0.0)));
+                                            shell
+                                                .playlist_tracks_scroll
+                                                .set_offset(point(px(0.0), px(0.0)));
+                                            shell.back_to_top_visible = false;
+                                            shell.reload_library_data();
+                                            if matches!(
+                                                tab,
+                                                LibraryTab::WatchLater | LibraryTab::LikedMusic
+                                            ) && shell.active_account.is_some()
+                                                && !shell.incognito_mode
+                                            {
+                                                shell.refresh_account_library(cx);
+                                            }
+                                            cx.notify();
+                                        }))
+                                        .child(label)
+                                })),
+                        ),
                 ),
         )
-        // Active Tab Body
-        .child(match active_tab {
-            LibraryTab::History => {
-                render_history_tab(shell, list_cols, palette, cx).into_any_element()
-            }
-            LibraryTab::Downloads => render_downloads_tab(shell, palette, cx).into_any_element(),
-            LibraryTab::Playlists => render_playlists_tab(shell, palette, cx).into_any_element(),
-            LibraryTab::Subscriptions => {
-                render_subscriptions_tab(shell, list_cols, palette, cx).into_any_element()
-            }
-            LibraryTab::WatchLater => render_synced_media_tab(
-                shell,
-                &shell.watch_later_items,
-                PlaybackMode::CinemaVideo,
-                false,
-                list_cols,
-                palette,
-                cx,
-            )
-            .into_any_element(),
-            LibraryTab::LikedMusic => render_synced_media_tab(
-                shell,
-                &shell.liked_music_items,
-                PlaybackMode::AudioStudio,
-                true,
-                list_cols,
-                palette,
-                cx,
-            )
-            .into_any_element(),
-            LibraryTab::Local => render_local_tab(shell, list_cols, palette, cx).into_any_element(),
-        }),
-    )
+        // 2. Active Tab Body (Dual-Pane Independent Scroll for Playlists; Standard Scroll for other 6 tabs)
+        .child(if is_playlists_tab {
+            div()
+                .flex_1()
+                .min_h_0()
+                .w(px(content_width.max(320.0)))
+                .max_w_full()
+                .min_w_0()
+                .px(px(28.0))
+                .pt(px(14.0))
+                .pb(px(96.0))
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .child(render_playlists_tab(shell, content_width, palette, cx))
+                .into_any_element()
+        } else {
+            div()
+                .id("library-view-scroll")
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .w_full()
+                .overflow_y_scroll()
+                .track_scroll(&shell.library_scroll)
+                .on_scroll_wheel(cx.listener(|shell, _, _, cx| {
+                    shell.sync_back_to_top(ScrollTarget::Library, cx);
+                }))
+                .child(
+                    div()
+                        .w(px(content_width.max(320.0)))
+                        .max_w_full()
+                        .min_w_0()
+                        .px(px(32.0))
+                        .pt(px(20.0))
+                        .pb(px(120.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(24.0))
+                        .child(match active_tab {
+                            LibraryTab::History => {
+                                render_history_tab(shell, list_cols, palette, cx).into_any_element()
+                            }
+                            LibraryTab::Downloads => {
+                                render_downloads_tab(shell, palette, cx).into_any_element()
+                            }
+                            LibraryTab::Subscriptions => {
+                                render_subscriptions_tab(shell, list_cols, palette, cx)
+                                    .into_any_element()
+                            }
+                            LibraryTab::WatchLater => render_synced_media_tab(
+                                shell,
+                                &shell.watch_later_items,
+                                PlaybackMode::CinemaVideo,
+                                false,
+                                list_cols,
+                                palette,
+                                cx,
+                            )
+                            .into_any_element(),
+                            LibraryTab::LikedMusic => render_synced_media_tab(
+                                shell,
+                                &shell.liked_music_items,
+                                PlaybackMode::AudioStudio,
+                                true,
+                                list_cols,
+                                palette,
+                                cx,
+                            )
+                            .into_any_element(),
+                            LibraryTab::Local => {
+                                render_local_tab(shell, list_cols, palette, cx).into_any_element()
+                            }
+                            LibraryTab::Playlists => div().into_any_element(),
+                        }),
+                )
+                .into_any_element()
+        })
+        // 3. Floating Frosted-Glass Back-to-Top (`↑`) Pill for the 6 scrollable Library tabs
+        .when(show_library_back_to_top, |c| {
+            c.child(render_back_to_top_pill(
+                "library-back-to-top",
+                112.0,
+                24.0,
+                s.back_to_top,
+                pal,
+                shell.atmosphere_t,
+                shell.glass_t,
+                cx.listener(|shell, _, _, cx| {
+                    shell.scroll_to_top(ScrollTarget::Library, cx);
+                }),
+            ))
+        })
 }
 
 fn render_history_tab(
@@ -796,6 +916,7 @@ fn render_downloads_tab(
 
 fn render_playlists_tab(
     shell: &ZefluxAppShell,
+    content_width: f32,
     palette: &ZefluxPalette,
     cx: &mut Context<ZefluxAppShell>,
 ) -> impl IntoElement {
@@ -804,6 +925,7 @@ fn render_playlists_tab(
     let s = shell.strings();
     let pal_copy = *palette;
     let signed_in_sync = shell.active_account.is_some() && !shell.incognito_mode;
+    let import_bar_open = shell.playlist_import_bar_open;
     let import_active = shell.playlist_import_input_active;
     let import_busy = shell.playlist_import_busy;
     let resync_busy = shell.playlist_resync_busy;
@@ -824,190 +946,109 @@ fn render_playlists_tab(
         .collect();
 
     div()
+        .flex_1()
+        .min_h_0()
         .w_full()
+        .min_w_0()
         .flex()
         .flex_col()
-        .gap(px(16.0))
-        // Top Toolbar: YouTube Playlist URL Import Bar + Paste URL + New Playlist + Refresh YouTube
+        .gap(px(12.0))
+        .overflow_hidden()
+        // 1. Pinned Compact Playlists Toolbar (+ Import YouTube toggle · + New Playlist · [↻])
         .child(
             div()
                 .w_full()
+                .min_w_0()
+                .flex_none()
                 .flex()
                 .flex_col()
-                .gap(px(10.0))
+                .gap(px(8.0))
                 .child(
                     div()
                         .w_full()
+                        .min_w_0()
                         .flex()
                         .flex_row()
                         .flex_wrap()
                         .items_center()
                         .gap(px(8.0))
-                        // Import from YouTube URL Input (Vietnamese IME + Enter submit)
+                        // Collapsible + Import YouTube toggle pill
                         .child(
                             div()
-                                .id("lib-import-pl-input")
-                                .track_focus(&shell.inline_input_focus)
-                                .flex_1()
-                                .min_w(px(240.0))
-                                .h(px(36.0))
-                                .px(px(12.0))
+                                .id("lib-toggle-import-pl")
+                                .flex_none()
+                                .h(px(32.0))
+                                .px(px(13.0))
                                 .rounded_full()
-                                .bg(palette.panel)
                                 .border_1()
-                                .border_color(if import_active {
-                                    palette.text_primary
+                                .border_color(if import_bar_open {
+                                    palette.cta_fill
                                 } else {
                                     palette.border_hairline
                                 })
-                                .relative()
+                                .bg(if import_bar_open {
+                                    palette.cta_fill
+                                } else {
+                                    palette.panel
+                                })
+                                .text_color(if import_bar_open {
+                                    palette.cta_text
+                                } else {
+                                    palette.text_primary
+                                })
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
                                 .flex()
                                 .flex_row()
                                 .items_center()
-                                .gap(px(8.0))
-                                .cursor_text()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|shell, _, window, cx| {
-                                        shell.focus_playlist_import_input(window, cx);
-                                        cx.stop_propagation();
-                                    }),
-                                )
-                                .when(import_active, |field| {
-                                    field.child(
-                                        div().absolute().inset_0().child(
-                                            canvas(
-                                                |_, _, _| {},
-                                                move |bounds, _, window, cx| {
-                                                    window.handle_input(
-                                                        &focus_imp,
-                                                        ElementInputHandler::new(
-                                                            bounds,
-                                                            entity_imp.clone(),
-                                                        ),
-                                                        cx,
-                                                    );
-                                                },
-                                            )
-                                            .size_full(),
-                                        ),
-                                    )
+                                .gap(px(6.0))
+                                .whitespace_nowrap()
+                                .cursor_pointer()
+                                .hover(|st| {
+                                    if import_bar_open {
+                                        st
+                                    } else {
+                                        st.bg(palette.plate)
+                                    }
                                 })
+                                .on_click(cx.listener(|shell, _, window, cx| {
+                                    shell.toggle_playlist_import_bar(window, cx);
+                                }))
                                 .child(render_icon(
                                     IconKind::Link,
-                                    px(13.0),
-                                    palette.text_tertiary,
+                                    px(12.0),
+                                    if import_bar_open {
+                                        palette.cta_text
+                                    } else {
+                                        palette.text_secondary
+                                    },
                                 ))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .overflow_hidden()
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .child(
-                                            div()
-                                                .whitespace_nowrap()
-                                                .text_size(px(12.5))
-                                                .text_color(
-                                                    if shell.playlist_import_url_input.is_empty() {
-                                                        palette.text_muted
-                                                    } else {
-                                                        palette.text_primary
-                                                    },
-                                                )
-                                                .child(
-                                                    if shell.playlist_import_url_input.is_empty() {
-                                                        s.import_playlist_placeholder.to_string()
-                                                    } else {
-                                                        shell.playlist_import_url_input.clone()
-                                                    },
-                                                ),
-                                        )
-                                        .when(import_active, |r| {
-                                            r.child(
-                                                div()
-                                                    .w(px(1.5))
-                                                    .h(px(14.0))
-                                                    .ml(px(1.0))
-                                                    .flex_none()
-                                                    .bg(palette.text_primary)
-                                                    .opacity(caret_alpha),
-                                            )
-                                        }),
-                                ),
-                        )
-                        // 1-Click Paste URL & Import shortcut
-                        .child(
-                            div()
-                                .id("lib-import-pl-paste")
-                                .h(px(36.0))
-                                .px(px(12.0))
-                                .rounded_full()
-                                .border_1()
-                                .border_color(palette.border_strong)
-                                .text_size(px(12.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(palette.text_primary)
-                                .flex()
-                                .items_center()
-                                .whitespace_nowrap()
-                                .when(!import_busy, |b| {
-                                    b.cursor_pointer()
-                                        .hover(|st| st.bg(palette.plate))
-                                        .on_click(cx.listener(|shell, _, window, cx| {
-                                            shell.paste_and_import_youtube_playlist(window, cx);
-                                        }))
-                                })
-                                .child(s.paste_url),
-                        )
-                        // Import submit pill
-                        .child(
-                            div()
-                                .id("lib-import-pl-submit")
-                                .h(px(36.0))
-                                .px(px(15.0))
-                                .rounded_full()
-                                .bg(if import_busy {
-                                    palette.plate
-                                } else {
-                                    palette.cta_fill
-                                })
-                                .text_color(if import_busy {
-                                    palette.text_muted
-                                } else {
-                                    palette.cta_text
-                                })
-                                .text_size(px(12.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .flex()
-                                .items_center()
-                                .whitespace_nowrap()
-                                .when(!import_busy, |b| {
-                                    b.cursor_pointer().on_click(cx.listener(
-                                        |shell, _, window, cx| {
-                                            shell.import_youtube_playlist_from_input(window, cx);
-                                        },
-                                    ))
-                                })
-                                .child(if import_busy {
-                                    s.importing
-                                } else {
-                                    s.import_btn
-                                }),
+                                .child(s.import_youtube),
                         )
                         // Create Local Playlist toggle button
                         .child(
                             div()
                                 .id("lib-new-playlist")
-                                .h(px(36.0))
-                                .px(px(14.0))
+                                .flex_none()
+                                .h(px(32.0))
+                                .px(px(13.0))
                                 .rounded_full()
                                 .border_1()
-                                .border_color(palette.border_hairline)
-                                .bg(palette.panel)
-                                .text_color(palette.text_primary)
+                                .border_color(if shell.new_playlist_input_open {
+                                    palette.cta_fill
+                                } else {
+                                    palette.border_hairline
+                                })
+                                .bg(if shell.new_playlist_input_open {
+                                    palette.cta_fill
+                                } else {
+                                    palette.panel
+                                })
+                                .text_color(if shell.new_playlist_input_open {
+                                    palette.cta_text
+                                } else {
+                                    palette.text_primary
+                                })
                                 .text_size(px(12.0))
                                 .font_weight(FontWeight::MEDIUM)
                                 .flex()
@@ -1016,14 +1057,24 @@ fn render_playlists_tab(
                                 .gap(px(5.0))
                                 .whitespace_nowrap()
                                 .cursor_pointer()
-                                .hover(|st| st.bg(palette.plate))
+                                .hover(|st| {
+                                    if shell.new_playlist_input_open {
+                                        st
+                                    } else {
+                                        st.bg(palette.plate)
+                                    }
+                                })
                                 .on_click(cx.listener(|shell, _, window, cx| {
                                     shell.open_new_playlist_input(window, cx);
                                 }))
                                 .child(render_icon(
                                     IconKind::Plus,
                                     px(12.0),
-                                    palette.text_secondary,
+                                    if shell.new_playlist_input_open {
+                                        palette.cta_text
+                                    } else {
+                                        palette.text_secondary
+                                    },
                                 ))
                                 .child(s.new_playlist),
                         )
@@ -1032,8 +1083,9 @@ fn render_playlists_tab(
                             row.child(
                                 div()
                                     .id("lib-refresh-yt-playlists")
-                                    .w(px(36.0))
-                                    .h(px(36.0))
+                                    .flex_none()
+                                    .w(px(32.0))
+                                    .h(px(32.0))
                                     .rounded_full()
                                     .border_1()
                                     .border_color(palette.border_hairline)
@@ -1051,12 +1103,215 @@ fn render_playlists_tab(
                                     }))
                                     .child(render_icon(
                                         IconKind::Refresh,
-                                        px(13.5),
+                                        px(13.0),
                                         palette.text_secondary,
                                     )),
                             )
                         }),
                 )
+                // Collapsible YouTube Playlist URL Import Bar (auto-focused on open, closes on Esc / Import)
+                .when(import_bar_open, |col| {
+                    col.child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .id("lib-import-pl-input")
+                                    .track_focus(&shell.inline_input_focus)
+                                    .flex_1()
+                                    .min_w(px(180.0))
+                                    .overflow_hidden()
+                                    .h(px(34.0))
+                                    .px(px(12.0))
+                                    .rounded_full()
+                                    .bg(palette.panel)
+                                    .border_1()
+                                    .border_color(if import_active {
+                                        palette.text_primary
+                                    } else {
+                                        palette.border_hairline
+                                    })
+                                    .relative()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .cursor_text()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|shell, _, window, cx| {
+                                            shell.focus_playlist_import_input(window, cx);
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .when(import_active, |field| {
+                                        field.child(
+                                            div().absolute().inset_0().child(
+                                                canvas(
+                                                    |_, _, _| {},
+                                                    move |bounds, _, window, cx| {
+                                                        window.handle_input(
+                                                            &focus_imp,
+                                                            ElementInputHandler::new(
+                                                                bounds,
+                                                                entity_imp.clone(),
+                                                            ),
+                                                            cx,
+                                                        );
+                                                    },
+                                                )
+                                                .size_full(),
+                                            ),
+                                        )
+                                    })
+                                    .child(render_icon(
+                                        IconKind::Link,
+                                        px(13.0),
+                                        palette.text_tertiary,
+                                    ))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .whitespace_nowrap()
+                                                    .text_size(px(12.5))
+                                                    .text_color(
+                                                        if shell
+                                                            .playlist_import_url_input
+                                                            .is_empty()
+                                                        {
+                                                            palette.text_muted
+                                                        } else {
+                                                            palette.text_primary
+                                                        },
+                                                    )
+                                                    .child(
+                                                        if shell
+                                                            .playlist_import_url_input
+                                                            .is_empty()
+                                                        {
+                                                            s.import_playlist_placeholder
+                                                                .to_string()
+                                                        } else {
+                                                            shell.playlist_import_url_input.clone()
+                                                        },
+                                                    ),
+                                            )
+                                            .when(import_active, |r| {
+                                                r.child(
+                                                    div()
+                                                        .w(px(1.5))
+                                                        .h(px(14.0))
+                                                        .ml(px(1.0))
+                                                        .flex_none()
+                                                        .bg(palette.text_primary)
+                                                        .opacity(caret_alpha),
+                                                )
+                                            }),
+                                    ),
+                            )
+                            // 1-Click Paste URL & Import shortcut
+                            .child(
+                                div()
+                                    .id("lib-import-pl-paste")
+                                    .flex_none()
+                                    .h(px(34.0))
+                                    .px(px(12.0))
+                                    .rounded_full()
+                                    .border_1()
+                                    .border_color(palette.border_strong)
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(palette.text_primary)
+                                    .flex()
+                                    .items_center()
+                                    .whitespace_nowrap()
+                                    .when(!import_busy, |b| {
+                                        b.cursor_pointer()
+                                            .hover(|st| st.bg(palette.plate))
+                                            .on_click(cx.listener(|shell, _, window, cx| {
+                                                shell.paste_and_import_youtube_playlist(window, cx);
+                                            }))
+                                    })
+                                    .child(s.paste_url),
+                            )
+                            // Import submit pill
+                            .child(
+                                div()
+                                    .id("lib-import-pl-submit")
+                                    .flex_none()
+                                    .h(px(34.0))
+                                    .px(px(15.0))
+                                    .rounded_full()
+                                    .bg(if import_busy {
+                                        palette.plate
+                                    } else {
+                                        palette.cta_fill
+                                    })
+                                    .text_color(if import_busy {
+                                        palette.text_muted
+                                    } else {
+                                        palette.cta_text
+                                    })
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .flex()
+                                    .items_center()
+                                    .whitespace_nowrap()
+                                    .when(!import_busy, |b| {
+                                        b.cursor_pointer().on_click(cx.listener(
+                                            |shell, _, window, cx| {
+                                                shell.import_youtube_playlist_from_input(
+                                                    window, cx,
+                                                );
+                                            },
+                                        ))
+                                    })
+                                    .child(if import_busy {
+                                        s.importing
+                                    } else {
+                                        s.import_btn
+                                    }),
+                            )
+                            // Compact close pill
+                            .child(
+                                div()
+                                    .id("lib-import-pl-close")
+                                    .flex_none()
+                                    .w(px(30.0))
+                                    .h(px(30.0))
+                                    .rounded_full()
+                                    .border_1()
+                                    .border_color(palette.border_hairline)
+                                    .text_size(px(13.0))
+                                    .text_color(palette.text_muted)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(|st| st.bg(palette.plate))
+                                    .tooltip(move |_, cx| {
+                                        zeflux_tooltip(s.tt_close, None, pal_copy, cx)
+                                    })
+                                    .on_click(cx.listener(|shell, _, window, cx| {
+                                        shell.toggle_playlist_import_bar(window, cx);
+                                    }))
+                                    .child("×"),
+                            ),
+                    )
+                })
                 // Optional inline New Local Playlist Name row
                 .when(shell.new_playlist_input_open, |col| {
                     let entity = cx.entity().clone();
@@ -1153,18 +1408,23 @@ fn render_playlists_tab(
                     )
                 }),
         )
-        // Two-Column Body: Left Sidebar (Local + YouTube Playlists) | Right Detail Panel
+        // 2. True Dual-Pane Split Body: Independent Left Playlist Sidebar | Independent Right Detail Panel
         .child(
             div()
+                .flex_1()
+                .min_h_0()
                 .w_full()
+                .min_w_0()
                 .flex()
                 .flex_row()
-                .items_start()
-                .gap(px(18.0))
-                // Left Sidebar (Section 1: Local Playlists | Section 2: YouTube Playlists)
+                .gap(px(16.0))
+                .overflow_hidden()
+                // Left Sidebar: Independent Scrollable Local + YouTube Playlists
                 .child(
                     div()
                         .w(px(236.0))
+                        .h_full()
+                        .min_h_0()
                         .min_w_0()
                         .flex_none()
                         .overflow_hidden()
@@ -1172,11 +1432,25 @@ fn render_playlists_tab(
                         .bg(palette.panel)
                         .border_1()
                         .border_color(palette.border_hairline)
-                        .p(px(10.0))
                         .flex()
                         .flex_col()
-                        .gap(px(6.0))
-                        // Section 1 Header: Local Playlists
+                        .child(
+                            div()
+                                .id("pl-sidebar-scroll")
+                                .size_full()
+                                .min_h_0()
+                                .overflow_y_scroll()
+                                .track_scroll(&shell.playlist_sidebar_scroll)
+                                .child(
+                                    div()
+                                        .w(px(234.0))
+                                        .max_w_full()
+                                        .min_w_0()
+                                        .p(px(10.0))
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(6.0))
+                                        // Section 1 Header: Local Playlists
                         .child(
                             div()
                                 .px(px(8.0))
@@ -1425,10 +1699,13 @@ fn render_playlists_tab(
                                     .collect::<Vec<_>>(),
                             )
                         }),
+                                ),
+                        ),
                 )
-                // Right Detail Panel (Remote Preview OR Local Playlist)
+                // Right Detail Panel (Pinned Header + Independent Scrollable Track List + Floating ↑ Pill)
                 .child(render_playlist_detail_panel(
                     shell,
+                    content_width,
                     &local_by_source,
                     resync_busy,
                     loading_more,
@@ -1440,6 +1717,7 @@ fn render_playlists_tab(
 
 fn render_playlist_detail_panel(
     shell: &ZefluxAppShell,
+    content_width: f32,
     local_by_source: &std::collections::HashMap<String, String>,
     resync_busy: bool,
     loading_more: bool,
@@ -1547,6 +1825,8 @@ fn render_playlist_detail_panel(
             return div()
                 .flex_1()
                 .min_w_0()
+                .h_full()
+                .min_h_0()
                 .p(px(28.0))
                 .rounded(px(20.0))
                 .bg(palette.panel)
@@ -1561,6 +1841,8 @@ fn render_playlist_detail_panel(
         return div()
             .flex_1()
             .min_w_0()
+            .h_full()
+            .min_h_0()
             .p(px(28.0))
             .rounded(px(20.0))
             .bg(palette.panel)
@@ -1578,10 +1860,15 @@ fn render_playlist_detail_panel(
     let tracks_shuffle = tracks.clone();
     let tracks_queue = tracks.clone();
     let tracks_dl = tracks.clone();
+    let right_pane_w = (content_width - 56.0 - 236.0 - 16.0 - 2.0).max(260.0);
+    let show_tracks_back_to_top = is_scrolled_past_top_threshold(&shell.playlist_tracks_scroll);
 
     div()
         .flex_1()
         .min_w_0()
+        .h_full()
+        .min_h_0()
+        .relative()
         .overflow_hidden()
         .rounded(px(20.0))
         .bg(palette.panel)
@@ -1589,29 +1876,32 @@ fn render_playlist_detail_panel(
         .border_color(palette.border_hairline)
         .flex()
         .flex_col()
-        // Unified Detail Panel Header (Cover + Title + Badge + Complete Action Bar)
+        // 1. Pinned Detail Panel Header (Cover + Title + Badge + Complete Action Bar)
         .child(
             div()
                 .w_full()
-                .p(px(18.0))
+                .min_w_0()
+                .flex_none()
+                .p(px(16.0))
                 .border_b_1()
                 .border_color(palette.border_hairline)
                 .flex()
                 .flex_col()
-                .gap(px(14.0))
+                .gap(px(12.0))
                 .child(
                     div()
                         .w_full()
+                        .min_w_0()
                         .flex()
                         .flex_row()
                         .items_center()
                         .gap(px(14.0))
                         .child(
                             div()
-                                .w(px(64.0))
-                                .h(px(64.0))
+                                .w(px(56.0))
+                                .h(px(56.0))
                                 .flex_none()
-                                .rounded(px(12.0))
+                                .rounded(px(11.0))
                                 .overflow_hidden()
                                 .bg(palette.plate)
                                 .border_1()
@@ -1683,6 +1973,7 @@ fn render_playlist_detail_panel(
                 .child(
                     div()
                         .w_full()
+                        .min_w_0()
                         .flex()
                         .flex_row()
                         .flex_wrap()
@@ -1906,7 +2197,28 @@ fn render_playlist_detail_panel(
                         }),
                 ),
         )
-        // Loading or Empty Body
+        // 2. Independent Scrollable Track List (Tracks + Bottom Load More)
+        .child(
+            div()
+                .id("pl-tracks-scroll")
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .min_w_0()
+                .overflow_y_scroll()
+                .track_scroll(&shell.playlist_tracks_scroll)
+                .on_scroll_wheel(cx.listener(|shell, _, _, cx| {
+                    shell.sync_back_to_top(ScrollTarget::PlaylistTracks, cx);
+                }))
+                .child(
+                    div()
+                        .w(px(right_pane_w))
+                        .max_w_full()
+                        .min_w_0()
+                        .pb(px(12.0))
+                        .flex()
+                        .flex_col()
+                        // Loading or Empty Body
         .when(is_loading && tracks.is_empty(), |col| {
             col.child(
                 div()
@@ -2116,6 +2428,23 @@ fn render_playlist_detail_panel(
                             }),
                     ),
             )
+        }),
+                ),
+        )
+        // 3. Floating Frosted-Glass Back-to-Top (`↑`) Pill inside the Track List Pane
+        .when(show_tracks_back_to_top, |c| {
+            c.child(render_back_to_top_pill(
+                "pl-tracks-back-to-top",
+                16.0,
+                16.0,
+                s.back_to_top,
+                pal_copy,
+                shell.atmosphere_t,
+                shell.glass_t,
+                cx.listener(|shell, _, _, cx| {
+                    shell.scroll_to_top(ScrollTarget::PlaylistTracks, cx);
+                }),
+            ))
         })
         .into_any_element()
 }

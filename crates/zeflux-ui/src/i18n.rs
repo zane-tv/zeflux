@@ -305,6 +305,26 @@ pub struct UiStrings {
     pub playlist_queued_downloads: &'static str,
     pub invalid_playlist_url: &'static str,
     pub select_playlist_hint: &'static str,
+
+    // Sticky Headers & Navigation Polish (#367)
+    pub back_to_top: &'static str,
+    pub import_youtube: &'static str,
+    pub back_btn: &'static str,
+
+    // Native Rust Engine & Optional yt-dlp Fallback (#374)
+    pub native_engine_title: &'static str,
+    pub native_engine_active: &'static str,
+    pub native_engine_hint: &'static str,
+    pub optional_ytdlp_label: &'static str,
+    pub ytdlp_not_installed: &'static str,
+    pub ytdlp_installed_managed: &'static str,
+    pub ytdlp_installed_system: &'static str,
+    pub ytdlp_install_btn: &'static str,
+    pub ytdlp_update_btn: &'static str,
+    pub ytdlp_installing: &'static str,
+    pub ytdlp_remove_btn: &'static str,
+    pub ytdlp_installed_notice: &'static str,
+    pub ytdlp_removed_notice: &'static str,
 }
 
 pub const EN: UiStrings = UiStrings {
@@ -600,6 +620,24 @@ pub const EN: UiStrings = UiStrings {
     playlist_queued_downloads: "Queued downloads",
     invalid_playlist_url: "Paste a valid YouTube playlist URL or ID.",
     select_playlist_hint: "Select a playlist or paste a YouTube playlist link above.",
+
+    back_to_top: "Back to top",
+    import_youtube: "Import YouTube",
+    back_btn: "Back",
+
+    native_engine_title: "Native Rust Engine",
+    native_engine_active: "Active",
+    native_engine_hint: "Playback, live HLS, and offline downloads run natively in Rust without bundled Python. Install optional yt-dlp only as a backup.",
+    optional_ytdlp_label: "Optional yt-dlp fallback",
+    ytdlp_not_installed: "Not installed",
+    ytdlp_installed_managed: "Installed (App-managed)",
+    ytdlp_installed_system: "Installed (System)",
+    ytdlp_install_btn: "Install yt-dlp",
+    ytdlp_update_btn: "Update yt-dlp",
+    ytdlp_installing: "Installing & verifying SHA-256…",
+    ytdlp_remove_btn: "Remove",
+    ytdlp_installed_notice: "Verified yt-dlp installed cleanly.",
+    ytdlp_removed_notice: "Removed app-managed yt-dlp.",
 };
 
 pub const VI: UiStrings = UiStrings {
@@ -895,6 +933,24 @@ pub const VI: UiStrings = UiStrings {
     playlist_queued_downloads: "Đã thêm vào hàng tải",
     invalid_playlist_url: "Hãy dán link hoặc ID playlist YouTube hợp lệ.",
     select_playlist_hint: "Chọn một playlist hoặc dán link playlist YouTube ở trên.",
+
+    back_to_top: "Lên đầu trang",
+    import_youtube: "Nhập YouTube",
+    back_btn: "Quay lại",
+
+    native_engine_title: "Động cơ Rust bản địa",
+    native_engine_active: "Đang hoạt động",
+    native_engine_hint: "Phát YouTube, livestream và tải xuống chạy trực tiếp bằng Rust không kèm Python. Chỉ cài thêm yt-dlp khi cần dự phòng.",
+    optional_ytdlp_label: "Dự phòng yt-dlp tùy chọn",
+    ytdlp_not_installed: "Chưa cài đặt",
+    ytdlp_installed_managed: "Đã cài (Trong app)",
+    ytdlp_installed_system: "Đã cài (Hệ thống)",
+    ytdlp_install_btn: "Cài đặt yt-dlp",
+    ytdlp_update_btn: "Cập nhật yt-dlp",
+    ytdlp_installing: "Đang tải & xác thực SHA-256…",
+    ytdlp_remove_btn: "Gỡ bỏ",
+    ytdlp_installed_notice: "Đã cài đặt & xác thực SHA-256 cho yt-dlp.",
+    ytdlp_removed_notice: "Đã gỡ bỏ yt-dlp trong app.",
 };
 
 #[inline]

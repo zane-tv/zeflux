@@ -8,6 +8,7 @@ use reqwest::header::HeaderMap;
 use reqwest::Client;
 use serde_json::{json, Value};
 use std::collections::HashSet;
+use std::path::Path;
 use std::time::Duration;
 use tracing::debug;
 use url::Url;
@@ -23,6 +24,15 @@ const YT_MUSIC_BROWSE_URL: &str = "https://music.youtube.com/youtubei/v1/browse?
 const ANDROID_VR_CLIENT_NAME_ID: &str = "28";
 const ANDROID_VR_CLIENT_VERSION: &str = "1.61.48";
 const ANDROID_VR_USER_AGENT: &str = "com.google.android.apps.youtube.vr.oculus/1.61.48 (Linux; U; Android 12; en_US; Quest 3; Build/SQ3A.220605.009.A1) gzip";
+
+const IOS_CLIENT_NAME_ID: &str = "5";
+const IOS_CLIENT_VERSION: &str = "20.10.4";
+const IOS_USER_AGENT: &str =
+    "com.google.ios.youtube/20.10.4 (iPhone17,1; U; CPU iOS 18_3 like Mac OS X; en_US)";
+
+const TV_EMBED_CLIENT_NAME_ID: &str = "85";
+const TV_EMBED_CLIENT_VERSION: &str = "2.0";
+
 const INNERTUBE_PLAYER_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Paginated InnerTube result batch returned by Watch, Listen, and Search infinite scroll.
@@ -225,8 +235,9 @@ pub fn extract_playlist_id(input: &str) -> Option<String> {
     }
 
     // Bare playlist ID (`PL...`, `OLAK5uy_...`, `RDCLAK...`, `UU...`, `LL`, `WL`, `LM`, etc.)
+    let has_vl = trimmed.starts_with("VL");
     let bare = trimmed.strip_prefix("VL").unwrap_or(trimmed);
-    if !is_valid_playlist_id(bare) {
+    if !is_valid_playlist_id(bare) || bare.starts_with("UC") || bare.starts_with("FE") {
         return None;
     }
     let known_prefix = bare.starts_with("PL")
@@ -236,9 +247,12 @@ pub fn extract_playlist_id(input: &str) -> Option<String> {
         || bare.starts_with("UU")
         || bare.starts_with("FL")
         || bare.starts_with("LP")
-        || bare.starts_with("EL");
-    let known_special = matches!(bare, "LL" | "WL" | "LM");
-    if known_prefix || known_special {
+        || bare.starts_with("EL")
+        || bare.starts_with("PU")
+        || bare.starts_with("TL")
+        || bare.starts_with("CL");
+    let known_special = matches!(bare, "LL" | "WL" | "LM" | "SE");
+    if has_vl || known_prefix || known_special {
         Some(bare.to_string())
     } else {
         None
@@ -372,8 +386,16 @@ pub fn parse_youtube_url(input: &str) -> Option<ParsedYouTubeUrl> {
     })
 }
 
-/// Direct YouTube & YouTube Music InnerTube HTTP client (`WEB` and `WEB_REMIX` contexts)
-/// with graceful `yt-dlp` fallback.
+struct PlayerClientSpec<'a> {
+    label: &'a str,
+    context: Value,
+    user_agent: Option<&'a str>,
+    client_name_id: Option<&'a str>,
+    client_version: Option<&'a str>,
+}
+
+/// Direct YouTube & YouTube Music InnerTube HTTP client (`WEB`, `WEB_REMIX`, `ANDROID_VR`, `IOS`)
+/// with optional `yt-dlp` fallback.
 #[derive(Clone, Debug)]
 pub struct InnerTubeClient {
     http: Client,
@@ -414,13 +436,114 @@ impl InnerTubeClient {
         })
     }
 
-    /// Native Rust fast-path stream resolver using InnerTube `ANDROID_VR` `/youtubei/v1/player`
-    /// (`~300–500 ms` vs `yt-dlp` subprocess startup). Rejects non-`OK` playability statuses and
-    /// ciphered/empty stream sets so private, age-gated, or live HLS videos fall back cleanly to `yt-dlp`.
+    fn ios_context() -> Value {
+        json!({
+            "client": {
+                "clientName": "IOS",
+                "clientVersion": IOS_CLIENT_VERSION,
+                "deviceMake": "Apple",
+                "deviceModel": "iPhone17,1",
+                "osName": "iPhone",
+                "osVersion": "18.3.0.22D63",
+                "hl": "en",
+                "gl": "US"
+            }
+        })
+    }
+
+    fn tv_embedded_context() -> Value {
+        json!({
+            "client": {
+                "clientName": "TVHTML5_SIMPLY_EMBEDDED_PLAYER",
+                "clientVersion": TV_EMBED_CLIENT_VERSION,
+                "hl": "en",
+                "gl": "US"
+            },
+            "thirdParty": {
+                "embedUrl": "https://www.youtube.com/"
+            }
+        })
+    }
+
+    async fn fetch_player_with_client(
+        &self,
+        video_id: &str,
+        max_video_height: Option<u32>,
+        spec: PlayerClientSpec<'_>,
+        auth_headers: Option<&HeaderMap>,
+    ) -> Result<ResolvedMedia> {
+        let body = json!({
+            "context": spec.context,
+            "videoId": video_id,
+            "contentCheckOk": true,
+            "racyCheckOk": true
+        });
+
+        let mut req = self
+            .http
+            .post(YT_PLAYER_URL)
+            .timeout(INNERTUBE_PLAYER_TIMEOUT);
+        if let Some(ua) = spec.user_agent {
+            req = req.header(reqwest::header::USER_AGENT, ua);
+        }
+        if let Some(cid) = spec.client_name_id {
+            req = req.header("X-YouTube-Client-Name", cid);
+        }
+        if let Some(cver) = spec.client_version {
+            req = req.header("X-YouTube-Client-Version", cver);
+        }
+        if let Some(headers) = auth_headers {
+            if !headers.is_empty() {
+                req = req
+                    .header("Origin", "https://www.youtube.com")
+                    .header("Referer", format!("https://www.youtube.com/watch?v={video_id}"))
+                    .headers(headers.clone());
+            }
+        }
+
+        let resp = req
+            .json(&body)
+            .send()
+            .await
+            .with_context(|| format!("InnerTube {} /player request failed", spec.label))?;
+
+        if !resp.status().is_success() {
+            return Err(anyhow!(
+                "InnerTube {} /player returned HTTP {}",
+                spec.label,
+                resp.status()
+            ));
+        }
+
+        let val: Value = read_bounded_json(resp, MAX_RESPONSE_BYTES)
+            .await
+            .with_context(|| format!("InnerTube {} /player JSON decode failed", spec.label))?;
+        parse_innertube_player_json(&val, video_id, max_video_height)
+    }
+
+    /// Native Rust fast-path stream resolver using the pure-Rust multi-client InnerTube cascade
+    /// (`ANDROID_VR` -> `IOS` incl. live `hlsManifestUrl`, unauthenticated).
     pub async fn resolve_stream_innertube_fast(
         &self,
         video_id_or_url: &str,
         max_video_height: Option<u32>,
+    ) -> Result<ResolvedMedia> {
+        self.resolve_stream_innertube_cascade(video_id_or_url, max_video_height, &HeaderMap::new())
+            .await
+    }
+
+    /// Resilient pure-Rust multi-client InnerTube `/youtubei/v1/player` cascade:
+    /// 1. `ANDROID_VR` (`1.61.48`, Quest 3 Android 12) — fastest (~370 ms), direct Opus + 1080p/4K H.264/HEVC.
+    /// 2. `IOS` (`20.10.4`, iPhone 16 Pro iOS 18.3) — fallback for videos missing formats on `ANDROID_VR`
+    ///    and live streams (`streamingData.hlsManifestUrl`).
+    /// 3. Authenticated InnerTube `/player` (`ANDROID_VR` -> `TVHTML5_SIMPLY_EMBEDDED_PLAYER` -> `WEB`
+    ///    with signed-in cookies & `SAPISIDHASH` when `!auth_headers.is_empty()`) — handles private,
+    ///    members-only, age-restricted, and YouTube Premium streams without Python.
+    pub async fn resolve_stream_innertube_cascade(
+        &self,
+        video_id_or_url: &str,
+        max_video_height: Option<u32>,
+        auth_headers: &HeaderMap,
     ) -> Result<ResolvedMedia> {
         let trimmed = video_id_or_url.trim();
         let video_id = parse_youtube_url(trimmed)
@@ -432,36 +555,97 @@ impl InnerTubeClient {
             ));
         }
 
-        let body = json!({
-            "context": Self::android_vr_context(),
-            "videoId": video_id,
-            "contentCheckOk": true,
-            "racyCheckOk": true
-        });
-
-        let resp = self
-            .http
-            .post(YT_PLAYER_URL)
-            .timeout(INNERTUBE_PLAYER_TIMEOUT)
-            .header(reqwest::header::USER_AGENT, ANDROID_VR_USER_AGENT)
-            .header("X-YouTube-Client-Name", ANDROID_VR_CLIENT_NAME_ID)
-            .header("X-YouTube-Client-Version", ANDROID_VR_CLIENT_VERSION)
-            .json(&body)
-            .send()
+        // Tier 1: ANDROID_VR (anonymous — fastest, direct un-ciphered formats)
+        match self
+            .fetch_player_with_client(
+                &video_id,
+                max_video_height,
+                PlayerClientSpec {
+                    label: "ANDROID_VR",
+                    context: Self::android_vr_context(),
+                    user_agent: Some(ANDROID_VR_USER_AGENT),
+                    client_name_id: Some(ANDROID_VR_CLIENT_NAME_ID),
+                    client_version: Some(ANDROID_VR_CLIENT_VERSION),
+                },
+                None,
+            )
             .await
-            .context("InnerTube ANDROID_VR /player request failed")?;
-
-        if !resp.status().is_success() {
-            return Err(anyhow!(
-                "InnerTube ANDROID_VR /player returned HTTP {}",
-                resp.status()
-            ));
+        {
+            Ok(resolved) => return Ok(resolved),
+            Err(err) => {
+                debug!("InnerTube ANDROID_VR /player failed for '{video_id}': {err}");
+            }
         }
 
-        let val: Value = read_bounded_json(resp, MAX_RESPONSE_BYTES)
+        // Tier 2: IOS (anonymous — handles missing VR formats + live HLS manifests)
+        let mut last_err = match self
+            .fetch_player_with_client(
+                &video_id,
+                max_video_height,
+                PlayerClientSpec {
+                    label: "IOS",
+                    context: Self::ios_context(),
+                    user_agent: Some(IOS_USER_AGENT),
+                    client_name_id: Some(IOS_CLIENT_NAME_ID),
+                    client_version: Some(IOS_CLIENT_VERSION),
+                },
+                None,
+            )
             .await
-            .context("InnerTube ANDROID_VR /player JSON decode failed")?;
-        parse_innertube_player_json(&val, &video_id, max_video_height)
+        {
+            Ok(resolved) => return Ok(resolved),
+            Err(err) => {
+                debug!("InnerTube IOS /player failed for '{video_id}': {err}");
+                err
+            }
+        };
+
+        // Tier 3: Authenticated pure-Rust clients (private, age-restricted, members-only, Premium)
+        if !auth_headers.is_empty() {
+            let auth_attempts = [
+                PlayerClientSpec {
+                    label: "ANDROID_VR(auth)",
+                    context: Self::android_vr_context(),
+                    user_agent: Some(ANDROID_VR_USER_AGENT),
+                    client_name_id: Some(ANDROID_VR_CLIENT_NAME_ID),
+                    client_version: Some(ANDROID_VR_CLIENT_VERSION),
+                },
+                PlayerClientSpec {
+                    label: "TV_EMBED(auth)",
+                    context: Self::tv_embedded_context(),
+                    user_agent: None,
+                    client_name_id: Some(TV_EMBED_CLIENT_NAME_ID),
+                    client_version: Some(TV_EMBED_CLIENT_VERSION),
+                },
+                PlayerClientSpec {
+                    label: "WEB(auth)",
+                    context: Self::web_context(),
+                    user_agent: None,
+                    client_name_id: None,
+                    client_version: None,
+                },
+            ];
+            for spec in auth_attempts {
+                let label = spec.label;
+                match self
+                    .fetch_player_with_client(
+                        &video_id,
+                        max_video_height,
+                        spec,
+                        Some(auth_headers),
+                    )
+                    .await
+                {
+                    Ok(resolved) => return Ok(resolved),
+                    Err(err) => {
+                        debug!("InnerTube {label} /player failed for '{video_id}': {err}");
+                        last_err = err;
+                    }
+                }
+            }
+        }
+
+        Err(last_err)
     }
 
     fn web_context() -> Value {
@@ -513,12 +697,20 @@ impl InnerTubeClient {
         match primary {
             Ok(items) if !items.is_empty() => Ok(items),
             Ok(_) => {
-                debug!("InnerTube search returned empty for '{trimmed}', falling back to yt-dlp");
-                self.ytdlp.search(trimmed, 12, music_only).await
+                if zeflux_core::is_managed_tool_available("yt-dlp") {
+                    debug!("InnerTube search returned empty for '{trimmed}', falling back to yt-dlp");
+                    self.ytdlp.search(trimmed, 12, music_only).await
+                } else {
+                    Ok(Vec::new())
+                }
             }
             Err(err) => {
-                debug!("InnerTube search failed ({err}), falling back to yt-dlp");
-                self.ytdlp.search(trimmed, 12, music_only).await
+                if zeflux_core::is_managed_tool_available("yt-dlp") {
+                    debug!("InnerTube search failed ({err}), falling back to yt-dlp");
+                    self.ytdlp.search(trimmed, 12, music_only).await
+                } else {
+                    Err(err)
+                }
             }
         }
     }
@@ -554,20 +746,28 @@ impl InnerTubeClient {
         match primary {
             Ok(feed) if !feed.items.is_empty() => Ok(feed),
             Ok(_) => {
-                debug!("InnerTube search returned empty for '{trimmed}', falling back to yt-dlp");
-                let items = self.ytdlp.search(trimmed, 12, music_only).await?;
-                Ok(PagedFeed {
-                    items,
-                    continuation: None,
-                })
+                if zeflux_core::is_managed_tool_available("yt-dlp") {
+                    debug!("InnerTube search returned empty for '{trimmed}', falling back to yt-dlp");
+                    let items = self.ytdlp.search(trimmed, 12, music_only).await?;
+                    Ok(PagedFeed {
+                        items,
+                        continuation: None,
+                    })
+                } else {
+                    Ok(PagedFeed::default())
+                }
             }
             Err(err) => {
-                debug!("InnerTube search failed ({err}), falling back to yt-dlp");
-                let items = self.ytdlp.search(trimmed, 12, music_only).await?;
-                Ok(PagedFeed {
-                    items,
-                    continuation: None,
-                })
+                if zeflux_core::is_managed_tool_available("yt-dlp") {
+                    debug!("InnerTube search failed ({err}), falling back to yt-dlp");
+                    let items = self.ytdlp.search(trimmed, 12, music_only).await?;
+                    Ok(PagedFeed {
+                        items,
+                        continuation: None,
+                    })
+                } else {
+                    Err(err)
+                }
             }
         }
     }
@@ -1119,8 +1319,8 @@ impl InnerTubeClient {
     }
 
     /// Fast InnerTube YouTube / YouTube Music playlist fetcher (`VL<playlist_id>` + continuation),
-    /// following up to 3 hops to fill `max_items` (e.g. `200` tracks in ~0.6s), with automatic
-    /// `yt-dlp` fallback if initial InnerTube browse yields 0 items.
+    /// trying `WEB` (`www.youtube.com`) then `WEB_REMIX` (`music.youtube.com`), honoring valid
+    /// empty playlists cleanly, and falling back to optional `yt-dlp` only if installed.
     pub async fn fetch_youtube_playlist_page_with_headers(
         &self,
         playlist_id_or_url: &str,
@@ -1128,6 +1328,27 @@ impl InnerTubeClient {
         max_items: usize,
         auth_headers: &HeaderMap,
     ) -> Result<ResolvedPlaylistPage> {
+        self.fetch_youtube_playlist_page_with_auth_and_cookies(
+            playlist_id_or_url,
+            continuation,
+            max_items,
+            auth_headers,
+            auth_headers,
+            None,
+        )
+        .await
+    }
+
+    /// Pure-Rust InnerTube playlist fetcher (`WEB` + `WEB_REMIX`) returning
+    /// `(page, has_valid_header, is_music_hint)` without spawning `yt-dlp`.
+    pub async fn fetch_youtube_playlist_innertube(
+        &self,
+        playlist_id_or_url: &str,
+        continuation: Option<&str>,
+        max_items: usize,
+        web_auth_headers: &HeaderMap,
+        music_auth_headers: &HeaderMap,
+    ) -> Result<(ResolvedPlaylistPage, bool, bool)> {
         let playlist_id = extract_playlist_id(playlist_id_or_url).ok_or_else(|| {
             anyhow!(
                 "Invalid YouTube playlist URL or ID. Paste a youtube.com/playlist?list=... link or playlist ID (PL...)."
@@ -1152,33 +1373,58 @@ impl InnerTubeClient {
             ..Default::default()
         };
         let mut seen = HashSet::new();
-        let mut next_cont = initial_cont.clone();
+        let mut has_valid_header = false;
         let empty_headers = HeaderMap::new();
-        let mut active_headers: &HeaderMap = auth_headers;
-        let mut tried_anon_fallback = false;
-        let mut hops_used = 0usize;
 
-        while hops_used < MAX_HOPS {
-            let val_res = match next_cont.as_deref() {
-                Some(tok) => {
-                    let body = json!({
-                        "context": Self::web_context(),
-                        "continuation": tok
-                    });
-                    self.post_web_browse_raw(&body, active_headers).await
-                }
-                None if hops_used == 0 => {
-                    let browse_id = format!("VL{playlist_id}");
-                    self.browse_web_innertube_raw_with_params(&browse_id, None, active_headers)
-                        .await
-                }
-                None => break,
-            };
+        // Route `ytm:` continuations directly to `WEB_REMIX` (`music.youtube.com/youtubei/v1/browse`).
+        let is_music_cont = initial_cont
+            .as_deref()
+            .is_some_and(|tok| tok.starts_with("ytm:"));
 
-            let Ok(val) = val_res else {
-                // Retry once without auth headers in case expired cookies caused failure on a public playlist.
+        if !is_music_cont {
+            let mut next_cont = initial_cont.clone();
+            let mut active_headers: &HeaderMap = web_auth_headers;
+            let mut tried_anon_fallback = false;
+            let mut hops_used = 0usize;
+
+            while hops_used < MAX_HOPS {
+                let val_res = match next_cont.as_deref() {
+                    Some(tok) => {
+                        let body = json!({
+                            "context": Self::web_context(),
+                            "continuation": tok
+                        });
+                        self.post_web_browse_raw(&body, active_headers).await
+                    }
+                    None if hops_used == 0 => {
+                        let browse_id = format!("VL{playlist_id}");
+                        self.browse_web_innertube_raw_with_params(&browse_id, None, active_headers)
+                            .await
+                    }
+                    None => break,
+                };
+
+                let Ok(val) = val_res else {
+                    if hops_used == 0
+                        && initial_cont.is_none()
+                        && !active_headers.is_empty()
+                        && !tried_anon_fallback
+                    {
+                        tried_anon_fallback = true;
+                        active_headers = &empty_headers;
+                        continue;
+                    }
+                    break;
+                };
+
+                let has_error_alert = has_playlist_error_alert(&val);
+                let parsed = parse_youtube_playlist_page_json(&playlist_id, &val, is_music_hint);
+                let parsed_valid_header = !has_error_alert && !parsed.title.is_empty();
+
                 if hops_used == 0
                     && initial_cont.is_none()
+                    && parsed.items.is_empty()
+                    && !parsed_valid_header
                     && !active_headers.is_empty()
                     && !tried_anon_fallback
                 {
@@ -1186,54 +1432,174 @@ impl InnerTubeClient {
                     active_headers = &empty_headers;
                     continue;
                 }
-                break;
-            };
 
-            let parsed = parse_youtube_playlist_page_json(&playlist_id, &val, is_music_hint);
-            if hops_used == 0
-                && initial_cont.is_none()
-                && parsed.items.is_empty()
-                && !active_headers.is_empty()
-                && !tried_anon_fallback
-            {
-                tried_anon_fallback = true;
-                active_headers = &empty_headers;
-                continue;
-            }
+                if parsed_valid_header {
+                    has_valid_header = true;
+                }
+                hops_used += 1;
+                let before = combined.items.len();
+                merge_playlist_page(&mut combined, parsed, &mut seen, cap);
+                next_cont = combined.continuation.clone();
 
-            hops_used += 1;
-            let before = combined.items.len();
-            merge_playlist_page(&mut combined, parsed, &mut seen, cap);
-            next_cont = combined.continuation.clone();
-
-            if combined.items.len() >= cap || next_cont.is_none() || combined.items.len() == before
-            {
-                break;
+                if combined.items.len() >= cap
+                    || next_cont.is_none()
+                    || combined.items.len() == before
+                {
+                    break;
+                }
             }
         }
 
-        // Fallback if initial InnerTube browse returned 0 items: fall back cleanly to `yt-dlp --flat-playlist`.
+        // Tier 2: Try `WEB_REMIX` (`music.youtube.com/youtubei/v1/browse`) for YouTube Music
+        // playlists, private YT Music mixes, or `ytm:` continuations!
+        if is_music_cont || (initial_cont.is_none() && combined.items.is_empty()) {
+            let mut next_cont = initial_cont
+                .as_deref()
+                .and_then(|t| t.strip_prefix("ytm:"))
+                .map(ToString::to_string);
+            let mut active_headers: &HeaderMap = music_auth_headers;
+            let mut tried_anon_fallback = false;
+            let mut hops_used = 0usize;
 
-        if initial_cont.is_none() && combined.items.is_empty() {
-            let canonical_url = format!("https://www.youtube.com/playlist?list={playlist_id}");
-            debug!(
-                "InnerTube VL{playlist_id} returned 0 items; falling back to yt-dlp resolve_playlist"
-            );
-            let fallback_items = self
-                .ytdlp
-                .resolve_playlist(&canonical_url, cap, is_music_hint)
-                .await?;
-            if combined.thumbnail_url.is_none() {
-                combined.thumbnail_url = fallback_items
-                    .first()
-                    .and_then(|i| i.thumbnail_url.clone());
+            while hops_used < MAX_HOPS {
+                let val_res = match next_cont.as_deref() {
+                    Some(tok) => {
+                        let body = json!({
+                            "context": Self::web_remix_context(),
+                            "continuation": tok
+                        });
+                        self.post_music_browse_raw(&body, active_headers).await
+                    }
+                    None if hops_used == 0 => {
+                        let body = json!({
+                            "context": Self::web_remix_context(),
+                            "browseId": format!("VL{playlist_id}")
+                        });
+                        self.post_music_browse_raw(&body, active_headers).await
+                    }
+                    None => break,
+                };
+
+                let Ok(val) = val_res else {
+                    if hops_used == 0
+                        && !is_music_cont
+                        && !active_headers.is_empty()
+                        && !tried_anon_fallback
+                    {
+                        tried_anon_fallback = true;
+                        active_headers = &empty_headers;
+                        continue;
+                    }
+                    break;
+                };
+
+                let has_error_alert = has_playlist_error_alert(&val);
+                let parsed = parse_youtube_playlist_page_json(&playlist_id, &val, true);
+                let parsed_valid_header = !has_error_alert && !parsed.title.is_empty();
+
+                if hops_used == 0
+                    && !is_music_cont
+                    && parsed.items.is_empty()
+                    && !parsed_valid_header
+                    && !active_headers.is_empty()
+                    && !tried_anon_fallback
+                {
+                    tried_anon_fallback = true;
+                    active_headers = &empty_headers;
+                    continue;
+                }
+
+                if parsed_valid_header {
+                    has_valid_header = true;
+                }
+                hops_used += 1;
+                let before = combined.items.len();
+                let raw_next = parsed.continuation.clone();
+                merge_playlist_page(&mut combined, parsed, &mut seen, cap);
+                combined.continuation = raw_next.as_ref().map(|tok| format!("ytm:{tok}"));
+                next_cont = raw_next;
+
+                if combined.items.len() >= cap
+                    || next_cont.is_none()
+                    || combined.items.len() == before
+                {
+                    break;
+                }
             }
-            combined.items = fallback_items;
-            combined.continuation = None;
+        }
+
+        if combined.thumbnail_url.is_none() {
+            combined.thumbnail_url = combined.items.first().and_then(|i| i.thumbnail_url.clone());
+        }
+
+        Ok((combined, has_valid_header, is_music_hint))
+    }
+
+    /// Full playlist page fetcher combining `WEB` + `WEB_REMIX` InnerTube with valid-empty
+    /// playlist preservation and authenticated `--cookies` `yt-dlp` fallback (only if installed).
+    pub async fn fetch_youtube_playlist_page_with_auth_and_cookies(
+        &self,
+        playlist_id_or_url: &str,
+        continuation: Option<&str>,
+        max_items: usize,
+        web_auth_headers: &HeaderMap,
+        music_auth_headers: &HeaderMap,
+        cookies_path: Option<&Path>,
+    ) -> Result<ResolvedPlaylistPage> {
+        let initial_is_none = continuation
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_none();
+        let cap = max_items.clamp(1, 500);
+
+        let (mut combined, has_valid_header, is_music_hint) = self
+            .fetch_youtube_playlist_innertube(
+                playlist_id_or_url,
+                continuation,
+                cap,
+                web_auth_headers,
+                music_auth_headers,
+            )
+            .await?;
+
+        // Valid empty playlist (real playlist header with 0 items) returns Ok cleanly without error!
+        if initial_is_none && combined.items.is_empty() && !has_valid_header {
+            if zeflux_core::is_managed_tool_available("yt-dlp") {
+                let canonical_url = if is_music_hint {
+                    format!("https://music.youtube.com/playlist?list={}", combined.playlist_id)
+                } else {
+                    format!("https://www.youtube.com/playlist?list={}", combined.playlist_id)
+                };
+                debug!(
+                    "InnerTube WEB+WEB_REMIX VL{} returned 0 items with no header; falling back to yt-dlp (cookies={})",
+                    combined.playlist_id,
+                    cookies_path.is_some()
+                );
+                let fallback_items = self
+                    .ytdlp
+                    .resolve_playlist_with_cookies(
+                        &canonical_url,
+                        cap,
+                        is_music_hint,
+                        cookies_path,
+                    )
+                    .await?;
+                if combined.thumbnail_url.is_none() {
+                    combined.thumbnail_url = fallback_items
+                        .first()
+                        .and_then(|i| i.thumbnail_url.clone());
+                }
+                combined.items = fallback_items;
+                combined.continuation = None;
+            } else {
+                return Err(anyhow!(
+                    "This playlist is private, empty, or unavailable. If it's a private playlist, try refreshing your YouTube sign-in (or install optional yt-dlp in Settings)."
+                ));
+            }
         }
 
         if combined.title.is_empty() {
-            combined.title = format!("YouTube Playlist ({playlist_id})");
+            combined.title = format!("YouTube Playlist ({})", combined.playlist_id);
         }
         if combined.thumbnail_url.is_none() {
             combined.thumbnail_url = combined.items.first().and_then(|i| i.thumbnail_url.clone());
@@ -1262,6 +1628,32 @@ impl InnerTubeClient {
         read_bounded_json(resp, MAX_RESPONSE_BYTES)
             .await
             .context("InnerTube WEB browse JSON decode failed")
+    }
+
+    async fn post_music_browse_raw(
+        &self,
+        body: &Value,
+        auth_headers: &HeaderMap,
+    ) -> Result<Value> {
+        let resp = self
+            .http
+            .post(YT_MUSIC_BROWSE_URL)
+            .header("Origin", "https://music.youtube.com")
+            .header("Referer", "https://music.youtube.com/")
+            .headers(auth_headers.clone())
+            .json(body)
+            .send()
+            .await
+            .context("InnerTube WEB_REMIX browse request failed")?;
+        if !resp.status().is_success() {
+            return Err(anyhow!(
+                "InnerTube WEB_REMIX browse returned status {}",
+                resp.status()
+            ));
+        }
+        read_bounded_json(resp, MAX_RESPONSE_BYTES)
+            .await
+            .context("InnerTube WEB_REMIX browse JSON decode failed")
     }
 
     /// Fetch a live YouTube video Watch Home feed directly from InnerTube (with `yt-dlp` fallback).
@@ -1695,12 +2087,20 @@ impl InnerTubeClient {
             });
         }
 
-        debug!("InnerTube Listen feed returned empty, falling back to yt-dlp");
-        let items = self.ytdlp.search("official audio music", 16, true).await?;
-        Ok(PagedFeed {
-            items,
-            continuation: None,
-        })
+        if let Ok(disc) = self.fetch_listen_discovery_page(0, &HeaderMap::new()).await {
+            if !disc.items.is_empty() {
+                return Ok(disc);
+            }
+        }
+        if zeflux_core::is_managed_tool_available("yt-dlp") {
+            debug!("InnerTube Listen feed returned empty, falling back to yt-dlp");
+            let items = self.ytdlp.search("official audio music", 16, true).await?;
+            return Ok(PagedFeed {
+                items,
+                continuation: None,
+            });
+        }
+        Ok(PagedFeed::default())
     }
 
     async fn fetch_listen_discovery_page(
@@ -2200,6 +2600,10 @@ pub fn parse_youtube_playlist_page_json(
         .get("contents")
         .and_then(extract_continuation_token)
         .or_else(|| {
+            root.get("continuationContents")
+                .and_then(extract_continuation_token)
+        })
+        .or_else(|| {
             root.get("onResponseReceivedActions")
                 .and_then(extract_continuation_token)
         })
@@ -2213,6 +2617,28 @@ pub fn parse_youtube_playlist_page_json(
     }
 
     page
+}
+
+/// Detect YouTube playlist error banners (`alerts[].alertRenderer.type == "ERROR"`, e.g.
+/// `"The playlist does not exist."` or `"This playlist type is unviewable."`) so error pages
+/// are never confused with genuinely empty playlists.
+pub fn has_playlist_error_alert(root: &Value) -> bool {
+    let Some(alerts) = root.get("alerts").and_then(Value::as_array) else {
+        return false;
+    };
+    alerts.iter().any(|alert| {
+        for key in ["alertRenderer", "alertWithButtonRenderer"] {
+            if let Some(r) = alert.get(key) {
+                if r.get("type")
+                    .and_then(Value::as_str)
+                    .is_some_and(|t| t.eq_ignore_ascii_case("ERROR"))
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    })
 }
 
 fn merge_playlist_page(
@@ -2375,6 +2801,57 @@ fn extract_playlist_header_metadata(val: &Value, page: &mut ResolvedPlaylistPage
                 }
             }
 
+            for music_hdr_key in ["musicResponsiveHeaderRenderer", "musicDetailHeaderRenderer"] {
+                if let Some(mh) = map.get(music_hdr_key) {
+                    if page.title.is_empty() {
+                        if let Some(t) = mh.get("title").and_then(extract_text) {
+                            let clean = sanitize_display_text(&t);
+                            if !clean.is_empty() {
+                                page.title = clean;
+                            }
+                        }
+                    }
+                    if page.author.is_none() {
+                        if let Some(a) = mh
+                            .get("straplineTextOne")
+                            .or_else(|| mh.get("subtitle"))
+                            .and_then(extract_text)
+                        {
+                            let clean = sanitize_display_text(&a);
+                            let first = clean.split('•').next().unwrap_or(&clean).trim();
+                            if !first.is_empty()
+                                && !first.eq_ignore_ascii_case("playlist")
+                                && !first.eq_ignore_ascii_case("album")
+                            {
+                                page.author = Some(first.to_string());
+                            }
+                        }
+                    }
+                    if page.total_count_text.is_none() {
+                        if let Some(sub2) = mh.get("secondSubtitle").and_then(extract_text) {
+                            let clean = sanitize_display_text(&sub2);
+                            let first = clean.split('•').next().unwrap_or(&clean).trim();
+                            if first.chars().any(|c| c.is_ascii_digit()) {
+                                page.total_count_text = Some(first.to_string());
+                            }
+                        }
+                    }
+                    if page.thumbnail_url.is_none() {
+                        let arr = mh
+                            .pointer("/thumbnail/musicThumbnailRenderer/thumbnail/thumbnails")
+                            .or_else(|| {
+                                mh.pointer(
+                                    "/thumbnail/croppedSquareThumbnailRenderer/thumbnail/thumbnails",
+                                )
+                            })
+                            .and_then(Value::as_array);
+                        if let Some(thumbs) = arr {
+                            page.thumbnail_url = extract_best_avatar_from_array(thumbs);
+                        }
+                    }
+                }
+            }
+
             for child in map.values() {
                 extract_playlist_header_metadata(child, page);
             }
@@ -2396,6 +2873,19 @@ fn collect_playlist_tracks(
 ) {
     match val {
         Value::Object(map) => {
+            // Skip unrelated recommendation carousels on WEB_REMIX playlist pages.
+            if map.contains_key("musicCarouselShelfRenderer") {
+                return;
+            }
+            if let Some(shelf) = map
+                .get("musicPlaylistShelfRenderer")
+                .or_else(|| map.get("musicPlaylistShelfContinuation"))
+            {
+                if let Some(contents) = shelf.get("contents") {
+                    collect_playlist_tracks(contents, true, out, seen);
+                }
+                return;
+            }
             if let Some(pvr) = map.get("playlistVideoRenderer") {
                 if let Some(mut item) = extract_playlist_video_renderer(pvr) {
                     if is_music_hint {
@@ -3169,7 +3659,8 @@ pub fn parse_view_count(text: &str) -> Option<u64> {
     }
 }
 
-/// Extract YouTube's signed `expire=<unix_ts>` query parameter from a resolved media stream URL.
+/// Extract YouTube's signed `expire=<unix_ts>` query parameter (or `/expire/<unix_ts>/`
+/// path segment on HLS manifest URLs) from a resolved media stream URL.
 pub fn extract_stream_url_expiry(url: &str) -> Option<u64> {
     if let Ok(parsed) = Url::parse(url) {
         if let Some(ts) = parsed
@@ -3178,12 +3669,30 @@ pub fn extract_stream_url_expiry(url: &str) -> Option<u64> {
         {
             return Some(ts);
         }
+        if let Some(mut segs) = parsed.path_segments() {
+            while let Some(seg) = segs.next() {
+                if seg == "expire" {
+                    if let Some(ts) = segs.next().and_then(|v| v.trim().parse::<u64>().ok()) {
+                        return Some(ts);
+                    }
+                }
+            }
+        }
     }
-    let query = url.split_once('?')?.1;
-    query.split('&').find_map(|pair| {
-        let (k, v) = pair.split_once('=')?;
-        (k == "expire").then(|| v.trim().parse::<u64>().ok()).flatten()
-    })
+    if let Some((_, query)) = url.split_once('?') {
+        if let Some(ts) = query.split('&').find_map(|pair| {
+            let (k, v) = pair.split_once('=')?;
+            (k == "expire").then(|| v.trim().parse::<u64>().ok()).flatten()
+        }) {
+            return Some(ts);
+        }
+    }
+    if let Some((_, after)) = url.split_once("/expire/") {
+        if let Some(ts) = after.split('/').next().and_then(|v| v.trim().parse::<u64>().ok()) {
+            return Some(ts);
+        }
+    }
+    None
 }
 
 /// Return `true` when `url` is either un-expiring (no `expire=` param) or still has more than
@@ -3635,38 +4144,6 @@ pub fn parse_innertube_player_json(
         return Err(anyhow!("InnerTube /player JSON missing valid videoId"));
     };
 
-    let mut candidates: Vec<InnerTubeStreamCandidate> = Vec::new();
-    for ptr in ["/streamingData/adaptiveFormats", "/streamingData/formats"] {
-        if let Some(arr) = raw.pointer(ptr).and_then(Value::as_array) {
-            for entry in arr {
-                if let Some(cand) = parse_innertube_format_candidate(entry) {
-                    candidates.push(cand);
-                }
-            }
-        }
-    }
-
-    let audio_stream = select_best_innertube_audio(&candidates);
-    let video_stream = select_best_innertube_video(&candidates, max_video_height);
-    if audio_stream.is_none() && video_stream.is_none() {
-        return Err(anyhow!(
-            "InnerTube /player returned no direct un-ciphered playable streams for '{video_id}'"
-        ));
-    }
-
-    let mut available_qualities: Vec<u32> = candidates
-        .iter()
-        .filter(|c| c.vcodec.is_some())
-        .filter_map(|c| c.height.filter(|&h| (144..=4320).contains(&h)))
-        .collect();
-    available_qualities.sort_unstable();
-    available_qualities.dedup();
-    if available_qualities.is_empty() {
-        if let Some(h) = video_stream.as_ref().and_then(|v| v.height).filter(|&h| h >= 144) {
-            available_qualities.push(h);
-        }
-    }
-
     let title = sanitize_display_text(
         vd.and_then(|v| v.get("title"))
             .and_then(Value::as_str)
@@ -3703,6 +4180,71 @@ pub fn parse_innertube_player_json(
         .and_then(Value::as_str)
         .is_some_and(|c| c.eq_ignore_ascii_case("music"))
         || is_likely_music_video(&title, &channel);
+
+    let mut candidates: Vec<InnerTubeStreamCandidate> = Vec::new();
+    for ptr in ["/streamingData/adaptiveFormats", "/streamingData/formats"] {
+        if let Some(arr) = raw.pointer(ptr).and_then(Value::as_array) {
+            for entry in arr {
+                if let Some(cand) = parse_innertube_format_candidate(entry) {
+                    candidates.push(cand);
+                }
+            }
+        }
+    }
+
+    let hls_manifest_url = raw
+        .pointer("/streamingData/hlsManifestUrl")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|u| (u.starts_with("https://") || u.starts_with("http://")) && !is_tvhtml5_url(u))
+        .map(ToString::to_string);
+
+    let mut audio_stream = select_best_innertube_audio(&candidates);
+    let mut video_stream = select_best_innertube_video(&candidates, max_video_height);
+
+    // For live streams (or HLS-only IOS responses), route `hlsManifestUrl` directly to `ffmpeg`.
+    if let Some(hls_url) = hls_manifest_url {
+        if is_live || (audio_stream.is_none() && video_stream.is_none()) {
+            let hls_stream = StreamFormat {
+                url: hls_url,
+                itag: None,
+                container: "m3u8".to_string(),
+                codec: "hls".to_string(),
+                bitrate_kbps: None,
+                sample_rate_hz: None,
+                width: None,
+                height: None,
+                fps: None,
+                is_audio_only: false,
+                is_video_only: false,
+            };
+            if is_live || audio_stream.is_none() {
+                audio_stream = Some(hls_stream.clone());
+            }
+            if is_live || video_stream.is_none() {
+                video_stream = Some(hls_stream);
+            }
+        }
+    }
+
+    if audio_stream.is_none() && video_stream.is_none() {
+        return Err(anyhow!(
+            "InnerTube /player returned no direct un-ciphered playable streams for '{video_id}'"
+        ));
+    }
+
+    let mut available_qualities: Vec<u32> = candidates
+        .iter()
+        .filter(|c| c.vcodec.is_some())
+        .filter_map(|c| c.height.filter(|&h| (144..=4320).contains(&h)))
+        .collect();
+    available_qualities.sort_unstable();
+    available_qualities.dedup();
+    if available_qualities.is_empty() {
+        if let Some(h) = video_stream.as_ref().and_then(|v| v.height).filter(|&h| h >= 144) {
+            available_qualities.push(h);
+        }
+    }
 
     let thumb_candidates: Vec<(u32, u32, &str)> = vd
         .and_then(|v| v.pointer("/thumbnail/thumbnails"))
@@ -4812,5 +5354,128 @@ mod tests {
         assert!(!is_stream_url_fresh(u, 1_796_668_400, 300)); // 257s left <= 300s
         assert!(!is_stream_url_fresh(u, 1_796_668_657, 300)); // exact expiry
         assert!(is_stream_url_fresh("https://example.com/static.mp3", 1_796_668_657, 300));
+
+        // HLS manifest `/expire/<ts>/` path extraction & IOS live HLS parsing
+        let hls = "https://manifest.googlevideo.com/api/manifest/hls_variant/expire/1796673545/id/abc/file/index.m3u8";
+        assert_eq!(extract_stream_url_expiry(hls), Some(1_796_673_545));
+        let live_ios = json!({
+            "playabilityStatus": { "status": "OK" },
+            "videoDetails": {
+                "videoId": "liveVid0001",
+                "title": "Lofi 24/7 Live Radio",
+                "author": "Lofi Girl",
+                "lengthSeconds": "0",
+                "isLive": true,
+                "isLiveContent": true
+            },
+            "streamingData": {
+                "hlsManifestUrl": hls
+            }
+        });
+        let live_res = parse_innertube_player_json(&live_ios, "liveVid0001", Some(1080)).unwrap();
+        assert!(live_res.item.is_live);
+        assert_eq!(live_res.audio_stream.as_ref().unwrap().url, hls);
+        assert_eq!(live_res.audio_stream.as_ref().unwrap().container, "m3u8");
+        assert_eq!(live_res.video_stream.as_ref().unwrap().url, hls);
+    }
+
+    #[test]
+    fn parses_web_remix_music_playlist_shelf_and_handles_empty_vs_error_playlists() {
+        let ytm_pl = json!({
+            "header": {
+                "musicResponsiveHeaderRenderer": {
+                    "title": { "runs": [{ "text": "Midnight Acoustic Mix" }] },
+                    "straplineTextOne": { "runs": [{ "text": "My Library" }] },
+                    "secondSubtitle": { "runs": [{ "text": "18 songs • 1 hour" }] },
+                    "thumbnail": {
+                        "musicThumbnailRenderer": {
+                            "thumbnail": {
+                                "thumbnails": [{ "url": "https://lh3.googleusercontent.com/pl-cover", "width": 544, "height": 544 }]
+                            }
+                        }
+                    }
+                }
+            },
+            "contents": {
+                "twoColumnBrowseResultsRenderer": {
+                    "secondaryContents": {
+                        "sectionListRenderer": {
+                            "contents": [
+                                {
+                                    "musicPlaylistShelfRenderer": {
+                                        "contents": [{
+                                            "musicResponsiveListItemRenderer": {
+                                                "playlistItemData": { "videoId": "ytmSong0001" },
+                                                "flexColumns": [
+                                                    { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Nuvole Bianche" }] } } },
+                                                    { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Ludovico Einaudi" }] } } }
+                                                ],
+                                                "fixedColumns": [
+                                                    { "musicResponsiveListItemFixedColumnRenderer": { "text": { "runs": [{ "text": "5:57" }] } } }
+                                                ]
+                                            }
+                                        }],
+                                        "continuations": [{
+                                            "nextContinuationData": { "continuation": "ytm-next-tok" }
+                                        }]
+                                    }
+                                },
+                                {
+                                    "musicCarouselShelfRenderer": {
+                                        "contents": [{
+                                            "musicResponsiveListItemRenderer": {
+                                                "playlistItemData": { "videoId": "recIgnore01" },
+                                                "flexColumns": [
+                                                    { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Unrelated Suggestion" }] } } }
+                                                ]
+                                            }
+                                        }]
+                                    }
+                                }
+                            ]
+                        }
+                    }
+                }
+            }
+        });
+
+        let parsed = parse_youtube_playlist_page_json("PLytm123", &ytm_pl, true);
+        assert!(!has_playlist_error_alert(&ytm_pl));
+        assert_eq!(parsed.title, "Midnight Acoustic Mix");
+        assert_eq!(parsed.author.as_deref(), Some("My Library"));
+        assert_eq!(parsed.total_count_text.as_deref(), Some("18 songs"));
+        assert_eq!(parsed.items.len(), 1);
+        assert_eq!(parsed.items[0].id, "ytmSong0001");
+        assert_eq!(parsed.items[0].title, "Nuvole Bianche");
+        assert_eq!(parsed.items[0].duration_sec, 357.0);
+        assert!(parsed.items[0].is_music);
+        assert_eq!(parsed.continuation.as_deref(), Some("ytm-next-tok"));
+
+        // Valid empty playlist (real header, 0 items, no error alert) vs non-existent error alert
+        let empty_ok = json!({
+            "header": {
+                "pageHeaderRenderer": {
+                    "content": {
+                        "pageHeaderViewModel": {
+                            "title": { "dynamicTextViewModel": { "text": { "content": "Empty Saved Queue" } } }
+                        }
+                    }
+                }
+            }
+        });
+        assert!(!has_playlist_error_alert(&empty_ok));
+        let empty_parsed = parse_youtube_playlist_page_json("PLempty", &empty_ok, false);
+        assert_eq!(empty_parsed.title, "Empty Saved Queue");
+        assert!(empty_parsed.items.is_empty());
+
+        let err_pl = json!({
+            "alerts": [{
+                "alertRenderer": {
+                    "type": "ERROR",
+                    "text": { "simpleText": "The playlist does not exist." }
+                }
+            }]
+        });
+        assert!(has_playlist_error_alert(&err_pl));
     }
 }

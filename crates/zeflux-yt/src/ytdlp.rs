@@ -905,6 +905,80 @@ pub fn format_ytdlp_error(raw_stderr: &str) -> String {
     }
 }
 
+/// Convert raw `yt-dlp` playlist stderr (e.g. `ERROR: [youtube:tab] PL...: YouTube said: The playlist does not exist.`)
+/// into a clean, actionable user-facing message.
+pub fn format_playlist_ytdlp_error(raw_stderr: &str) -> String {
+    let lower = raw_stderr.to_ascii_lowercase();
+    if lower.contains("playlist does not exist")
+        || lower.contains("this playlist type is unviewable")
+        || lower.contains("playlist is private")
+        || lower.contains("private playlist")
+        || lower.contains("http error 404")
+        || lower.contains("sign in to view")
+    {
+        return "This playlist is private, empty, or unavailable. If it's a private playlist, try refreshing your YouTube sign-in.".to_string();
+    }
+    if lower.contains("timed out") {
+        return "Playlist loading timed out. Check your internet connection and try again."
+            .to_string();
+    }
+    if lower.contains("sign in to confirm you") || lower.contains("not a bot") {
+        return "YouTube requested session verification. Try refreshing your YouTube sign-in or retrying in a moment.".to_string();
+    }
+
+    let line = raw_stderr
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("Could not load this YouTube playlist.");
+    let stripped = line.strip_prefix("ERROR:").unwrap_or(line).trim();
+    let cleaned = if let Some(rest) = stripped
+        .strip_prefix("[youtube:tab]")
+        .or_else(|| stripped.strip_prefix("[youtube]"))
+    {
+        match rest.split_once(':') {
+            Some((_, msg)) if !msg.trim().is_empty() => msg.trim(),
+            _ => rest.trim(),
+        }
+    } else {
+        stripped
+    };
+
+    if cleaned.is_empty() {
+        "Could not load this YouTube playlist.".to_string()
+    } else {
+        cleaned.to_string()
+    }
+}
+
+/// Build the `yt-dlp --flat-playlist -J` argument list with optional `--cookies` and `--ffmpeg-location`.
+pub fn build_playlist_ytdlp_args(
+    validated_url: &str,
+    max_items: usize,
+    cookies_path: Option<&Path>,
+) -> Vec<String> {
+    let limit = max_items.clamp(1, 200).to_string();
+    let mut args = vec![
+        "--flat-playlist".to_string(),
+        "-J".to_string(),
+        "--no-warnings".to_string(),
+        "--playlist-end".to_string(),
+        limit,
+    ];
+    if let Some(ff_dir) = resolved_ffmpeg_location() {
+        args.push("--ffmpeg-location".to_string());
+        args.push(ff_dir.to_string_lossy().to_string());
+    }
+    if let Some(p) = cookies_path {
+        args.push("--cookies".to_string());
+        args.push(p.to_string_lossy().to_string());
+    }
+    args.push("--".to_string());
+    args.push(validated_url.to_string());
+    args
+}
+
 /// Subprocess resolver backed by `yt-dlp`.
 #[derive(Clone, Debug)]
 pub struct YtDlpResolver {
@@ -1110,49 +1184,83 @@ impl YtDlpResolver {
         parse_ytdlp_flat_playlist_json(&stdout, music_only)
     }
 
-    /// Resolve a YouTube playlist URL into `Vec<MediaItem>`.
+    /// Resolve a YouTube playlist URL into `Vec<MediaItem>` (cookie-free).
     pub async fn resolve_playlist(
         &self,
         playlist_url: &str,
         max_items: usize,
         is_music: bool,
     ) -> Result<Vec<MediaItem>> {
+        self.resolve_playlist_with_cookies(playlist_url, max_items, is_music, None)
+            .await
+    }
+
+    /// Resolve a YouTube playlist URL into `Vec<MediaItem>`, using `cookies_path` first when
+    /// provided (for private / YouTube Music / Watch Later playlists) and automatically retrying
+    /// cookie-free if the authenticated attempt fails on a public playlist.
+    pub async fn resolve_playlist_with_cookies(
+        &self,
+        playlist_url: &str,
+        max_items: usize,
+        is_music: bool,
+        cookies_path: Option<&Path>,
+    ) -> Result<Vec<MediaItem>> {
         let validated_url = validate_ytdlp_playlist_url(playlist_url)?;
-        let limit = max_items.clamp(1, 100).to_string();
-        let mut args = vec![
-            "--flat-playlist".to_string(),
-            "-J".to_string(),
-            "--no-warnings".to_string(),
-            "--playlist-end".to_string(),
-            limit,
-        ];
-        if let Some(ff_dir) = resolved_ffmpeg_location() {
-            args.push("--ffmpeg-location".to_string());
-            args.push(ff_dir.to_string_lossy().to_string());
+        let attempts: Vec<Option<&Path>> = match cookies_path {
+            Some(p) => vec![Some(p), None],
+            None => vec![None],
+        };
+        let mut last_stderr = String::new();
+
+        for (idx, ck) in attempts.into_iter().enumerate() {
+            let args = build_playlist_ytdlp_args(&validated_url, max_items, ck);
+            let mut cmd = Command::new(&self.binary);
+            cmd.args(&args);
+
+            let run = run_command_with_timeout(
+                cmd,
+                Duration::from_secs(25),
+                MAX_SUBPROCESS_STDOUT_BYTES,
+                MAX_SUBPROCESS_STDERR_BYTES,
+            )
+            .await;
+
+            match run {
+                Ok(output) if output.status.success() => {
+                    let stdout = String::from_utf8(output.stdout)
+                        .context("yt-dlp playlist output not UTF-8")?;
+                    let items = parse_ytdlp_flat_playlist_json(&stdout, is_music)?;
+                    if !items.is_empty() || ck.is_none() {
+                        return Ok(items);
+                    }
+                    // Authenticated returned empty; try anonymous once before concluding empty.
+                    debug!(
+                        "yt-dlp playlist attempt {} with cookies returned 0 items; retrying cookie-free",
+                        idx + 1
+                    );
+                }
+                Ok(output) => {
+                    last_stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                    debug!(
+                        "yt-dlp playlist attempt {} (cookies={}) failed: {}",
+                        idx + 1,
+                        ck.is_some(),
+                        last_stderr
+                    );
+                }
+                Err(err) => {
+                    last_stderr = err.to_string();
+                    debug!(
+                        "yt-dlp playlist attempt {} (cookies={}) error: {}",
+                        idx + 1,
+                        ck.is_some(),
+                        last_stderr
+                    );
+                }
+            }
         }
-        args.push("--".to_string());
-        args.push(validated_url);
 
-        let mut cmd = Command::new(&self.binary);
-        cmd.args(&args);
-
-        let output = run_command_with_timeout(
-            cmd,
-            Duration::from_secs(25),
-            MAX_SUBPROCESS_STDOUT_BYTES,
-            MAX_SUBPROCESS_STDERR_BYTES,
-        )
-        .await
-        .map_err(|err| anyhow!("yt-dlp playlist resolution failed: {err}"))?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(anyhow!("yt-dlp playlist failed: {}", stderr.trim()));
-        }
-
-        let stdout =
-            String::from_utf8(output.stdout).context("yt-dlp playlist output not UTF-8")?;
-        parse_ytdlp_flat_playlist_json(&stdout, is_music)
+        Err(anyhow!("{}", format_playlist_ytdlp_error(&last_stderr)))
     }
 }
 
@@ -1467,5 +1575,36 @@ mod tests {
         assert_eq!(ffmpeg_location_dir(&tmp_dir), Some(tmp_dir.clone()));
         assert_eq!(ffmpeg_location_dir(Path::new("ffmpeg")), None);
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn builds_playlist_ytdlp_args_with_cookies_and_formats_friendly_errors() {
+        let ck_path = Path::new("/tmp/zeflux-test-cookies.txt");
+        let with_ck = build_playlist_ytdlp_args(
+            "https://www.youtube.com/playlist?list=PLprivate123",
+            200,
+            Some(ck_path),
+        );
+        assert!(with_ck.contains(&"--flat-playlist".to_string()));
+        assert!(with_ck.contains(&"200".to_string()));
+        let ck_idx = with_ck.iter().position(|a| a == "--cookies").unwrap();
+        assert_eq!(with_ck[ck_idx + 1], ck_path.to_string_lossy());
+        assert_eq!(with_ck[with_ck.len() - 2], "--");
+
+        let no_ck = build_playlist_ytdlp_args(
+            "https://www.youtube.com/playlist?list=PLpublic123",
+            50,
+            None,
+        );
+        assert!(!no_ck.contains(&"--cookies".to_string()));
+
+        let friendly = format_playlist_ytdlp_error(
+            "ERROR: [youtube:tab] PLcskCBPNjS6E: YouTube said: The playlist does not exist.",
+        );
+        assert_eq!(
+            friendly,
+            "This playlist is private, empty, or unavailable. If it's a private playlist, try refreshing your YouTube sign-in."
+        );
+        assert!(!friendly.contains("[youtube:tab]"));
     }
 }

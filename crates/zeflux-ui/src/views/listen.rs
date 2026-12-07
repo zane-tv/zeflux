@@ -1,7 +1,11 @@
-use crate::state::{ContextMenuOrigin, FeedState, ZefluxAppShell};
+use crate::icons::{render_icon, IconKind};
+use crate::state::{ContextMenuOrigin, FeedState, ScrollTarget, ZefluxAppShell};
 use crate::text::clean_clamp;
 use crate::tooltip::zeflux_tooltip;
-use crate::views::{inner_content_w, responsive_list_cols, responsive_sphere_cols};
+use crate::views::{
+    inner_content_w, is_scrolled_past_top_threshold, render_back_to_top_pill,
+    responsive_list_cols, responsive_sphere_cols, sticky_header_bg,
+};
 use gpui::{
     canvas, div, img, prelude::*, px, rgb, rgba, Context, FontWeight, Hsla, MouseButton, ObjectFit,
     SharedString,
@@ -29,63 +33,106 @@ pub fn render_listen_view(
     ];
     let energy = (shell.metrics.rms * 0.7 + shell.metrics.beat_pulse * 0.4 + 0.15).clamp(0.12, 1.0);
     let base_phase = shell.shader_start.elapsed().as_secs_f32() * 0.85;
+    let pal = *palette;
+    let view_w = content_width.max(320.0);
+    let header_bg = sticky_header_bg(shell.atmosphere_t, shell.glass_t);
+    let show_back_to_top = is_scrolled_past_top_threshold(&shell.listen_scroll);
 
     div()
-        .id("listen-view-scroll")
-        .size_full()
+        .w(px(view_w))
+        .max_w_full()
+        .h_full()
         .min_w_0()
-        .overflow_y_scroll()
-        .track_scroll(&shell.listen_scroll)
-        .on_scroll_wheel(cx.listener(|shell, _, _, cx| {
-            shell.check_infinite_scroll(cx);
-        }))
+        .min_h_0()
+        .relative()
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        // 1. Pinned Compact Sticky Header (Clickable Title + Refresh Icon)
         .child(
             div()
-                .w_full()
+                .w(px(view_w))
+                .max_w_full()
                 .min_w_0()
-                .px(px(32.0))
-                .pt(px(24.0))
-                .pb(px(120.0))
+                .flex_none()
+                .min_h(px(52.0))
+                .px(px(28.0))
+                .py(px(10.0))
+                .bg(header_bg)
+                .border_b_1()
+                .border_color(palette.border_hairline)
                 .flex()
-                .flex_col()
-                .gap(px(28.0))
-                // Header
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
                 .child(
                     div()
-                        .w_full()
-                        .min_w_0()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .text_size(px(34.0))
-                                .font_weight(FontWeight::LIGHT)
-                                .text_color(palette.text_primary)
-                                .child(s.listen),
-                        )
-                        .child(
-                            div()
-                                .id("listen-refresh-btn")
-                                .h(px(30.0))
-                                .px(px(12.0))
-                                .rounded_full()
-                                .border_1()
-                                .border_color(palette.border_hairline)
-                                .text_size(px(12.0))
-                                .text_color(palette.text_muted)
-                                .flex()
-                                .items_center()
-                                .whitespace_nowrap()
-                                .cursor_pointer()
-                                .hover(|s| s.bg(palette.plate))
-                                .on_click(cx.listener(|shell, _, _, cx| {
-                                    shell.refresh_listen_feed(cx);
-                                }))
-                                .child(s.refresh),
-                        ),
+                        .id("listen-sticky-title")
+                        .flex_none()
+                        .text_size(px(22.0))
+                        .line_height(px(28.0))
+                        .font_weight(FontWeight::LIGHT)
+                        .text_color(palette.text_primary)
+                        .whitespace_nowrap()
+                        .cursor_pointer()
+                        .hover(|st| st.opacity(0.75))
+                        .tooltip(move |_, cx| zeflux_tooltip(s.back_to_top, None, pal, cx))
+                        .on_click(cx.listener(|shell, _, _, cx| {
+                            shell.scroll_to_top(ScrollTarget::Listen, cx);
+                        }))
+                        .child(s.listen),
                 )
+                .child(
+                    div()
+                        .id("listen-refresh-btn")
+                        .flex_none()
+                        .w(px(30.0))
+                        .h(px(30.0))
+                        .rounded_full()
+                        .border_1()
+                        .border_color(palette.border_hairline)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(|st| st.bg(palette.plate))
+                        .tooltip(move |_, cx| zeflux_tooltip(s.refresh, None, pal, cx))
+                        .on_click(cx.listener(|shell, _, _, cx| {
+                            shell.refresh_listen_feed(cx);
+                        }))
+                        .child(render_icon(
+                            IconKind::Refresh,
+                            px(14.0),
+                            palette.text_secondary,
+                        )),
+                ),
+        )
+        // 2. Scrollable Listen Body
+        .child(
+            div()
+                .id("listen-view-scroll")
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .w_full()
+                .overflow_y_scroll()
+                .track_scroll(&shell.listen_scroll)
+                .on_scroll_wheel(cx.listener(|shell, _, _, cx| {
+                    shell.check_infinite_scroll(cx);
+                    shell.sync_back_to_top(ScrollTarget::Listen, cx);
+                }))
+                .child(
+                    div()
+                        .w(px(content_width.max(320.0)))
+                        .max_w_full()
+                        .min_w_0()
+                        .px(px(32.0))
+                        .pt(px(20.0))
+                        .pb(px(120.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(28.0))
                 .child(match &shell.listen_feed {
                     FeedState::Loading => div()
                         .w_full()
@@ -492,7 +539,23 @@ pub fn render_listen_view(
                             .into_any_element()
                     }
                 }),
+                ),
         )
+        // 3. Floating Frosted-Glass Back-to-Top (`↑`) Pill (strictly when scrolled > 320px)
+        .when(show_back_to_top, |c| {
+            c.child(render_back_to_top_pill(
+                "listen-back-to-top",
+                112.0,
+                24.0,
+                s.back_to_top,
+                pal,
+                shell.atmosphere_t,
+                shell.glass_t,
+                cx.listener(|shell, _, _, cx| {
+                    shell.scroll_to_top(ScrollTarget::Listen, cx);
+                }),
+            ))
+        })
 }
 
 fn render_listen_release_row(

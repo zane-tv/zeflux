@@ -1,10 +1,11 @@
 use crate::icons::{render_icon, IconKind};
 use crate::motion::{ease_out_cubic, stagger_progress};
-use crate::state::{format_views, ContextMenuOrigin, FeedState, ZefluxAppShell};
+use crate::state::{format_views, ContextMenuOrigin, FeedState, ScrollTarget, ZefluxAppShell};
 use crate::text::clean_clamp;
 use crate::tooltip::zeflux_tooltip;
 use crate::views::{
-    grid_16_9_thumb_height, inner_content_w, responsive_continue_cols, responsive_video_cols,
+    grid_16_9_thumb_height, inner_content_w, is_scrolled_past_top_threshold,
+    render_back_to_top_pill, responsive_continue_cols, responsive_video_cols, sticky_header_bg,
 };
 use gpui::{
     canvas, div, fill, img, linear_color_stop, linear_gradient, point, prelude::*, px, quad, rgb,
@@ -33,131 +34,172 @@ pub fn render_watch_view(
     let inner_w = inner_content_w(content_width);
     let filter_labels: [&str; 5] = [s.all, s.music, s.live, s.long, s.inbox];
     let pal = *palette;
+    let view_w = content_width.max(320.0);
+    let header_bg = sticky_header_bg(shell.atmosphere_t, shell.glass_t);
+    let show_back_to_top = is_scrolled_past_top_threshold(&shell.watch_scroll);
 
     div()
-        .id("watch-view-scroll")
-        .size_full()
+        .w(px(view_w))
+        .max_w_full()
+        .h_full()
         .min_w_0()
-        .overflow_y_scroll()
-        .track_scroll(&shell.watch_scroll)
-        .on_scroll_wheel(cx.listener(|shell, _, _, cx| {
-            shell.check_infinite_scroll(cx);
-        }))
+        .min_h_0()
+        .relative()
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        // 1. Pinned Compact Sticky Header (Title + 5 Filter Pills + Refresh)
         .child(
             div()
-                .w_full()
+                .w(px(view_w))
+                .max_w_full()
                 .min_w_0()
-                .px(px(32.0))
-                .pt(px(22.0))
-                .pb(px(124.0))
+                .flex_none()
+                .min_h(px(52.0))
+                .px(px(28.0))
+                .py(px(10.0))
+                .bg(header_bg)
+                .border_b_1()
+                .border_color(palette.border_hairline)
                 .flex()
-                .flex_col()
-                .gap(px(30.0))
-                // Minimal Gallery Header: Whisper-300 Title + Low-Chrome Filter Pills + Refresh Vector Icon
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
                 .child(
                     div()
-                        .w_full()
+                        .id("watch-sticky-title")
+                        .flex_none()
+                        .text_size(px(22.0))
+                        .line_height(px(28.0))
+                        .font_weight(FontWeight::LIGHT)
+                        .text_color(palette.text_primary)
+                        .whitespace_nowrap()
+                        .cursor_pointer()
+                        .hover(|st| st.opacity(0.75))
+                        .tooltip(move |_, cx| zeflux_tooltip(s.back_to_top, None, pal, cx))
+                        .on_click(cx.listener(|shell, _, _, cx| {
+                            shell.scroll_to_top(ScrollTarget::Watch, cx);
+                        }))
+                        .child(if active_filter == 4 {
+                            s.subscription_inbox
+                        } else {
+                            s.watch
+                        }),
+                )
+                .child(
+                    div()
+                        .flex_1()
                         .min_w_0()
                         .flex()
                         .flex_row()
                         .flex_wrap()
                         .items_center()
-                        .justify_between()
-                        .gap(px(12.0))
-                        .child(
+                        .justify_end()
+                        .gap(px(6.0))
+                        .children(filter_labels.iter().enumerate().map(|(idx, &label)| {
+                            let active = active_filter == idx;
                             div()
-                                .text_size(px(34.0))
-                                .font_weight(FontWeight::LIGHT)
-                                .text_color(palette.text_primary)
-                                .child(if active_filter == 4 {
-                                    s.subscription_inbox
+                                .id(SharedString::from(format!("watch-filter-{idx}")))
+                                .flex_none()
+                                .h(px(30.0))
+                                .px(px(13.0))
+                                .rounded_full()
+                                .border_1()
+                                .border_color(if active {
+                                    palette.cta_fill
                                 } else {
-                                    s.watch
-                                }),
-                        )
+                                    rgba(0x00000000).into()
+                                })
+                                .bg(if active {
+                                    palette.cta_fill
+                                } else {
+                                    rgba(0x00000000).into()
+                                })
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(if active {
+                                    palette.cta_text
+                                } else {
+                                    palette.text_muted
+                                })
+                                .flex()
+                                .items_center()
+                                .whitespace_nowrap()
+                                .cursor_pointer()
+                                .hover(|st| {
+                                    if active {
+                                        st
+                                    } else {
+                                        st.bg(palette.plate).text_color(palette.text_primary)
+                                    }
+                                })
+                                .when(active, |pill| {
+                                    pill.tooltip(move |_, cx| {
+                                        zeflux_tooltip(s.back_to_top, None, pal, cx)
+                                    })
+                                })
+                                .on_click(cx.listener(move |shell, _, _, cx| {
+                                    shell.select_watch_filter(idx, cx);
+                                }))
+                                .child(label)
+                        }))
                         .child(
                             div()
+                                .id("watch-refresh-btn")
+                                .flex_none()
+                                .w(px(30.0))
+                                .h(px(30.0))
+                                .rounded_full()
+                                .border_1()
+                                .border_color(palette.border_hairline)
                                 .flex()
-                                .flex_row()
-                                .flex_wrap()
                                 .items_center()
-                                .gap(px(6.0))
-                                .children(filter_labels.iter().enumerate().map(|(idx, &label)| {
-                                    let active = active_filter == idx;
-                                    div()
-                                        .id(SharedString::from(format!("watch-filter-{idx}")))
-                                        .h(px(30.0))
-                                        .px(px(13.0))
-                                        .rounded_full()
-                                        .border_1()
-                                        .border_color(if active {
-                                            palette.cta_fill
-                                        } else {
-                                            rgba(0x00000000).into()
-                                        })
-                                        .bg(if active {
-                                            palette.cta_fill
-                                        } else {
-                                            rgba(0x00000000).into()
-                                        })
-                                        .text_size(px(12.5))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(if active {
-                                            palette.cta_text
-                                        } else {
-                                            palette.text_muted
-                                        })
-                                        .flex()
-                                        .items_center()
-                                        .whitespace_nowrap()
-                                        .cursor_pointer()
-                                        .hover(|st| {
-                                            if active {
-                                                st
-                                            } else {
-                                                st.bg(palette.plate)
-                                                    .text_color(palette.text_primary)
-                                            }
-                                        })
-                                        .on_click(cx.listener(move |shell, _, _, cx| {
-                                            shell.select_watch_filter(idx, cx);
-                                        }))
-                                        .child(label)
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover(|st| st.bg(palette.plate))
+                                .tooltip(move |_, cx| zeflux_tooltip(s.refresh, None, pal, cx))
+                                .on_click(cx.listener(|shell, _, _, cx| {
+                                    if shell.watch_filter == 4 {
+                                        shell.refresh_subscription_inbox(cx);
+                                    } else {
+                                        shell.refresh_watch_filter_feed(shell.watch_filter, cx);
+                                    }
                                 }))
-                                .child(
-                                    div()
-                                        .id("watch-refresh-btn")
-                                        .w(px(30.0))
-                                        .h(px(30.0))
-                                        .rounded_full()
-                                        .border_1()
-                                        .border_color(palette.border_hairline)
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .cursor_pointer()
-                                        .hover(|st| st.bg(palette.plate))
-                                        .tooltip(move |_, cx| {
-                                            zeflux_tooltip(s.refresh, None, pal, cx)
-                                        })
-                                        .on_click(cx.listener(|shell, _, _, cx| {
-                                            if shell.watch_filter == 4 {
-                                                shell.refresh_subscription_inbox(cx);
-                                            } else {
-                                                shell.refresh_watch_filter_feed(
-                                                    shell.watch_filter,
-                                                    cx,
-                                                );
-                                            }
-                                        }))
-                                        .child(render_icon(
-                                            IconKind::Refresh,
-                                            px(14.0),
-                                            palette.text_secondary,
-                                        )),
-                                ),
+                                .child(render_icon(
+                                    IconKind::Refresh,
+                                    px(14.0),
+                                    palette.text_secondary,
+                                )),
                         ),
-                )
+                ),
+        )
+        // 2. Scrollable Watch Content Body
+        .child(
+            div()
+                .id("watch-view-scroll")
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .w_full()
+                .overflow_y_scroll()
+                .track_scroll(&shell.watch_scroll)
+                .on_scroll_wheel(cx.listener(|shell, _, _, cx| {
+                    shell.check_infinite_scroll(cx);
+                    shell.sync_back_to_top(ScrollTarget::Watch, cx);
+                }))
+                .child(
+                    div()
+                        .w(px(content_width.max(320.0)))
+                        .max_w_full()
+                        .min_w_0()
+                        .px(px(32.0))
+                        .pt(px(20.0))
+                        .pb(px(124.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(28.0))
                 // Main Feed Body OR Smart Subscription Inbox
                 .child(if active_filter == 4 {
                     render_subscription_inbox_section(shell, inner_w, palette, cx).into_any_element()
@@ -663,7 +705,23 @@ pub fn render_watch_view(
                         }
                     }
                 }),
+                ),
         )
+        // 3. Floating Frosted-Glass Back-to-Top (`↑`) Pill (strictly when scrolled > 320px)
+        .when(show_back_to_top, |c| {
+            c.child(render_back_to_top_pill(
+                "watch-back-to-top",
+                112.0,
+                24.0,
+                s.back_to_top,
+                pal,
+                shell.atmosphere_t,
+                shell.glass_t,
+                cx.listener(|shell, _, _, cx| {
+                    shell.scroll_to_top(ScrollTarget::Watch, cx);
+                }),
+            ))
+        })
 }
 
 /// Paint a diffused multi-ring Ambient Hero Aura Bleed around the Cinema Hero frame

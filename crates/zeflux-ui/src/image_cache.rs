@@ -18,30 +18,36 @@ const MAX_DISK_THUMB_FILES: usize = 400;
 const MAX_SINGLE_DISK_THUMB_BYTES: usize = 4 * 1024 * 1024;
 const DISK_PRUNE_WRITE_CADENCE: u64 = 32;
 
-/// Generous soft LRU cap for downscaled 16:9 cards (`640×360`), paired with the hard
-/// `ACTIVE_FRAME_PROTECT_EPOCHS` invariant so visible scroll feeds NEVER thrash or flicker (#182).
-const MAX_CACHED_THUMBNAILS: usize = 128;
-/// Dedicated tiny-avatar soft cap (`256` entries × `44×44` BGRA = `~1.9 MB` max total) isolated from
-/// card/hero feed churn so scrolling Watch/Channel or expanding 200+ Rail subs NEVER flickers (#159, #182).
-const MAX_CACHED_AVATARS: usize = 256;
-/// Separate soft cap for full-bleed aspect-cropped Hero backdrops (`24` entries).
-const MAX_CACHED_HERO_BACKDROPS: usize = 24;
+/// Tight soft LRU cap for downscaled 16:9 cards (`448×252`, `451 KB`), paired with the hard
+/// `ACTIVE_FRAME_PROTECT_EPOCHS` invariant so visible scroll feeds NEVER thrash or flicker (#182, #376).
+/// Evicted off-screen cards reload in `< 1 ms` from the bounded SSD `cache/thumbs/` directory.
+const MAX_CACHED_THUMBNAILS: usize = 56;
+/// Dedicated tiny-avatar soft cap (`128` entries × `44×44` BGRA = `< 1 MB` total) isolated from
+/// card/hero feed churn so scrolling Watch/Channel or Rail subs NEVER flickers (#159, #182, #376).
+const MAX_CACHED_AVATARS: usize = 128;
+/// Separate soft cap for full-bleed aspect-cropped Hero backdrops (`6` entries — Watch Home uses 5 picks).
+const MAX_CACHED_HERO_BACKDROPS: usize = 6;
+/// Strict cap on `352×352` Pulse Stage vinyl discs (`<= 2` active: current track + crossfade prev, #376).
+const MAX_CACHED_LARGE_CIRCLES: usize = 2;
+/// Max compressed JPEG/WebP payload size retained in RAM per entry (`<= 512 KiB`; typical ~15–25 KB).
+/// Larger payloads fall back seamlessly to the SSD disk cache when deriving variants.
+const MAX_IN_MEM_ENCODED_BYTES: usize = 512 * 1024;
 /// HARD INVARIANT (#182): LRU eviction is strictly forbidden from evicting any image looked up
 /// within the last `8` UI render frames (`current_epoch - last_seen_epoch <= 8`).
 const ACTIVE_FRAME_PROTECT_EPOCHS: u64 = 8;
 /// Retry cooldown for failed URLs (`>= 30s`) so transient 404s never spin-retry on render.
 const FAILED_RETRY_COOLDOWN: Duration = Duration::from_secs(30);
-/// Crisp 2× Retina dimensions for standard cards (cuts RAM ~4× vs 1280×720).
-pub const CARD_THUMB_MAX_W: u32 = 640;
-pub const CARD_THUMB_MAX_H: u32 = 360;
-/// Crisp 2× Retina dimensions for full-bleed Cinema Hero backdrop (`1280×720` HD).
-pub const HERO_THUMB_MAX_W: u32 = 1280;
-pub const HERO_THUMB_MAX_H: u32 = 720;
+/// Crisp 2× Retina dimensions for standard cards (`448×252` = `451 KB` vs `921 KB` — 2.04× lighter in CPU+Metal, #376).
+pub const CARD_THUMB_MAX_W: u32 = 448;
+pub const CARD_THUMB_MAX_H: u32 = 252;
+/// Crisp 2× Retina dimensions for full-bleed Cinema Hero backdrop (`960×540` = `2.07 MB` vs `3.69 MB`, #376).
+pub const HERO_THUMB_MAX_W: u32 = 960;
+pub const HERO_THUMB_MAX_H: u32 = 540;
 /// 2× Retina pixel size for exact `1:1` square album art (`40×40` / `44×44` logical).
 pub const SQUARE_THUMB_SIDE_PX: u32 = 96;
 /// 2× Retina pixel diameter for anti-aliased circular artwork (`44×44` Capsule & Queue discs).
 pub const CIRCLE_THUMB_DIAMETER_PX: u32 = 88;
-/// Crisp 2× Retina pixel diameter for tiny circular channel/account avatars (`44×44` = `~7.7 KB`, 256 ≈ `1.9 MB`).
+/// Crisp 2× Retina pixel diameter for tiny circular channel/account avatars (`44×44` = `~7.7 KB`, 128 ≈ `< 1 MB`).
 pub const AVATAR_CIRCLE_DIAMETER_PX: u32 = 44;
 /// Crisp 2× Retina pixel diameter for the centered `176×176` spinning album disc in Pulse Stage.
 pub const STAGE_DISC_DIAMETER_PX: u32 = 352;
@@ -50,9 +56,10 @@ pub const STAGE_DISC_DIAMETER_PX: u32 = 352;
 pub struct CachedThumbVariants {
     /// Full aspect-preserved BGRA `RenderImage` (for 16:9 video cards & Hero).
     pub full: Arc<RenderImage>,
-    /// Straight RGBA source kept at compact card size so `square` / `circle` / `hero_crop` variants
-    /// can be synthesized lazily on demand without re-fetching over the network.
-    pub rgba_src: Arc<RgbaImage>,
+    /// Compact original compressed JPEG/WebP bytes (`~15–25 KB`, **50× smaller** than uncompressed `RgbaImage`)
+    /// so `square` / `circle` / `large_circle` / `hero_crop` variants can be decoded on demand and
+    /// their temporary `RgbaImage` dropped immediately (#376).
+    pub encoded_bytes: Option<Arc<[u8]>>,
     /// Dominant ambient RGB `[0..1; 3]` sampled right during decode (0 extra overhead).
     pub dominant_rgb: [f32; 3],
     /// Lazily built exact `1:1` square BGRA `RenderImage` (pixel-aligned for rounded squares).
@@ -132,8 +139,9 @@ struct CacheInner {
     entries: HashMap<String, ThumbSlot>,
     order: VecDeque<String>,
     hero_crop_order: VecDeque<String>,
+    large_circle_order: VecDeque<String>,
     pinned: HashSet<String>,
-    /// Isolated tiny-avatar LRU (`256` soft cap, circular BGRA only -> ~1.9 MB total RAM).
+    /// Isolated tiny-avatar LRU (`128` soft cap, circular BGRA only -> `< 1 MB` total RAM).
     avatars: HashMap<String, AvatarSlot>,
     avatar_order: VecDeque<String>,
     evicted: Vec<Arc<RenderImage>>,
@@ -182,6 +190,9 @@ impl CacheInner {
                 if let ThumbEntry::Ready(variants) = slot.entry {
                     if variants.hero_crop.is_some() {
                         self.hero_crop_order.retain(|u| u != &oldest);
+                    }
+                    if variants.large_circle.is_some() {
+                        self.large_circle_order.retain(|u| u != &oldest);
                     }
                     Self::push_evicted_variants(&mut self.evicted, variants);
                 }
@@ -233,6 +244,22 @@ impl CacheInner {
                 if let ThumbEntry::Ready(ref mut variants) = slot.entry {
                     if let Some((_, old_crop)) = variants.hero_crop.take() {
                         self.evicted.push(old_crop);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Strictly cap `352×352` Pulse Stage vinyl discs (`<= 2` active) and drop older tiles from Metal atlas (#376).
+    fn evict_stale_large_circles_if_full(&mut self) {
+        while self.large_circle_order.len() > MAX_CACHED_LARGE_CIRCLES {
+            let Some(oldest) = self.large_circle_order.pop_front() else {
+                break;
+            };
+            if let Some(slot) = self.entries.get_mut(&oldest) {
+                if let ThumbEntry::Ready(ref mut variants) = slot.entry {
+                    if let Some(old_disc) = variants.large_circle.take() {
+                        self.evicted.push(old_disc);
                     }
                 }
             }
@@ -386,6 +413,7 @@ impl ThumbnailCache {
                 entries: HashMap::new(),
                 order: VecDeque::new(),
                 hero_crop_order: VecDeque::new(),
+                large_circle_order: VecDeque::new(),
                 pinned: HashSet::new(),
                 avatars: HashMap::new(),
                 avatar_order: VecDeque::new(),
@@ -407,12 +435,14 @@ impl ThumbnailCache {
             guard.entries.len() > MAX_CACHED_THUMBNAILS
                 || guard.avatars.len() > MAX_CACHED_AVATARS
                 || guard.hero_crop_order.len() > MAX_CACHED_HERO_BACKDROPS
+                || guard.large_circle_order.len() > MAX_CACHED_LARGE_CIRCLES
         };
         if needs_sweep {
             let mut guard = self.inner.write();
             guard.evict_oldest_if_full(epoch, MAX_CACHED_THUMBNAILS);
             guard.evict_oldest_avatar_if_full(epoch, MAX_CACHED_AVATARS);
             guard.evict_stale_hero_crops_if_full(epoch);
+            guard.evict_stale_large_circles_if_full();
         }
         epoch
     }
@@ -473,6 +503,7 @@ impl ThumbnailCache {
             entries,
             order,
             hero_crop_order,
+            large_circle_order,
             pinned,
             avatars,
             avatar_order,
@@ -490,6 +521,7 @@ impl ThumbnailCache {
         }
         order.clear();
         hero_crop_order.clear();
+        large_circle_order.clear();
         pinned.clear();
         avatar_order.clear();
         drop(guard);
@@ -618,6 +650,32 @@ impl ThumbnailCache {
         }
     }
 
+    /// Briefly decode a temporary `RgbaImage` from compact compressed `encoded_bytes` (or SSD
+    /// disk cache, or `fallback_full` BGRA bytes) OUTSIDE the cache write lock so uncompressed
+    /// source bitmaps are NEVER retained in RAM (#376).
+    fn decode_temp_rgba(
+        &self,
+        norm_url: &str,
+        encoded: Option<Arc<[u8]>>,
+        fallback_full: &Arc<RenderImage>,
+        max_w: u32,
+        max_h: u32,
+    ) -> Option<RgbaImage> {
+        if let Some(bytes) = encoded {
+            if let Some(rgba) = decode_rgba_sized(&bytes, max_w, max_h) {
+                return Some(rgba);
+            }
+        }
+        if let Some(ref dir) = self.disk_cache_dir {
+            if let Some(bytes) = read_disk_cached_bytes(dir, norm_url) {
+                if let Some(rgba) = decode_rgba_sized(&bytes, max_w, max_h) {
+                    return Some(rgba);
+                }
+            }
+        }
+        bgra_render_image_to_rgba(fallback_full)
+    }
+
     /// Return an aspect-matched Hero backdrop `RenderImage` + sampled dominant ambient RGB `[f32; 3]`
     /// so full-bleed `360px` Hero cards render with zero stretching and zero rounded-corner bleed.
     pub fn get_hero_backdrop(
@@ -632,7 +690,7 @@ impl ThumbnailCache {
         let cur_epoch = self.current_render_epoch();
         let clamped_aspect = target_aspect.clamp(1.2, 5.0);
         let bucket = (clamped_aspect * 10.0).round() as u16;
-        let ready = {
+        let ready_src = {
             let guard = self.inner.read();
             if let Some(slot) = guard.entries.get(&norm) {
                 slot.touch(cur_epoch);
@@ -643,20 +701,31 @@ impl ThumbnailCache {
                                 return Some((Arc::clone(img), v.dominant_rgb));
                             }
                         }
-                        true
+                        Some((v.encoded_bytes.clone(), Arc::clone(&v.full)))
                     }
                     ThumbEntry::Loading => return None,
                     ThumbEntry::Failed(ts) if ts.elapsed() < FAILED_RETRY_COOLDOWN => return None,
-                    ThumbEntry::Failed(_) => false,
+                    ThumbEntry::Failed(_) => None,
                 }
             } else {
-                false
+                None
             }
         };
-        if !ready {
+        let Some((encoded, fallback_full)) = ready_src else {
             self.request_load(&norm, HERO_THUMB_MAX_W, HERO_THUMB_MAX_H);
             return None;
-        }
+        };
+        // Decode & crop temporary RGBA outside the write lock, then drop immediately!
+        let temp_rgba = self.decode_temp_rgba(
+            &norm,
+            encoded,
+            &fallback_full,
+            HERO_THUMB_MAX_W,
+            HERO_THUMB_MAX_H,
+        )?;
+        let built = make_aspect_crop_bgra_render_image(&temp_rgba, clamped_aspect);
+        drop(temp_rgba);
+
         let mut guard = self.inner.write();
         let cropped_result = {
             let CacheInner {
@@ -673,15 +742,15 @@ impl ThumbnailCache {
                             return Some((Arc::clone(img), v.dominant_rgb));
                         }
                     }
-                    let cropped = make_aspect_crop_bgra_render_image(&v.rgba_src, clamped_aspect);
                     let had_prev = v.hero_crop.is_some();
-                    if let Some((_, old)) = v.hero_crop.replace((bucket, Arc::clone(&cropped))) {
+                    if let Some((_, old)) = v.hero_crop.replace((bucket, Arc::clone(&built))) {
                         evicted.push(old);
                     }
-                    if !had_prev {
-                        hero_crop_order.push_back(norm.clone());
+                    if had_prev {
+                        hero_crop_order.retain(|u| u != &norm);
                     }
-                    Some((cropped, v.dominant_rgb))
+                    hero_crop_order.push_back(norm.clone());
+                    Some((built, v.dominant_rgb))
                 } else {
                     None
                 }
@@ -701,7 +770,7 @@ impl ThumbnailCache {
             return None;
         }
         let cur_epoch = self.current_render_epoch();
-        let ready = {
+        let ready_src = {
             let guard = self.inner.read();
             if let Some(slot) = guard.entries.get(&norm) {
                 slot.touch(cur_epoch);
@@ -710,20 +779,30 @@ impl ThumbnailCache {
                         if let Some(ref sq) = v.square {
                             return Some(Arc::clone(sq));
                         }
-                        true
+                        Some((v.encoded_bytes.clone(), Arc::clone(&v.full)))
                     }
                     ThumbEntry::Loading => return None,
                     ThumbEntry::Failed(ts) if ts.elapsed() < FAILED_RETRY_COOLDOWN => return None,
-                    ThumbEntry::Failed(_) => false,
+                    ThumbEntry::Failed(_) => None,
                 }
             } else {
-                false
+                None
             }
         };
-        if !ready {
+        let Some((encoded, fallback_full)) = ready_src else {
             self.request_load(&norm, CARD_THUMB_MAX_W, CARD_THUMB_MAX_H);
             return None;
-        }
+        };
+        let temp_rgba = self.decode_temp_rgba(
+            &norm,
+            encoded,
+            &fallback_full,
+            CARD_THUMB_MAX_W,
+            CARD_THUMB_MAX_H,
+        )?;
+        let built = make_square_bgra_render_image(&temp_rgba, SQUARE_THUMB_SIDE_PX);
+        drop(temp_rgba);
+
         let mut guard = self.inner.write();
         if let Some(slot) = guard.entries.get_mut(&norm) {
             slot.touch(cur_epoch);
@@ -731,9 +810,8 @@ impl ThumbnailCache {
                 if let Some(ref sq) = v.square {
                     return Some(Arc::clone(sq));
                 }
-                let sq = make_square_bgra_render_image(&v.rgba_src, SQUARE_THUMB_SIDE_PX);
-                v.square = Some(Arc::clone(&sq));
-                Some(sq)
+                v.square = Some(Arc::clone(&built));
+                Some(built)
             } else {
                 None
             }
@@ -751,7 +829,7 @@ impl ThumbnailCache {
             return None;
         }
         let cur_epoch = self.current_render_epoch();
-        let ready = {
+        let ready_src = {
             let guard = self.inner.read();
             if let Some(av_slot) = guard.avatars.get(&norm) {
                 av_slot.touch(cur_epoch);
@@ -766,20 +844,30 @@ impl ThumbnailCache {
                         if let Some(ref ci) = v.circle {
                             return Some(Arc::clone(ci));
                         }
-                        true
+                        Some((v.encoded_bytes.clone(), Arc::clone(&v.full)))
                     }
                     ThumbEntry::Loading => return None,
                     ThumbEntry::Failed(ts) if ts.elapsed() < FAILED_RETRY_COOLDOWN => return None,
-                    ThumbEntry::Failed(_) => false,
+                    ThumbEntry::Failed(_) => None,
                 }
             } else {
-                false
+                None
             }
         };
-        if !ready {
+        let Some((encoded, fallback_full)) = ready_src else {
             self.request_load(&norm, CARD_THUMB_MAX_W, CARD_THUMB_MAX_H);
             return None;
-        }
+        };
+        let temp_rgba = self.decode_temp_rgba(
+            &norm,
+            encoded,
+            &fallback_full,
+            CARD_THUMB_MAX_W,
+            CARD_THUMB_MAX_H,
+        )?;
+        let built = make_circle_bgra_render_image(&temp_rgba, CIRCLE_THUMB_DIAMETER_PX);
+        drop(temp_rgba);
+
         let mut guard = self.inner.write();
         if let Some(slot) = guard.entries.get_mut(&norm) {
             slot.touch(cur_epoch);
@@ -787,9 +875,8 @@ impl ThumbnailCache {
                 if let Some(ref ci) = v.circle {
                     return Some(Arc::clone(ci));
                 }
-                let ci = make_circle_bgra_render_image(&v.rgba_src, CIRCLE_THUMB_DIAMETER_PX);
-                v.circle = Some(Arc::clone(&ci));
-                Some(ci)
+                v.circle = Some(Arc::clone(&built));
+                Some(built)
             } else {
                 None
             }
@@ -799,14 +886,15 @@ impl ThumbnailCache {
     }
 
     /// Return a crisp `352×352` 2× Retina anti-aliased circular disc for the centered `176×176`
-    /// Pulse Stage vinyl artwork, auto-fetching if not yet cached.
+    /// Pulse Stage vinyl artwork, auto-fetching if not yet cached and strictly capping live
+    /// `large_circle` tiles at `<= 2` (evicting older discs via `window.drop_image`, #376).
     pub fn get_large_circle(self: &Arc<Self>, url: &str) -> Option<Arc<RenderImage>> {
         let norm = normalize_url(url);
         if norm.is_empty() {
             return None;
         }
         let cur_epoch = self.current_render_epoch();
-        let ready = {
+        let ready_src = {
             let guard = self.inner.read();
             if let Some(slot) = guard.entries.get(&norm) {
                 slot.touch(cur_epoch);
@@ -815,36 +903,56 @@ impl ThumbnailCache {
                         if let Some(ref lci) = v.large_circle {
                             return Some(Arc::clone(lci));
                         }
-                        true
+                        Some((v.encoded_bytes.clone(), Arc::clone(&v.full)))
                     }
                     ThumbEntry::Loading => return None,
                     ThumbEntry::Failed(ts) if ts.elapsed() < FAILED_RETRY_COOLDOWN => return None,
-                    ThumbEntry::Failed(_) => false,
+                    ThumbEntry::Failed(_) => None,
                 }
-            } else {
-                false
-            }
-        };
-        if !ready {
-            self.request_load(&norm, CARD_THUMB_MAX_W, CARD_THUMB_MAX_H);
-            return None;
-        }
-        let mut guard = self.inner.write();
-        if let Some(slot) = guard.entries.get_mut(&norm) {
-            slot.touch(cur_epoch);
-            if let ThumbEntry::Ready(ref mut v) = slot.entry {
-                if let Some(ref lci) = v.large_circle {
-                    return Some(Arc::clone(lci));
-                }
-                let lci = make_circle_bgra_render_image(&v.rgba_src, STAGE_DISC_DIAMETER_PX);
-                v.large_circle = Some(Arc::clone(&lci));
-                Some(lci)
             } else {
                 None
             }
-        } else {
-            None
-        }
+        };
+        let Some((encoded, fallback_full)) = ready_src else {
+            self.request_load(&norm, CARD_THUMB_MAX_W, CARD_THUMB_MAX_H);
+            return None;
+        };
+        let temp_rgba = self.decode_temp_rgba(
+            &norm,
+            encoded,
+            &fallback_full,
+            HERO_THUMB_MAX_W,
+            HERO_THUMB_MAX_H,
+        )?;
+        let built = make_circle_bgra_render_image(&temp_rgba, STAGE_DISC_DIAMETER_PX);
+        drop(temp_rgba);
+
+        let mut guard = self.inner.write();
+        let result = {
+            let CacheInner {
+                entries,
+                large_circle_order,
+                ..
+            } = &mut *guard;
+            if let Some(slot) = entries.get_mut(&norm) {
+                slot.touch(cur_epoch);
+                if let ThumbEntry::Ready(ref mut v) = slot.entry {
+                    if let Some(ref lci) = v.large_circle {
+                        return Some(Arc::clone(lci));
+                    }
+                    v.large_circle = Some(Arc::clone(&built));
+                    large_circle_order.retain(|u| u != &norm);
+                    large_circle_order.push_back(norm.clone());
+                    Some(built)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        guard.evict_stale_large_circles_if_full();
+        result
     }
 
     /// Return a crisp circular channel/account avatar from the dedicated `256`-entry Avatar LRU
@@ -954,7 +1062,13 @@ impl ThumbnailCache {
         };
 
         let decoded = tokio::task::spawn_blocking(move || {
-            decode_rgba_and_bgra_sized(&bytes, max_w, max_h)
+            let (full, dominant_rgb) = decode_bgra_and_dominant_sized(&bytes, max_w, max_h)?;
+            let encoded_bytes = if bytes.len() <= MAX_IN_MEM_ENCODED_BYTES {
+                Some(Arc::<[u8]>::from(bytes.into_boxed_slice()))
+            } else {
+                None
+            };
+            Some((full, dominant_rgb, encoded_bytes))
         })
         .await
         .ok()
@@ -963,11 +1077,10 @@ impl ThumbnailCache {
         let cur_epoch = self.current_render_epoch();
         let result = {
             let mut guard = self.inner.write();
-            if let Some((rgba_src, full)) = decoded {
-                let dominant_rgb = sample_dominant_rgb(&rgba_src);
+            if let Some((full, dominant_rgb, encoded_bytes)) = decoded {
                 let variants = CachedThumbVariants {
                     full: Arc::clone(&full),
-                    rgba_src: Arc::new(rgba_src),
+                    encoded_bytes,
                     dominant_rgb,
                     square: None,
                     circle: None,
@@ -978,11 +1091,18 @@ impl ThumbnailCache {
                     guard.evict_oldest_if_full(cur_epoch, MAX_CACHED_THUMBNAILS.saturating_sub(1));
                     guard.order.push_back(norm.clone());
                 }
+                let norm_key = norm.clone();
                 if let Some(old_slot) = guard
                     .entries
                     .insert(norm, ThumbSlot::new(ThumbEntry::Ready(variants), cur_epoch))
                 {
                     if let ThumbEntry::Ready(old) = old_slot.entry {
+                        if old.hero_crop.is_some() {
+                            guard.hero_crop_order.retain(|u| u != &norm_key);
+                        }
+                        if old.large_circle.is_some() {
+                            guard.large_circle_order.retain(|u| u != &norm_key);
+                        }
                         CacheInner::push_evicted_variants(&mut guard.evicted, old);
                     }
                 }
@@ -1075,6 +1195,23 @@ fn rgba_to_bgra_render_image(mut rgba: RgbaImage) -> Arc<RenderImage> {
         pixel.swap(0, 2);
     }
     Arc::new(RenderImage::new(smallvec![Frame::new(rgba)]))
+}
+
+/// Reconstruct a temporary straight-RGBA image from a cached BGRA8 `RenderImage` when
+/// compressed `encoded_bytes` and SSD cache are both absent.
+fn bgra_render_image_to_rgba(img: &RenderImage) -> Option<RgbaImage> {
+    let sz = img.size(0);
+    let w = sz.width.0.max(0) as u32;
+    let h = sz.height.0.max(0) as u32;
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let bytes = img.as_bytes(0)?;
+    let mut raw = bytes.to_vec();
+    for px in raw.as_chunks_mut::<4>().0 {
+        px.swap(0, 2);
+    }
+    RgbaImage::from_raw(w, h, raw)
 }
 
 /// Produce an exact aspect-matched center-cropped Metal BGRA `RenderImage` (biased slightly upward
@@ -1285,16 +1422,11 @@ pub fn crop_letterbox_bars(mut rgba: RgbaImage) -> RgbaImage {
 
 /// Decode JPEG/PNG/WebP bytes into a GPUI BGRA8 `RenderImage` at standard card size.
 pub fn decode_to_bgra_render_image(bytes: &[u8]) -> Option<Arc<RenderImage>> {
-    decode_rgba_and_bgra_sized(bytes, CARD_THUMB_MAX_W, CARD_THUMB_MAX_H).map(|(_, img)| img)
+    decode_bgra_and_dominant_sized(bytes, CARD_THUMB_MAX_W, CARD_THUMB_MAX_H).map(|(img, _)| img)
 }
 
-/// Decode and downscale (via fast `FilterType::Triangle`) into both compact straight RGBA
-/// source (for lazy `square`/`circle` derivation) and Metal-ready BGRA8 `RenderImage`.
-fn decode_rgba_and_bgra_sized(
-    bytes: &[u8],
-    max_w: u32,
-    max_h: u32,
-) -> Option<(RgbaImage, Arc<RenderImage>)> {
+/// Decode, trim YouTube 4:3 letterbox bars, and downscale via fast `FilterType::Triangle`.
+fn decode_rgba_sized(bytes: &[u8], max_w: u32, max_h: u32) -> Option<RgbaImage> {
     let mut rgba = image::load_from_memory(bytes).ok()?.to_rgba8();
     rgba = crop_letterbox_bars(rgba);
 
@@ -1305,9 +1437,20 @@ fn decode_rgba_and_bgra_sized(
         let nh = ((h as f32 * scale).round() as u32).max(1);
         rgba = imageops::resize(&rgba, nw, nh, imageops::FilterType::Triangle);
     }
+    Some(rgba)
+}
 
-    let full = rgba_to_bgra_render_image(rgba.clone());
-    Some((rgba, full))
+/// Decode and downscale directly into a Metal-ready BGRA8 `RenderImage` + dominant ambient RGB
+/// in-place, dropping the temporary `RgbaImage` immediately (zero duplicate bitmap in RAM, #376).
+fn decode_bgra_and_dominant_sized(
+    bytes: &[u8],
+    max_w: u32,
+    max_h: u32,
+) -> Option<(Arc<RenderImage>, [f32; 3])> {
+    let rgba = decode_rgba_sized(bytes, max_w, max_h)?;
+    let dominant_rgb = sample_dominant_rgb(&rgba);
+    let full = rgba_to_bgra_render_image(rgba);
+    Some((full, dominant_rgb))
 }
 
 #[cfg(test)]
@@ -1374,8 +1517,8 @@ mod tests {
                 pin_url.clone(),
                 ThumbSlot::new(
                     ThumbEntry::Ready(CachedThumbVariants {
-                        full: rgba_to_bgra_render_image(dummy_img.clone()),
-                        rgba_src: Arc::new(dummy_img),
+                        full: rgba_to_bgra_render_image(dummy_img),
+                        encoded_bytes: None,
                         dominant_rgb: [0.4, 0.5, 0.6],
                         square: None,
                         circle: None,
@@ -1453,12 +1596,12 @@ mod tests {
 
         let active_epoch = cache.begin_render_frame();
 
-        // Populate 150 widescreen thumbnails (> MAX_CACHED_THUMBNAILS=128) & 270 avatars (> 256)
+        // Populate 80 widescreen thumbnails (> MAX_CACHED_THUMBNAILS=56) & 150 avatars (> 128)
         // in the SAME active render frame: ZERO active images may be evicted or thrash!
-        let card_urls: Vec<String> = (0..150)
+        let card_urls: Vec<String> = (0..80)
             .map(|i| format!("https://i.ytimg.com/vi/active_card_{i}/mqdefault.jpg"))
             .collect();
-        let avatar_urls: Vec<String> = (0..270)
+        let avatar_urls: Vec<String> = (0..150)
             .map(|i| format!("https://yt3.ggpht.com/active_av_{i}=s88-c-k-c0x00ffffff-no-rj"))
             .collect();
 
@@ -1470,7 +1613,7 @@ mod tests {
                 ThumbSlot::new(
                     ThumbEntry::Ready(CachedThumbVariants {
                         full: rgba_to_bgra_render_image(dummy_card.clone()),
-                        rgba_src: Arc::new(dummy_card.clone()),
+                        encoded_bytes: None,
                         dominant_rgb: [0.4, 0.5, 0.6],
                         square: None,
                         circle: None,
@@ -1572,5 +1715,73 @@ mod tests {
 
         clear_disk_thumb_dir(&dir);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compressed_variants_omit_rgba_src_and_cap_large_circle_at_two() {
+        let cache = ThumbnailCache::new();
+        let ep = cache.begin_render_frame();
+
+        // Verify CachedThumbVariants stores compact compressed bytes (not uncompressed RgbaImage)
+        // and lazily builds & evicts large_circle so at most 2 remain resident (#376).
+        let mut urls = Vec::new();
+        for i in 0..4 {
+            let url = format!("https://i.ytimg.com/vi/disc_{i}/hqdefault.jpg");
+            let img = RgbaImage::from_pixel(64, 36, Rgba([40 + i * 30, 120, 200, 255]));
+            assert!(cache.begin_load(&url));
+            let mut guard = cache.inner.write();
+            guard.entries.insert(
+                url.clone(),
+                ThumbSlot::new(
+                    ThumbEntry::Ready(CachedThumbVariants {
+                        full: rgba_to_bgra_render_image(img),
+                        encoded_bytes: None,
+                        dominant_rgb: [0.3, 0.5, 0.8],
+                        square: None,
+                        circle: None,
+                        large_circle: None,
+                        hero_crop: None,
+                    }),
+                    ep,
+                ),
+            );
+            urls.push(url);
+        }
+
+        // Request 4 different Pulse Stage vinyl discs sequentially
+        for url in &urls {
+            let disc = cache.get_large_circle(url).expect("large_circle synthesized");
+            assert_eq!(disc.size(0).width.0 as u32, STAGE_DISC_DIAMETER_PX);
+            assert_eq!(disc.size(0).height.0 as u32, STAGE_DISC_DIAMETER_PX);
+        }
+
+        // At most MAX_CACHED_LARGE_CIRCLES (2) may remain resident across all entries,
+        // and the 2 evicted discs MUST be queued for window.drop_image(...)!
+        let live_large_circles = {
+            let guard = cache.inner.read();
+            guard
+                .entries
+                .values()
+                .filter(|slot| {
+                    matches!(
+                        slot.entry,
+                        ThumbEntry::Ready(ref v) if v.large_circle.is_some()
+                    )
+                })
+                .count()
+        };
+        assert_eq!(live_large_circles, MAX_CACHED_LARGE_CIRCLES);
+        let evicted = cache.drain_evicted();
+        assert_eq!(evicted.len(), 2);
+
+        // Verify compact dimensions & caps match #376 RAM targets
+        assert_eq!(CARD_THUMB_MAX_W, 448);
+        assert_eq!(CARD_THUMB_MAX_H, 252);
+        assert_eq!(HERO_THUMB_MAX_W, 960);
+        assert_eq!(HERO_THUMB_MAX_H, 540);
+        assert_eq!(MAX_CACHED_HERO_BACKDROPS, 6);
+        assert_eq!(MAX_CACHED_THUMBNAILS, 56);
+        assert_eq!(MAX_CACHED_AVATARS, 128);
+        assert!(std::mem::size_of::<CachedThumbVariants>() <= 128);
     }
 }

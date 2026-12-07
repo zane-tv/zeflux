@@ -1011,6 +1011,216 @@ fn render_downloads_pane(
                 .on_click(cx.listener(|shell, _, _, cx| shell.clear_local_cache(cx)))
                 .child(s.clear_cache),
         ))
+        // Native Rust Engine & Optional yt-dlp Fallback Card (#374)
+        .child(render_native_engine_card(shell, palette, cx))
+}
+
+fn render_native_engine_card(
+    shell: &ZefluxAppShell,
+    palette: &ZefluxPalette,
+    cx: &mut Context<ZefluxAppShell>,
+) -> impl IntoElement {
+    let s = shell.strings();
+    let busy = shell.ytdlp_install_busy;
+    let managed = shell.ytdlp_installed_managed;
+    let any = shell.ytdlp_installed_any;
+    let pct = (shell.ytdlp_install_progress * 100.0).clamp(0.0, 100.0);
+    let status_text = if busy {
+        format!("{} ({pct:.0}%)", s.ytdlp_installing)
+    } else if managed {
+        s.ytdlp_installed_managed.to_string()
+    } else if any {
+        s.ytdlp_installed_system.to_string()
+    } else {
+        s.ytdlp_not_installed.to_string()
+    };
+    let status_color = if busy {
+        gpui::rgb(0xff4704).into()
+    } else if any {
+        palette.semantic_sponsor
+    } else {
+        palette.text_muted
+    };
+    let action_label = if busy {
+        s.ytdlp_installing
+    } else if managed {
+        s.ytdlp_update_btn
+    } else {
+        s.ytdlp_install_btn
+    };
+    let err_opt = shell.ytdlp_install_error.clone();
+
+    div()
+        .w_full()
+        .p(px(14.0))
+        .rounded(px(16.0))
+        .bg(palette.panel)
+        .border_1()
+        .border_color(palette.border_hairline)
+        .flex()
+        .flex_col()
+        .gap(px(10.0))
+        // Header: Native Rust Engine + Active Badge
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(palette.text_primary)
+                                .child(s.native_engine_title),
+                        )
+                        .child(
+                            div()
+                                .px(px(7.0))
+                                .py(px(1.5))
+                                .rounded_full()
+                                .bg(palette.plate)
+                                .text_size(px(10.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(palette.semantic_sponsor)
+                                .whitespace_nowrap()
+                                .child(format!("● {}", s.native_engine_active)),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .line_height(px(16.0))
+                        .text_color(palette.text_muted)
+                        .child(s.native_engine_hint),
+                ),
+        )
+        .child(div().w_full().h(px(1.0)).bg(palette.border_hairline))
+        // Row 2: Optional yt-dlp Fallback status + Install/Update & Remove buttons
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(160.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(palette.text_primary)
+                                .child(s.optional_ytdlp_label),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(status_color)
+                                .child(status_text),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .when(managed && !busy, |row| {
+                            row.child(
+                                div()
+                                    .id("set-remove-ytdlp-btn")
+                                    .h(px(30.0))
+                                    .px(px(12.0))
+                                    .rounded_full()
+                                    .border_1()
+                                    .border_color(palette.border_strong)
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(palette.text_secondary)
+                                    .flex()
+                                    .items_center()
+                                    .whitespace_nowrap()
+                                    .cursor_pointer()
+                                    .hover(|st| st.bg(palette.plate).text_color(palette.text_primary))
+                                    .on_click(cx.listener(|shell, _, _, cx| {
+                                        shell.remove_optional_ytdlp_fallback(cx);
+                                    }))
+                                    .child(s.ytdlp_remove_btn),
+                            )
+                        })
+                        .child(
+                            div()
+                                .id("set-install-ytdlp-btn")
+                                .h(px(30.0))
+                                .px(px(13.0))
+                                .rounded_full()
+                                .bg(if busy {
+                                    palette.plate
+                                } else {
+                                    palette.cta_fill
+                                })
+                                .text_color(if busy {
+                                    palette.text_muted
+                                } else {
+                                    palette.cta_text
+                                })
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .flex()
+                                .items_center()
+                                .whitespace_nowrap()
+                                .when(!busy, |b| {
+                                    b.cursor_pointer().on_click(cx.listener(|shell, _, _, cx| {
+                                        shell.install_optional_ytdlp_fallback(cx);
+                                    }))
+                                })
+                                .child(action_label),
+                        ),
+                ),
+        )
+        // Live SHA-256 download progress bar
+        .when(busy, |card| {
+            card.child(
+                div()
+                    .w_full()
+                    .h(px(4.0))
+                    .rounded_full()
+                    .bg(palette.plate)
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .h_full()
+                            .w(gpui::relative(shell.ytdlp_install_progress.clamp(0.05, 1.0)))
+                            .rounded_full()
+                            .bg(gpui::rgb(0xff4704)),
+                    ),
+            )
+        })
+        // Inline error message if download/SHA-256 verification fails
+        .when_some(err_opt, |card, err| {
+            card.child(
+                div()
+                    .w_full()
+                    .text_size(px(11.5))
+                    .text_color(gpui::rgb(0xff4704))
+                    .child(clean_clamp(&err, 120)),
+            )
+        })
 }
 
 fn render_accounts_pane(

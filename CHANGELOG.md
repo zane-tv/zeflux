@@ -6,6 +6,24 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.6.0] — 2026-12-07
+
+### Added — 99% Native Rust YouTube Engine (Zero Python Bundled)
+- **Zero-Python Slim All-in-One Bundles (`-42.6%` lighter):** Dropped bundled `yt-dlp` and `Python.framework` by default (`INCLUDE_YTDLP=0`), bundling **ONLY static `ffmpeg` + `ffprobe`** across macOS, Windows, and Linux — shrinking macOS `.app` from `190 MB → 109 MB` (`-81 MB`) and `.dmg` from `84.68 MiB → 48.58 MiB` (`-36.1 MiB`) with zero startup warnings and zero setup.
+- **Multi-Client Pure-Rust InnerTube Stream Cascade (`342.5 ms` live playback):** Automatically cascades `ANDROID_VR` (`1.61.48`) → `IOS` (`20.10.4` + native live `hlsManifestUrl` support) → Authenticated `/player` (`ANDROID_VR` / `TVHTML5_SIMPLY_EMBEDDED_PLAYER` / `WEB` for private, age-gated, and members-only streams) in pure Rust — `37.8×` faster than `v0.4.0` without ever spawning Python.
+- **100% Native Rust Parallel Offline Downloader:** Streams audio (and video concurrently via `tokio::join!`) + cover art using adaptive `2 MiB` HTTP `Range` chunks with live progress, speed, ETA, and instant `.part` cancellation, then muxes & tags (`M4A`, `OPUS`, `MP3`, `720p`–`4K` MP4) directly with bundled `ffmpeg`.
+- **Pure-Rust Browser Cookie Reader (`zeflux-core::browser_cookies`):** Zero-new-dependency native SQLite & crypto reader (`PBKDF2-HMAC-SHA1`, `AES-128-CBC`, Chromium DB v24+ 32-byte host-hash stripping) reading Firefox across macOS/Windows/Linux and Chrome/Edge/Brave/Arc on macOS in `~30 ms` without `yt-dlp`.
+- **Optional 1-Click SHA-256 `yt-dlp` Fallback (`Settings → Downloads`):** For edge-case streams, users can optionally install, update, or remove standalone `yt-dlp` right inside Settings with mandatory `SHA2-256SUMS` verification into `app_data/bin/`.
+- **Sticky Headers (`~52px`), Dual-Scroll Playlists & Floating Back-to-Top (`↑`):** Pinned translucent headers across **Watch**, **Listen**, **Library**, and **Channel** (click title or active filter/tab to jump to top), floating `36×36` frosted-glass `↑` pill past `320px`, and true dual-pane independent scrolling in `Library → Playlists` with a collapsible `+ Import YouTube` bar.
+
+### Performance — Massive RAM & Metal VRAM Optimization
+- **-41% to -56% Physical Footprint & -69% to -72% Metal `IOAccelerator` VRAM:** Eliminated duplicate uncompressed `rgba_src: Arc<RgbaImage>` from RAM (replaced with 50× smaller compressed `encoded_bytes`), right-sized Retina card (`448×252`) & hero (`960×540`, max `6`) textures, tightened LRU caps (`56` thumbs / `128` avatars / `2` `large_circle`) with complete `window.drop_image` atlas eviction — slashing Watch+Listen+Library footprint from `540.8 MB` (`730.5 MB` peak) down to **`319.4 MB` (`322.9 MB` peak, `-55.8%`)**, Watch idle to **`288 MB` (`-46.7%`)**, live 1080p to **`324.6 MB` (`328.8 MB` peak)**, and Metal `IOAccelerator` VRAM from `190.8 MB` down to **`53.0 – 59.4 MB` (`-72.2%`)**.
+
+### Fixed
+- **Private & YouTube Music Playlist Loading:** Fixed 2026 `FEplaylist_aggregation` `lockupViewModel` playlist ID resolution (`watchEndpoint`/`browseEndpoint` priority over `contentId`), added authenticated `WEB_REMIX` (`music.youtube.com`) browse fallback + `musicPlaylistShelfRenderer` parsing, returned valid empty playlists cleanly, passed authenticated `--cookies` on optional `yt-dlp` fallback, and added user-friendly unavailable-playlist messaging.
+- **Vietnamese `Library → Playlists` Overflow & Sticky Header Width:** Locked all 4 main scroll views and Sticky Headers strictly to `content_width` with proper flex hosts so tabs (`Nhạc đã thích`), toolbars, and detail panels never clip or collapse horizontally in EN or VI.
+- **macOS DMG CI Resilience:** Wrapped `hdiutil create` in a 3-attempt retry loop with symlink-preserving `cp -RP` to eliminate transient Spotlight `Resource busy` build flakes.
+
 ## [0.5.1] — 2026-12-07
 
 ### Performance — Instant Playback & Whole-App Optimization

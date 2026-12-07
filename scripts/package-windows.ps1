@@ -99,7 +99,11 @@ try {
             & (Join-Path $ScriptDir "fetch-runtime-tools.ps1") `
                 -TargetTriple $ToolsTarget `
                 -OutDir $StageBinDir
-            foreach ($Required in @("ffmpeg.exe", "ffprobe.exe", "yt-dlp.exe", "FFMPEG-LICENSE.txt", "_internal")) {
+            $RequiredTools = @("ffmpeg.exe", "ffprobe.exe", "FFMPEG-LICENSE.txt")
+            if ($env:INCLUDE_YTDLP -eq "1") {
+                $RequiredTools += @("yt-dlp.exe", "_internal")
+            }
+            foreach ($Required in $RequiredTools) {
                 $ToolPath = Join-Path $StageBinDir $Required
                 if (-not (Test-Path $ToolPath)) {
                     throw "Expected bundled tool missing from staging directory: $ToolPath"

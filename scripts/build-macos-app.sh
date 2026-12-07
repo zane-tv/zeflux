@@ -351,17 +351,30 @@ codesign --verify --deep --strict "$APP_BUNDLE"
 echo "==> [6/6] Building & verifying macOS drag-and-drop installer DMG ($DMG_PATH)..."
 DMG_STAGE="$WORK_DIR/dmg-stage"
 mkdir -p "$DMG_STAGE"
-cp -R "$APP_BUNDLE" "$DMG_STAGE/"
+cp -RP "$APP_BUNDLE" "$DMG_STAGE/"
 ln -s /Applications "$DMG_STAGE/Applications"
 
 rm -f "$DMG_PATH"
-hdiutil create \
-  -volname "$APP_NAME" \
-  -srcfolder "$DMG_STAGE" \
-  -ov \
-  -format UDZO \
-  -imagekey zlib-level=9 \
-  "$DMG_PATH" >/dev/null
+DMG_CREATED=0
+for attempt in 1 2 3; do
+  if hdiutil create \
+    -volname "$APP_NAME" \
+    -srcfolder "$DMG_STAGE" \
+    -ov \
+    -format UDZO \
+    -imagekey zlib-level=9 \
+    "$DMG_PATH" >/dev/null; then
+    DMG_CREATED=1
+    break
+  fi
+  echo "    WARN: hdiutil create failed (attempt ${attempt}/3, likely Spotlight busy); retrying in 3s..." >&2
+  rm -f "$DMG_PATH"
+  sleep 3
+done
+if [[ "$DMG_CREATED" != "1" ]]; then
+  echo "ERROR: hdiutil create failed after 3 attempts" >&2
+  exit 1
+fi
 hdiutil verify "$DMG_PATH" >/dev/null
 
 echo ""
