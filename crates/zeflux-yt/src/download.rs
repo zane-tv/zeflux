@@ -32,6 +32,7 @@ use uuid::Uuid;
 use zeflux_core::{DownloadKind, DownloadRecord, DownloadStatus, MediaItem, ZefluxStore};
 
 const MAX_CONCURRENT_DOWNLOADS: usize = 3;
+const MAX_IN_MEMORY_DOWNLOAD_JOBS: usize = 128;
 const OUTPUT_PATH_MARKER: &str = "ZEFLUX_OUTPUT_PATH:";
 
 /// Adaptive `2 MiB` HTTP `Range` chunk size for native Rust YouTube downloads
@@ -756,6 +757,19 @@ impl DownloadManager {
         {
             let mut jobs = self.inner.jobs.write();
             jobs.insert(0, record.clone());
+            // Keep in-memory history bounded while preserving every active job.
+            if jobs.len() > MAX_IN_MEMORY_DOWNLOAD_JOBS {
+                let mut kept_inactive = 0usize;
+                jobs.retain(|j| {
+                    if j.status.is_active() {
+                        true
+                    } else {
+                        kept_inactive += 1;
+                        kept_inactive <= MAX_IN_MEMORY_DOWNLOAD_JOBS
+                    }
+                });
+                jobs.shrink_to_fit();
+            }
         }
         {
             let mut cancellers = self.inner.cancellers.write();
@@ -1467,6 +1481,9 @@ impl DownloadManager {
 
         if let Some(total) = known_total.filter(|&n| n > 0 && n <= MAX_NATIVE_STREAM_BYTES) {
             let chunks = plan_range_chunks(total, NATIVE_DOWNLOAD_CHUNK_BYTES);
+            // Reuse a single chunk buffer across all 2 MiB ranges to avoid multi-hundred-MB alloc churn.
+            let initial_buf_cap = total.min(NATIVE_DOWNLOAD_CHUNK_BYTES) as usize;
+            let mut buf = Vec::with_capacity(initial_buf_cap);
             for (start, end) in chunks {
                 if *cancel_rx.borrow() {
                     bail!("Cancelled");
@@ -1507,7 +1524,7 @@ impl DownloadManager {
                     };
 
                     let mut resp = resp;
-                    let mut buf = Vec::with_capacity(expected_len as usize);
+                    buf.clear();
                     let mut stream_err: Option<String> = None;
 
                     loop {

@@ -253,24 +253,19 @@ fn pbkdf2_hmac_sha1(password: &[u8], salt: &[u8], iterations: u32, out: &mut [u8
         return;
     }
 
-    let mut salt_block = Vec::with_capacity(salt.len().saturating_add(4));
-    salt_block.extend_from_slice(salt);
-    salt_block.extend_from_slice(&[0u8; 4]);
+    // Precompute HMAC-SHA1 inner/outer padded key states once so every PBKDF2 iteration
+    // executes strictly on the stack with zero heap allocations and 2× fewer SHA-1 blocks.
+    let hmac = HmacSha1Key::new(password);
 
     let mut block_index: u32 = 1;
     let mut offset = 0usize;
 
     while offset < out.len() {
-        let len_start = salt.len();
-        if let Some(tail) = salt_block.get_mut(len_start..len_start + 4) {
-            tail.copy_from_slice(&block_index.to_be_bytes());
-        }
-
-        let mut u = hmac_sha1(password, &salt_block);
+        let mut u = hmac.mac_two_parts(salt, &block_index.to_be_bytes());
         let mut t = u;
 
         for _ in 1..iterations {
-            u = hmac_sha1(password, &u);
+            u = hmac.mac(&u);
             for (dst, src) in t.iter_mut().zip(u) {
                 *dst ^= src;
             }
@@ -286,51 +281,153 @@ fn pbkdf2_hmac_sha1(password: &[u8], salt: &[u8], iterations: u32, out: &mut [u8
     }
 }
 
-fn hmac_sha1(key: &[u8], data: &[u8]) -> [u8; 20] {
-    let mut key_block = [0u8; 64];
-    if key.len() > 64 {
-        let digest = sha1_bytes(key);
-        key_block[..20].copy_from_slice(&digest);
-    } else if let Some(dst) = key_block.get_mut(..key.len()) {
-        dst.copy_from_slice(key);
-    }
-
-    let mut ipad = [0x36u8; 64];
-    let mut opad = [0x5cu8; 64];
-    for ((ip, op), k) in ipad.iter_mut().zip(opad.iter_mut()).zip(key_block) {
-        *ip ^= k;
-        *op ^= k;
-    }
-
-    let mut inner_input = Vec::with_capacity(64 + data.len());
-    inner_input.extend_from_slice(&ipad);
-    inner_input.extend_from_slice(data);
-    let inner_digest = sha1_bytes(&inner_input);
-
-    let mut outer_input = [0u8; 84];
-    outer_input[..64].copy_from_slice(&opad);
-    outer_input[64..84].copy_from_slice(&inner_digest);
-    sha1_bytes(&outer_input)
+struct HmacSha1Key {
+    inner_base: Sha1State,
+    outer_base: Sha1State,
 }
 
-fn sha1_bytes(data: &[u8]) -> [u8; 20] {
-    let mut h0: u32 = 0x6745_2301;
-    let mut h1: u32 = 0xEFCD_AB89;
-    let mut h2: u32 = 0x98BA_DCFE;
-    let mut h3: u32 = 0x1032_5476;
-    let mut h4: u32 = 0xC3D2_E1F0;
+impl HmacSha1Key {
+    fn new(key: &[u8]) -> Self {
+        let mut key_block = [0u8; 64];
+        if key.len() > 64 {
+            let mut hasher = Sha1State::new();
+            hasher.update(key);
+            let digest = hasher.finalize();
+            key_block[..20].copy_from_slice(&digest);
+        } else if let Some(dst) = key_block.get_mut(..key.len()) {
+            dst.copy_from_slice(key);
+        }
 
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut msg = Vec::with_capacity((data.len() + 9 + 63) & !63);
-    msg.extend_from_slice(data);
-    msg.push(0x80);
-    while msg.len() % 64 != 56 {
-        msg.push(0x00);
+        let mut ipad = [0x36u8; 64];
+        let mut opad = [0x5cu8; 64];
+        for ((ip, op), k) in ipad.iter_mut().zip(opad.iter_mut()).zip(key_block) {
+            *ip ^= k;
+            *op ^= k;
+        }
+
+        let mut inner_base = Sha1State::new();
+        inner_base.update(&ipad);
+        let mut outer_base = Sha1State::new();
+        outer_base.update(&opad);
+
+        Self {
+            inner_base,
+            outer_base,
+        }
     }
-    msg.extend_from_slice(&bit_len.to_be_bytes());
 
-    let mut w = [0u32; 80];
-    for chunk in msg.as_chunks::<64>().0 {
+    fn mac(&self, data: &[u8]) -> [u8; 20] {
+        let mut inner = self.inner_base;
+        inner.update(data);
+        let inner_digest = inner.finalize();
+
+        let mut outer = self.outer_base;
+        outer.update(&inner_digest);
+        outer.finalize()
+    }
+
+    fn mac_two_parts(&self, part_a: &[u8], part_b: &[u8]) -> [u8; 20] {
+        let mut inner = self.inner_base;
+        inner.update(part_a);
+        inner.update(part_b);
+        let inner_digest = inner.finalize();
+
+        let mut outer = self.outer_base;
+        outer.update(&inner_digest);
+        outer.finalize()
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Sha1State {
+    state: [u32; 5],
+    buffer: [u8; 64],
+    buffer_len: usize,
+    total_bytes: u64,
+}
+
+impl Sha1State {
+    fn new() -> Self {
+        Self {
+            state: [
+                0x6745_2301,
+                0xEFCD_AB89,
+                0x98BA_DCFE,
+                0x1032_5476,
+                0xC3D2_E1F0,
+            ],
+            buffer: [0u8; 64],
+            buffer_len: 0,
+            total_bytes: 0,
+        }
+    }
+
+    fn update(&mut self, mut data: &[u8]) {
+        self.total_bytes = self.total_bytes.saturating_add(data.len() as u64);
+
+        if self.buffer_len > 0 {
+            let space = 64usize.saturating_sub(self.buffer_len);
+            let take = data.len().min(space);
+            if let (Some(dst), Some(src)) = (
+                self.buffer.get_mut(self.buffer_len..self.buffer_len + take),
+                data.get(..take),
+            ) {
+                dst.copy_from_slice(src);
+            }
+            self.buffer_len += take;
+            data = data.get(take..).unwrap_or(&[]);
+
+            if self.buffer_len == 64 {
+                let block = self.buffer;
+                Self::compress(&mut self.state, &block);
+                self.buffer_len = 0;
+            }
+        }
+
+        let (blocks, remainder) = data.as_chunks::<64>();
+        for block in blocks {
+            Self::compress(&mut self.state, block);
+        }
+
+        if !remainder.is_empty() {
+            if let Some(dst) = self.buffer.get_mut(..remainder.len()) {
+                dst.copy_from_slice(remainder);
+            }
+            self.buffer_len = remainder.len();
+        }
+    }
+
+    fn finalize(mut self) -> [u8; 20] {
+        let bit_len = self.total_bytes.wrapping_mul(8);
+        let mut block = [0u8; 64];
+        let filled = self.buffer_len.min(64);
+        if let (Some(dst), Some(src)) = (block.get_mut(..filled), self.buffer.get(..filled)) {
+            dst.copy_from_slice(src);
+        }
+
+        if let Some(slot) = block.get_mut(filled) {
+            *slot = 0x80;
+        }
+
+        if filled >= 56 {
+            Self::compress(&mut self.state, &block);
+            block = [0u8; 64];
+        }
+
+        if let Some(len_slot) = block.get_mut(56..64) {
+            len_slot.copy_from_slice(&bit_len.to_be_bytes());
+        }
+        Self::compress(&mut self.state, &block);
+
+        let mut out = [0u8; 20];
+        for (dst, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(self.state) {
+            *dst = word.to_be_bytes();
+        }
+        out
+    }
+
+    fn compress(state: &mut [u32; 5], chunk: &[u8; 64]) {
+        let mut w = [0u32; 80];
         for (dst, word) in w.iter_mut().zip(chunk.as_chunks::<4>().0) {
             *dst = u32::from_be_bytes(*word);
         }
@@ -344,7 +441,7 @@ fn sha1_bytes(data: &[u8]) -> [u8; 20] {
             }
         }
 
-        let (mut a, mut b, mut c, mut d, mut e) = (h0, h1, h2, h3, h4);
+        let [mut a, mut b, mut c, mut d, mut e] = *state;
         for (i, &wi) in w.iter().enumerate() {
             let (f, k) = match i {
                 0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999),
@@ -365,19 +462,12 @@ fn sha1_bytes(data: &[u8]) -> [u8; 20] {
             a = temp;
         }
 
-        h0 = h0.wrapping_add(a);
-        h1 = h1.wrapping_add(b);
-        h2 = h2.wrapping_add(c);
-        h3 = h3.wrapping_add(d);
-        h4 = h4.wrapping_add(e);
+        state[0] = state[0].wrapping_add(a);
+        state[1] = state[1].wrapping_add(b);
+        state[2] = state[2].wrapping_add(c);
+        state[3] = state[3].wrapping_add(d);
+        state[4] = state[4].wrapping_add(e);
     }
-
-    let mut out = [0u8; 20];
-    let state = [h0, h1, h2, h3, h4];
-    for (dst, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(state) {
-        *dst = word.to_be_bytes();
-    }
-    out
 }
 
 /// Decrypts an AES-128-CBC ciphertext with strict PKCS#7 unpadding (FIPS-197, pure Rust).

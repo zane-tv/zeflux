@@ -91,6 +91,25 @@ pub struct CaptionTrack {
     pub is_auto: bool,
 }
 
+/// Cap retained caption tracks per resolved video to avoid storing 150–200+ auto-translated
+/// subtitle URLs (~70–100 KB each) inside the in-memory stream cache.
+/// Prioritizes manual subtitles, English/Vietnamese tracks, and `json3` format (`<= 16` total).
+pub fn prune_caption_tracks(mut tracks: Vec<CaptionTrack>) -> Vec<CaptionTrack> {
+    const MAX_RETAINED_CAPTION_TRACKS: usize = 16;
+    if tracks.len() <= MAX_RETAINED_CAPTION_TRACKS {
+        return tracks;
+    }
+    tracks.sort_by_key(|t| {
+        let lower = t.lang.to_ascii_lowercase();
+        let is_priority_lang = lower.starts_with("en") || lower.starts_with("vi");
+        let is_json3 = t.ext == "json3";
+        (t.is_auto, !is_priority_lang, !is_json3)
+    });
+    tracks.truncate(MAX_RETAINED_CAPTION_TRACKS);
+    tracks.shrink_to_fit();
+    tracks
+}
+
 /// Fully resolved YouTube stream bundle produced by InnerTube `/player` fast-path or `yt-dlp`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ResolvedMedia {
@@ -639,6 +658,8 @@ pub fn parse_ytdlp_info_json_with_max_height(
             available_qualities.push(h);
         }
     }
+
+    let caption_tracks = prune_caption_tracks(caption_tracks);
 
     Ok(ResolvedMedia {
         item,

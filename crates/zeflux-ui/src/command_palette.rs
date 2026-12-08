@@ -1,11 +1,16 @@
 use crate::actions::SEARCH_KEY_CONTEXT;
+use crate::loading::{render_liquid_arc_spinner, render_track_list_skeleton};
 use crate::state::{ContextMenuOrigin, ZefluxAppShell};
 use crate::text::clean_clamp;
+use crate::views::search_sort_label;
 use gpui::{
     canvas, div, img, point, prelude::*, px, rgb, rgba, BoxShadow, Context, ElementInputHandler,
     FontWeight, MouseButton, ObjectFit, SharedString, Window,
 };
-use zeflux_core::{model::format_duration, DownloadKind, PlaybackMode, ZefluxPalette};
+use zeflux_core::{
+    model::format_duration, sort_media_indices_by_search, DownloadKind, PlaybackMode, SearchSort,
+    ZefluxPalette,
+};
 use zeflux_gpu::{paint_brand_mark, paint_glass_panel_rim};
 use zeflux_yt::parse_youtube_url;
 
@@ -34,6 +39,12 @@ pub fn render_command_palette(
     let glass_t = shell.glass_t;
     let lighting_aura = shell.active_lighting_aura_rgb();
     let beat_pulse = shell.metrics.beat_pulse;
+    let s = shell.strings();
+    let pal = *palette;
+    let active_search_sort = shell.search_sort;
+    let show_sort_strip = !query.trim().is_empty() && !is_url;
+    let loading_phase = shell.loading_anim_phase;
+    let reduced_motion = shell.is_reduced_motion();
 
     let quick_actions: [(&str, &str); 9] = [
         ("Switch Video / Audio", "M"),
@@ -194,14 +205,18 @@ pub fn render_command_palette(
                                         )
                                         .into_any_element()
                                 } else {
+                                    let query_overflow_tail = query.chars().count() > 42;
                                     div()
+                                        .flex_1()
                                         .flex()
                                         .flex_row()
                                         .items_center()
                                         .min_w_0()
                                         .overflow_hidden()
+                                        .when(query_overflow_tail, |r| r.justify_end())
                                         .child(
                                             div()
+                                                .flex_none()
                                                 .px(if shell.input_select_all {
                                                     px(4.0)
                                                 } else {
@@ -305,6 +320,58 @@ pub fn render_command_palette(
                                 ),
                         ),
                 )
+                // Compact 34px 1-Tap Search Sort Chip Strip (Relevance | Newest | Views | Longest | Shortest) (#412)
+                .when(show_sort_strip, |card| {
+                    card.child(
+                        div()
+                            .w_full()
+                            .h(px(34.0))
+                            .px(px(14.0))
+                            .border_b_1()
+                            .border_color(palette.border_hairline)
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(5.0))
+                            .children(SearchSort::ALL.into_iter().enumerate().map(|(idx, opt)| {
+                                let is_sel = active_search_sort == opt;
+                                div()
+                                    .id(SharedString::from(format!("cmd-sort-chip-{idx}")))
+                                    .flex_none()
+                                    .h(px(22.0))
+                                    .px(px(9.0))
+                                    .rounded_full()
+                                    .bg(if is_sel {
+                                        pal.cta_fill
+                                    } else {
+                                        pal.plate
+                                    })
+                                    .text_color(if is_sel {
+                                        pal.cta_text
+                                    } else {
+                                        pal.text_secondary
+                                    })
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .flex()
+                                    .items_center()
+                                    .whitespace_nowrap()
+                                    .cursor_pointer()
+                                    .hover(move |st| {
+                                        if is_sel {
+                                            st
+                                        } else {
+                                            st.text_color(pal.text_primary)
+                                        }
+                                    })
+                                    .on_click(cx.listener(move |shell, _, window, cx| {
+                                        window.focus(&shell.search_focus);
+                                        shell.set_search_sort(opt, cx);
+                                    }))
+                                    .child(search_sort_label(opt, &s))
+                            })),
+                    )
+                })
                 // Results / Actions List (with Infinite Scroll tracking)
                 .child(
                     div()
@@ -388,19 +455,27 @@ pub fn render_command_palette(
                         })
                         .when(shell.cmd_searching, |list| {
                             list.child(
-                                div()
-                                    .px(px(12.0))
-                                    .py(px(12.0))
-                                    .text_size(px(12.5))
-                                    .text_color(palette.text_muted)
-                                    .child("Searching…"),
+                                div().p(px(4.0)).child(render_track_list_skeleton(
+                                    5,
+                                    false,
+                                    loading_phase,
+                                    reduced_motion,
+                                    palette,
+                                    shell.atmosphere_t,
+                                )),
                             )
                         })
                         // Live YouTube/Music search results (Acoustic Circle for Music, 16:9 for Video + Infinite Scroll)
-                        .when(!is_url && !shell.cmd_search_results.is_empty(), |list| {
-                            let s = shell.strings();
-                            list.children(shell.cmd_search_results.iter().enumerate().map(
-                                |(idx, item)| {
+                        .when(
+                            !is_url && !shell.cmd_searching && !shell.cmd_search_results.is_empty(),
+                            |list| {
+                                let sorted_indices = sort_media_indices_by_search(
+                                    &shell.cmd_search_results,
+                                    shell.search_sort,
+                                );
+                                list.children(sorted_indices.into_iter().enumerate().map(
+                                    |(idx, orig_idx)| {
+                                        let item = &shell.cmd_search_results[orig_idx];
                                     let active = selected == idx;
                                     let is_audio_res = item.is_music || music_only;
                                     let thumb = if is_audio_res {
@@ -559,17 +634,26 @@ pub fn render_command_palette(
                                                 .text_size(px(11.5))
                                                 .text_color(palette.text_muted)
                                                 .flex()
+                                                .flex_row()
                                                 .items_center()
-                                                .cursor_pointer()
-                                                .hover(|st| st.bg(palette.plate))
-                                                .on_click(cx.listener(|shell, _, _, cx| {
-                                                    shell.load_more_command_search(cx);
-                                                }))
-                                                .child(if shell.cmd_loading_more {
-                                                    s.loading_more
-                                                } else {
-                                                    s.load_more
-                                                }),
+                                                .gap(px(6.0))
+                                                .when(!shell.cmd_loading_more, |b| {
+                                                    b.cursor_pointer()
+                                                        .hover(|st| st.bg(palette.plate))
+                                                        .on_click(cx.listener(|shell, _, _, cx| {
+                                                            shell.load_more_command_search(cx);
+                                                        }))
+                                                })
+                                                .when(shell.cmd_loading_more, |b| {
+                                                    b.child(render_liquid_arc_spinner(
+                                                        12.0,
+                                                        1.5,
+                                                        palette.text_muted,
+                                                        loading_phase,
+                                                        reduced_motion,
+                                                    ))
+                                                })
+                                                .child(s.load_more),
                                         ),
                                 )
                             })

@@ -10,9 +10,9 @@ pub use canvas::{
 };
 pub use shader_engine::{
     combined_wgsl_source, preferred_wgpu_backends, replace_render_image_slot,
-    resolve_target_extent, LazyShaderEngine, RenderBackend, RenderedShaderFrame, ShaderBenchResult,
-    ShaderEngine, ShaderRenderRequest, AURORA_WGSL, COMMON_WGSL, LYRICS_BG_WGSL, ORB_WGSL,
-    SILK_WGSL,
+    resolve_target_extent, resolve_target_extent_for_mode, LazyShaderEngine, RenderBackend,
+    RenderedShaderFrame, ShaderBenchResult, ShaderEngine, ShaderRenderRequest, AURORA_WGSL,
+    COMMON_WGSL, LYRICS_BG_WGSL, ORB_WGSL, SILK_WGSL,
 };
 pub use uniforms::{
     scene_seed_from_id, AudioFrameUniforms, EGGSHELL_RGB, OBSIDIAN_RGB, SPARK_EMBER_RGB,
@@ -359,6 +359,78 @@ mod tests {
             .render_image(&active)
             .expect("render after release_targets must succeed");
         assert_eq!(img.frame_count(), 1);
+
+        // release_device tears down the entire wgpu device & shader pipelines back to 0 MB standby
+        // and transparently re-initializes if a WGSL visualizer renders again later
+        lazy.release_device();
+        assert!(!lazy.is_initialized());
+        assert_eq!(lazy.backend(), None);
+        assert_eq!(lazy.adapter_name(), "Standby");
+        let revived = lazy
+            .render_image(&active)
+            .expect("render after release_device must re-init cleanly");
+        assert!(lazy.is_initialized());
+        assert_eq!(revived.frame_count(), 1);
+    }
+
+    #[test]
+    fn shader_pipelines_compile_lazily_and_lyrics_uses_compact_resolution() {
+        let engine = ShaderEngine::new();
+        // Zero WGSL shaders should be compiled until first draw!
+        assert_eq!(engine.compiled_pipeline_count(), 0);
+
+        let mut buf = Vec::new();
+        let orb_req = ShaderRenderRequest {
+            mode: VisualizerMode::Orb,
+            logical_width: 1280,
+            logical_height: 800,
+            dpi_scale: 2.0,
+            eco_policy: EcoRenderPolicy::Full120Fps,
+            ..Default::default()
+        };
+        let (ow, oh, backend) = engine
+            .render_into(&orb_req, &mut buf)
+            .expect("orb render_into");
+        assert!(ow <= 1280 && oh <= 800, "Orb must avoid 4x Retina oversampling ({ow}x{oh})");
+        if backend.is_gpu() {
+            assert_eq!(
+                engine.compiled_pipeline_count(),
+                1,
+                "Only Orb pipeline should be compiled on first draw"
+            );
+        }
+
+        // Lyrics soft-gradient optical backdrop renders at ultra-compact <=640x420 (< 1.1 MiB)
+        let lyrics_req = ShaderRenderRequest {
+            mode: VisualizerMode::Lyrics,
+            ..orb_req
+        };
+        let (lw, lh, _) = engine
+            .render_into(&lyrics_req, &mut buf)
+            .expect("lyrics render_into");
+        assert!(
+            lw <= 640 && lh <= 420,
+            "Lyrics backdrop should use compact soft-gradient cap, got {lw}x{lh}"
+        );
+        assert!(
+            (lw * lh * 4) <= 1_100_000,
+            "Lyrics frame should stay under 1.1 MB"
+        );
+        if backend.is_gpu() {
+            assert_eq!(engine.compiled_pipeline_count(), 2);
+        }
+
+        // Pulse returns None from mode-aware extent helper too
+        assert_eq!(
+            resolve_target_extent_for_mode(
+                VisualizerMode::Pulse,
+                1280,
+                800,
+                2.0,
+                EcoRenderPolicy::Full120Fps
+            ),
+            None
+        );
     }
 
     #[test]

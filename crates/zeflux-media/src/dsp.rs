@@ -591,6 +591,11 @@ pub struct RtDspGraph {
     /// Low-pass state for keeping sub-bass < 120 Hz mono during M/S spatial widening.
     side_lp_state: f64,
     side_lp_alpha: f64,
+    /// Cached per-block control parameters refreshed in `sync_from_atomics()` (avoids 192k/sec per-sample atomic loads).
+    cached_bypass: bool,
+    cached_lufs_normalize: bool,
+    cached_target_lufs: f64,
+    cached_spatial_width: f64,
 }
 
 impl RtDspGraph {
@@ -607,10 +612,14 @@ impl RtDspGraph {
             ramp_alpha: 1.0 - (-1.0 / (0.015 * sr)).exp(), // 15ms click-free ramp
             side_lp_state: 0.0,
             side_lp_alpha: 1.0 - (-2.0 * PI * 120.0 / sr).exp(),
+            cached_bypass: false,
+            cached_lufs_normalize: true,
+            cached_target_lufs: -14.0,
+            cached_spatial_width: 1.0,
         }
     }
 
-    /// Synchronize EQ coefficients & preamp target from lock-free atomics when changed.
+    /// Synchronize EQ coefficients, preamp target & DSP control flags from lock-free atomics when changed.
     #[inline]
     pub fn sync_from_atomics(&mut self, state: &AtomicDspState) {
         let gen = state.eq_generation();
@@ -618,6 +627,10 @@ impl RtDspGraph {
             self.eq.set_gains(state.eq_gains_db());
             let preamp_db = state.preamp_db().clamp(-12.0, 12.0) as f64;
             self.target_preamp = 10.0_f64.powf(preamp_db / 20.0);
+            self.cached_bypass = state.bypass();
+            self.cached_lufs_normalize = state.lufs_normalize();
+            self.cached_target_lufs = state.target_lufs() as f64;
+            self.cached_spatial_width = state.spatial_width() as f64;
             self.last_eq_gen = gen;
         }
     }
@@ -637,7 +650,7 @@ impl RtDspGraph {
         &mut self,
         left: f32,
         right: f32,
-        state: &AtomicDspState,
+        _state: &AtomicDspState,
     ) -> (f32, f32) {
         let dry_l = sanitize_f64(left as f64);
         let dry_r = sanitize_f64(right as f64);
@@ -646,7 +659,7 @@ impl RtDspGraph {
         self.smoothed_preamp += self.ramp_alpha * (self.target_preamp - self.smoothed_preamp);
 
         // Smooth bypass crossfade per sample (1.0 = wet active, 0.0 = bypassed)
-        let target_wet = if state.bypass() { 0.0 } else { 1.0 };
+        let target_wet = if self.cached_bypass { 0.0 } else { 1.0 };
         self.eq_wet_mix += self.ramp_alpha * (target_wet - self.eq_wet_mix);
 
         // Always keep biquad state warm even when bypassing so un-bypassing has zero transient thump
@@ -659,7 +672,7 @@ impl RtDspGraph {
         let mut r = dry_r + (wet_r - dry_r) * mix;
 
         // Stereo M/S spatial width with bass-mono coherence below 120 Hz
-        let width = state.spatial_width() as f64;
+        let width = self.cached_spatial_width;
         if (width - 1.0).abs() > 0.005 {
             let mid = 0.5 * (l + r);
             let side = 0.5 * (l - r);
@@ -674,8 +687,8 @@ impl RtDspGraph {
         let (out_l, out_r) = self.limiter.process_stereo(
             l,
             r,
-            state.lufs_normalize(),
-            state.target_lufs() as f64,
+            self.cached_lufs_normalize,
+            self.cached_target_lufs,
         );
         ((out_l as f32).clamp(-1.0, 1.0), (out_r as f32).clamp(-1.0, 1.0))
     }

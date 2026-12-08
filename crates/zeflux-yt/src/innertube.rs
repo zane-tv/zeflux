@@ -1,45 +1,84 @@
+use crate::download::extract_clen_from_url;
 use crate::http::{
     is_valid_channel_id, read_bounded_json, shared_http_client, MAX_RESPONSE_BYTES,
 };
 use crate::text::sanitize_display_text;
-use crate::ytdlp::{CaptionTrack, ResolvedMedia, YtDlpResolver};
+use crate::ytdlp::{prune_caption_tracks, CaptionTrack, ResolvedMedia, YtDlpResolver};
 use anyhow::{anyhow, Context, Result};
 use reqwest::header::HeaderMap;
 use reqwest::Client;
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tracing::debug;
 use url::Url;
-use zeflux_core::{Chapter, MediaItem, StreamFormat};
+use zeflux_core::{
+    sort_media_indices_by_feed, sort_media_indices_by_search, ChannelVideoSort, Chapter, FeedSort,
+    MediaItem, SearchSort, StreamFormat,
+};
 
 const YT_WEB_SEARCH_URL: &str = "https://www.youtube.com/youtubei/v1/search?prettyPrint=false";
 const YT_WEB_BROWSE_URL: &str = "https://www.youtube.com/youtubei/v1/browse?prettyPrint=false";
 const YT_WEB_NEXT_URL: &str = "https://www.youtube.com/youtubei/v1/next?prettyPrint=false";
 const YT_PLAYER_URL: &str = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false";
+const YT_VISITOR_ID_URL: &str = "https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false";
 const YT_MUSIC_SEARCH_URL: &str = "https://music.youtube.com/youtubei/v1/search?prettyPrint=false";
 const YT_MUSIC_BROWSE_URL: &str = "https://music.youtube.com/youtubei/v1/browse?prettyPrint=false";
 
+const VISIONOS_CLIENT_NAME_ID: &str = "101";
+const VISIONOS_CLIENT_VERSION: &str = "1.02";
+const VISIONOS_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
+
 const ANDROID_VR_CLIENT_NAME_ID: &str = "28";
-const ANDROID_VR_CLIENT_VERSION: &str = "1.61.48";
-const ANDROID_VR_USER_AGENT: &str = "com.google.android.apps.youtube.vr.oculus/1.61.48 (Linux; U; Android 12; en_US; Quest 3; Build/SQ3A.220605.009.A1) gzip";
+const ANDROID_VR_CLIENT_VERSION: &str = "1.65.10";
+const ANDROID_VR_USER_AGENT: &str = "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; en_US; Quest 3; Build/SQ3A.220605.009.A1; eureka-user) gzip";
 
 const IOS_CLIENT_NAME_ID: &str = "5";
 const IOS_CLIENT_VERSION: &str = "20.10.4";
 const IOS_USER_AGENT: &str =
     "com.google.ios.youtube/20.10.4 (iPhone17,1; U; CPU iOS 18_3 like Mac OS X; en_US)";
 
-const TV_EMBED_CLIENT_NAME_ID: &str = "85";
-const TV_EMBED_CLIENT_VERSION: &str = "2.0";
+const WEB_REMIX_CLIENT_NAME_ID: &str = "67";
+const WEB_REMIX_CLIENT_VERSION: &str = "1.20251201.01.00";
 
 const INNERTUBE_PLAYER_TIMEOUT: Duration = Duration::from_secs(10);
+const VISITOR_DATA_TTL: Duration = Duration::from_secs(30 * 60);
+const GVS_REACHABILITY_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Paginated InnerTube result batch returned by Watch, Listen, and Search infinite scroll.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PagedFeed {
     pub items: Vec<MediaItem>,
     pub continuation: Option<String>,
+}
+
+/// Paginated YouTube channel videos batch with server-side sort chip continuation tokens
+/// (`Latest` / `Popular` / `Oldest`) extracted from the Channel Videos tab.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ChannelPageData {
+    pub items: Vec<MediaItem>,
+    pub continuation: Option<String>,
+    pub sort_tokens: HashMap<ChannelVideoSort, String>,
+}
+
+impl ChannelPageData {
+    /// Convert into a plain `PagedFeed` (preserving `items` and `continuation`).
+    pub fn into_paged_feed(self) -> PagedFeed {
+        PagedFeed {
+            items: self.items,
+            continuation: self.continuation,
+        }
+    }
+}
+
+/// Internal hint passed by `ZefluxYt` when cached channel sort chip tokens or header avatar
+/// are already known from an earlier Videos tab browse (enabling 1-RTT Popular/Oldest switches).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ChannelSortHint<'a> {
+    pub sort_tokens: Option<&'a HashMap<ChannelVideoSort, String>>,
+    pub header_avatar: Option<&'a str>,
 }
 
 /// Paginated Smart Up Next / Autoplay recommendations for Music Auto-Mix or Watch Next feeds.
@@ -99,6 +138,222 @@ const WATCH_LONG_FILTER_QUERIES: &[&str] = &[
     "live full set concert studio performance",
     "history nature documentary full episode",
 ];
+
+/// Map `SearchSort` to YouTube InnerTube `/youtubei/v1/search` `params`:
+/// - `Relevance` / `DurationDesc` / `DurationAsc` -> `"EgIQAQ%3D%3D"` (Videos; duration sorted client-side)
+/// - `UploadDate` -> `"CAISAhAB"` (Videos sorted by Upload Date)
+/// - `ViewCount` -> `"CAMSAhAB"` (Videos sorted by View Count)
+pub fn search_sort_params(sort: SearchSort) -> &'static str {
+    match sort {
+        SearchSort::UploadDate => "CAISAhAB",
+        SearchSort::ViewCount => "CAMSAhAB",
+        SearchSort::Relevance | SearchSort::DurationDesc | SearchSort::DurationAsc => {
+            "EgIQAQ%3D%3D"
+        }
+    }
+}
+
+fn reorder_media_items(items: &mut Vec<MediaItem>, indices: &[usize]) {
+    if indices.len() != items.len() {
+        return;
+    }
+    let mut slots: Vec<Option<MediaItem>> = items.drain(..).map(Some).collect();
+    for &idx in indices {
+        if let Some(slot) = slots.get_mut(idx) {
+            if let Some(item) = slot.take() {
+                items.push(item);
+            }
+        }
+    }
+}
+
+/// Graceful client-side fallback when YouTube omits sort chips (`Popular` / `Oldest`)
+/// on tiny channels or channel-name search fallback responses.
+pub fn apply_channel_sort_fallback(items: &mut Vec<MediaItem>, sort: ChannelVideoSort) {
+    match sort {
+        ChannelVideoSort::Popular => {
+            let order = sort_media_indices_by_feed(items, FeedSort::ViewsDesc);
+            reorder_media_items(items, &order);
+        }
+        ChannelVideoSort::Oldest => {
+            items.reverse();
+        }
+        ChannelVideoSort::Latest
+        | ChannelVideoSort::DurationDesc
+        | ChannelVideoSort::DurationAsc
+        | ChannelVideoSort::TitleAsc => {}
+    }
+}
+
+fn extract_chip_label(v: &Value) -> Option<String> {
+    if let Some(s) = v.as_str() {
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    if let Some(s) = v.get("content").and_then(Value::as_str) {
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    extract_text(v)
+}
+
+fn classify_channel_sort_chip_label(label: &str) -> Option<ChannelVideoSort> {
+    match label.trim().to_lowercase().as_str() {
+        "latest" | "recently uploaded" | "newest" | "mới nhất" => Some(ChannelVideoSort::Latest),
+        "popular" | "most popular" | "phổ biến" => Some(ChannelVideoSort::Popular),
+        "oldest" | "cũ nhất" => Some(ChannelVideoSort::Oldest),
+        _ => None,
+    }
+}
+
+fn is_non_sort_category_chip(label: &str) -> bool {
+    matches!(
+        label.trim().to_lowercase().as_str(),
+        "all" | "tất cả" | "shorts" | "live" | "trực tiếp" | "playlists" | "danh sách phát"
+    )
+}
+
+fn extract_chip_entries(bar: &Value, modern_view_model: bool) -> Vec<(Option<String>, Option<String>)> {
+    let list = if modern_view_model {
+        bar.get("chips").and_then(Value::as_array)
+    } else {
+        bar.get("contents").and_then(Value::as_array)
+    };
+    let Some(arr) = list else {
+        return Vec::new();
+    };
+
+    let mut entries = Vec::with_capacity(arr.len());
+    for entry in arr {
+        if modern_view_model {
+            let Some(cvm) = entry.get("chipViewModel") else {
+                continue;
+            };
+            let label = cvm.get("text").and_then(extract_chip_label);
+            let token = [
+                "/tapCommand/innertubeCommand/continuationCommand/token",
+                "/tapCommand/continuationCommand/token",
+                "/onTap/innertubeCommand/continuationCommand/token",
+                "/onTap/continuationCommand/token",
+            ]
+            .into_iter()
+            .find_map(|ptr| {
+                cvm.pointer(ptr)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            });
+            entries.push((label, token));
+        } else {
+            let Some(ccr) = entry.get("chipCloudChipRenderer") else {
+                continue;
+            };
+            let label = ccr.get("text").and_then(extract_chip_label);
+            let token = [
+                "/navigationEndpoint/continuationCommand/token",
+                "/navigationEndpoint/innertubeCommand/continuationCommand/token",
+            ]
+            .into_iter()
+            .find_map(|ptr| {
+                ccr.pointer(ptr)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            });
+            entries.push((label, token));
+        }
+    }
+    entries
+}
+
+fn collect_channel_sort_tokens(
+    val: &Value,
+    in_rich_grid: bool,
+    depth: usize,
+    out: &mut HashMap<ChannelVideoSort, String>,
+) {
+    if depth > 64 {
+        return;
+    }
+    match val {
+        Value::Object(map) => {
+            for (bar_key, is_modern) in [
+                ("chipBarViewModel", true),
+                ("feedFilterChipBarRenderer", false),
+            ] {
+                if let Some(bar) = map.get(bar_key) {
+                    let entries = extract_chip_entries(bar, is_modern);
+                    if !entries.is_empty() {
+                        let mut matched_any_label = false;
+                        for (label, token) in &entries {
+                            if let (Some(lbl), Some(tok)) = (label, token) {
+                                if let Some(sort) = classify_channel_sort_chip_label(lbl) {
+                                    out.entry(sort).or_insert_with(|| tok.clone());
+                                    matched_any_label = true;
+                                }
+                            }
+                        }
+
+                        // Positional fallback for non-EN/VI YouTube locales (fixed canonical order:
+                        // [0] Latest, [1] Popular, [2] Oldest) when inside a Videos `richGridRenderer`
+                        // or standalone 2–3 chip sort bar with no non-sort category labels.
+                        let has_any_token = entries.iter().any(|(_, tok)| tok.is_some());
+                        let looks_like_category_bar = entries
+                            .iter()
+                            .filter_map(|(lbl, _)| lbl.as_deref())
+                            .any(is_non_sort_category_chip);
+                        if !matched_any_label
+                            && has_any_token
+                            && !looks_like_category_bar
+                            && (2..=3).contains(&entries.len())
+                            && (in_rich_grid || out.is_empty())
+                        {
+                            let positional = [
+                                ChannelVideoSort::Latest,
+                                ChannelVideoSort::Popular,
+                                ChannelVideoSort::Oldest,
+                            ];
+                            for (idx, (_, tok)) in entries.iter().enumerate() {
+                                if let (Some(&sort), Some(t)) = (positional.get(idx), tok.as_ref()) {
+                                    out.entry(sort).or_insert_with(|| t.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            for (key, child) in map {
+                let child_in_grid = in_rich_grid || key == "richGridRenderer";
+                collect_channel_sort_tokens(child, child_in_grid, depth + 1, out);
+            }
+        }
+        Value::Array(arr) => {
+            for child in arr {
+                collect_channel_sort_tokens(child, in_rich_grid, depth + 1, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Extract server-side Channel Videos sort chip continuation tokens (`Latest` / `Popular` /
+/// `Oldest`) from a YouTube Channel Videos tab InnerTube JSON response.
+///
+/// Supports BOTH modern 2026 `chipBarViewModel.chips[].chipViewModel` AND legacy
+/// `feedFilterChipBarRenderer.contents[].chipCloudChipRenderer` layouts, with EN/VI label
+/// matching and positional fallback for localized accounts.
+pub fn extract_channel_sort_tokens(root: &Value) -> HashMap<ChannelVideoSort, String> {
+    let mut out = HashMap::new();
+    collect_channel_sort_tokens(root, false, 0, &mut out);
+    out
+}
 
 /// InnerTube WEB search `params` for Watch filter tabs:
 /// - `1` (`Music` / `Âm nhạc`): Videos (`EgIQAQ%3D%3D`)
@@ -394,12 +649,14 @@ struct PlayerClientSpec<'a> {
     client_version: Option<&'a str>,
 }
 
-/// Direct YouTube & YouTube Music InnerTube HTTP client (`WEB`, `WEB_REMIX`, `ANDROID_VR`, `IOS`)
-/// with optional `yt-dlp` fallback.
+/// Direct YouTube & YouTube Music InnerTube HTTP client (`VISIONOS`, `ANDROID_VR`, `WEB`,
+/// `WEB_REMIX`, `IOS`) with cached `visitorData`, GVS past-64KB reachability verification, and
+/// optional `yt-dlp` fallback.
 #[derive(Clone, Debug)]
 pub struct InnerTubeClient {
     http: Client,
     ytdlp: YtDlpResolver,
+    visitor_data_cache: Arc<tokio::sync::RwLock<Option<(String, Instant)>>>,
 }
 
 impl Default for InnerTubeClient {
@@ -413,56 +670,193 @@ impl InnerTubeClient {
         Self {
             http: shared_http_client(),
             ytdlp: YtDlpResolver::new(),
+            visitor_data_cache: Arc::new(tokio::sync::RwLock::new(None)),
         }
     }
 
     pub fn with_components(http: Client, ytdlp: YtDlpResolver) -> Self {
-        Self { http, ytdlp }
+        Self {
+            http,
+            ytdlp,
+            visitor_data_cache: Arc::new(tokio::sync::RwLock::new(None)),
+        }
     }
 
-    fn android_vr_context() -> Value {
-        json!({
-            "client": {
-                "clientName": "ANDROID_VR",
-                "clientVersion": ANDROID_VR_CLIENT_VERSION,
-                "deviceMake": "Oculus",
-                "deviceModel": "Quest 3",
-                "androidSdkVersion": 32,
-                "osName": "Android",
-                "osVersion": "12",
-                "hl": "en",
-                "gl": "US"
+    /// Fetch (and cache for 30 minutes) a fresh YouTube `visitorData` token from
+    /// `/youtubei/v1/visitor_id`. Passing `force_refresh = true` bypasses the cache.
+    pub async fn ensure_visitor_data(&self, force_refresh: bool) -> Option<String> {
+        if !force_refresh {
+            let guard = self.visitor_data_cache.read().await;
+            if let Some((tok, fetched_at)) = guard.as_ref() {
+                if fetched_at.elapsed() < VISITOR_DATA_TTL {
+                    return Some(tok.clone());
+                }
             }
-        })
+        }
+
+        let body = json!({ "context": Self::web_context() });
+        let fetched = match self
+            .http
+            .post(YT_VISITOR_ID_URL)
+            .timeout(Duration::from_secs(6))
+            .header("Origin", "https://www.youtube.com")
+            .header("Referer", "https://www.youtube.com/")
+            .json(&body)
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => {
+                read_bounded_json::<Value>(resp, MAX_RESPONSE_BYTES)
+                    .await
+                    .ok()
+                    .and_then(|v| parse_visitor_data_json(&v))
+            }
+            Ok(resp) => {
+                debug!("InnerTube /visitor_id returned HTTP {}", resp.status());
+                None
+            }
+            Err(err) => {
+                debug!("InnerTube /visitor_id request failed: {err}");
+                None
+            }
+        };
+
+        if let Some(tok) = fetched {
+            *self.visitor_data_cache.write().await = Some((tok.clone(), Instant::now()));
+            return Some(tok);
+        }
+
+        // Fall back to any previously cached token if refresh failed transiently.
+        self.visitor_data_cache
+            .read()
+            .await
+            .as_ref()
+            .map(|(tok, _)| tok.clone())
     }
 
-    fn ios_context() -> Value {
-        json!({
-            "client": {
-                "clientName": "IOS",
-                "clientVersion": IOS_CLIENT_VERSION,
-                "deviceMake": "Apple",
-                "deviceModel": "iPhone17,1",
-                "osName": "iPhone",
-                "osVersion": "18.3.0.22D63",
-                "hl": "en",
-                "gl": "US"
+    fn inject_visitor_data(mut ctx: Value, visitor_data: Option<&str>) -> Value {
+        if let Some(vd) = visitor_data.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(client) = ctx.get_mut("client").and_then(Value::as_object_mut) {
+                client.insert("visitorData".to_string(), json!(vd));
             }
-        })
+        }
+        ctx
     }
 
-    fn tv_embedded_context() -> Value {
-        json!({
-            "client": {
-                "clientName": "TVHTML5_SIMPLY_EMBEDDED_PLAYER",
-                "clientVersion": TV_EMBED_CLIENT_VERSION,
-                "hl": "en",
-                "gl": "US"
-            },
-            "thirdParty": {
-                "embedUrl": "https://www.youtube.com/"
+    fn visionos_context(visitor_data: Option<&str>) -> Value {
+        Self::inject_visitor_data(
+            json!({
+                "client": {
+                    "clientName": "VISIONOS",
+                    "clientVersion": VISIONOS_CLIENT_VERSION,
+                    "deviceMake": "Apple",
+                    "deviceModel": "RealityDevice17,1",
+                    "osName": "visionOS",
+                    "osVersion": "26.5.23O471",
+                    "userAgent": VISIONOS_USER_AGENT,
+                    "hl": "en",
+                    "gl": "US"
+                }
+            }),
+            visitor_data,
+        )
+    }
+
+    fn android_vr_context(visitor_data: Option<&str>) -> Value {
+        Self::inject_visitor_data(
+            json!({
+                "client": {
+                    "clientName": "ANDROID_VR",
+                    "clientVersion": ANDROID_VR_CLIENT_VERSION,
+                    "deviceMake": "Oculus",
+                    "deviceModel": "Quest 3",
+                    "androidSdkVersion": 32,
+                    "osName": "Android",
+                    "osVersion": "12L",
+                    "userAgent": ANDROID_VR_USER_AGENT,
+                    "hl": "en",
+                    "gl": "US"
+                }
+            }),
+            visitor_data,
+        )
+    }
+
+    fn ios_context(visitor_data: Option<&str>) -> Value {
+        Self::inject_visitor_data(
+            json!({
+                "client": {
+                    "clientName": "IOS",
+                    "clientVersion": IOS_CLIENT_VERSION,
+                    "deviceMake": "Apple",
+                    "deviceModel": "iPhone17,1",
+                    "osName": "iPhone",
+                    "osVersion": "18.3.0.22D63",
+                    "hl": "en",
+                    "gl": "US"
+                }
+            }),
+            visitor_data,
+        )
+    }
+
+    /// Probe a YouTube GVS stream URL **past the 64 KiB init segment** (`Range: bytes=131072-131583`,
+    /// or `bytes=0-1048575` for tiny files `< 132 KB`) to catch PO-token `HTTP 403 Forbidden`
+    /// responses BEFORE handing the URL to `ffmpeg`.
+    pub async fn probe_stream_url_playable(&self, url: &str, user_agent: Option<&str>) -> bool {
+        let range = build_gvs_reachability_range(url);
+        let mut req = self
+            .http
+            .get(url)
+            .timeout(GVS_REACHABILITY_PROBE_TIMEOUT)
+            .header(reqwest::header::RANGE, range);
+        if let Some(ua) = user_agent {
+            req = req.header(reqwest::header::USER_AGENT, ua);
+        }
+        let Ok(mut resp) = req.send().await else {
+            return false;
+        };
+        let status = resp.status().as_u16();
+        if status != 200 && status != 206 {
+            debug!("GVS reachability probe rejected HTTP {status} for range {range}");
+            return false;
+        }
+        matches!(resp.chunk().await, Ok(Some(chunk)) if !chunk.is_empty())
+    }
+
+    async fn verify_resolved_media_playable(
+        &self,
+        resolved: &ResolvedMedia,
+        is_tier1_visionos: bool,
+        user_agent: Option<&str>,
+    ) -> bool {
+        let audio_url = resolved
+            .audio_stream
+            .as_ref()
+            .filter(|s| s.container != "m3u8" && stream_url_needs_reachability_probe(&s.url, is_tier1_visionos))
+            .map(|s| s.url.as_str());
+        let video_url = resolved
+            .video_stream
+            .as_ref()
+            .filter(|s| {
+                s.container != "m3u8"
+                    && stream_url_needs_reachability_probe(&s.url, is_tier1_visionos)
+                    && audio_url != Some(s.url.as_str())
+            })
+            .map(|s| s.url.as_str());
+
+        match (audio_url, video_url) {
+            (Some(a), Some(v)) => {
+                let (a_ok, v_ok) = tokio::join!(
+                    self.probe_stream_url_playable(a, user_agent),
+                    self.probe_stream_url_playable(v, user_agent),
+                );
+                a_ok && v_ok
             }
-        })
+            (Some(a), None) => self.probe_stream_url_playable(a, user_agent).await,
+            (None, Some(v)) => self.probe_stream_url_playable(v, user_agent).await,
+            (None, None) => true,
+        }
     }
 
     async fn fetch_player_with_client(
@@ -470,6 +864,7 @@ impl InnerTubeClient {
         video_id: &str,
         max_video_height: Option<u32>,
         spec: PlayerClientSpec<'_>,
+        visitor_data: Option<&str>,
         auth_headers: Option<&HeaderMap>,
     ) -> Result<ResolvedMedia> {
         let body = json!({
@@ -491,6 +886,9 @@ impl InnerTubeClient {
         }
         if let Some(cver) = spec.client_version {
             req = req.header("X-YouTube-Client-Version", cver);
+        }
+        if let Some(vd) = visitor_data.map(str::trim).filter(|s| !s.is_empty()) {
+            req = req.header("X-Goog-Visitor-Id", vd);
         }
         if let Some(headers) = auth_headers {
             if !headers.is_empty() {
@@ -522,7 +920,7 @@ impl InnerTubeClient {
     }
 
     /// Native Rust fast-path stream resolver using the pure-Rust multi-client InnerTube cascade
-    /// (`ANDROID_VR` -> `IOS` incl. live `hlsManifestUrl`, unauthenticated).
+    /// (`VISIONOS` + `visitorData` -> `ANDROID_VR` -> `IOS`, unauthenticated).
     pub async fn resolve_stream_innertube_fast(
         &self,
         video_id_or_url: &str,
@@ -532,13 +930,14 @@ impl InnerTubeClient {
             .await
     }
 
-    /// Resilient pure-Rust multi-client InnerTube `/youtubei/v1/player` cascade:
-    /// 1. `ANDROID_VR` (`1.61.48`, Quest 3 Android 12) — fastest (~370 ms), direct Opus + 1080p/4K H.264/HEVC.
-    /// 2. `IOS` (`20.10.4`, iPhone 16 Pro iOS 18.3) — fallback for videos missing formats on `ANDROID_VR`
-    ///    and live streams (`streamingData.hlsManifestUrl`).
-    /// 3. Authenticated InnerTube `/player` (`ANDROID_VR` -> `TVHTML5_SIMPLY_EMBEDDED_PLAYER` -> `WEB`
-    ///    with signed-in cookies & `SAPISIDHASH` when `!auth_headers.is_empty()`) — handles private,
-    ///    members-only, age-restricted, and YouTube Premium streams without Python.
+    /// Resilient pure-Rust multi-client InnerTube `/youtubei/v1/player` cascade with GVS
+    /// past-64KB reachability verification:
+    /// 1. **`VISIONOS` (`1.02`, client `101`) + `visitorData`** — 0 PO-Token, 0 JS, handles VOD audio/4K
+    ///    video and live HLS (retries once with force-refreshed `visitorData` on `LOGIN_REQUIRED`).
+    /// 2. **`ANDROID_VR` (`1.65.10`, `osVersion: "12L"`, `eureka-user`) + `visitorData`** (probed past 64 KB).
+    /// 3. **Authenticated clients** when `!auth_headers.is_empty()`: `ANDROID_VR(auth)` -> `WEB_REMIX(auth)` ->
+    ///    `WEB(auth)` (probed past 64 KB).
+    /// 4. **`IOS` (`20.10.4`) + `visitorData`** — accepted ONLY if live HLS OR after passing past-64KB probe!
     pub async fn resolve_stream_innertube_cascade(
         &self,
         video_id_or_url: &str,
@@ -555,71 +954,108 @@ impl InnerTubeClient {
             ));
         }
 
-        // Tier 1: ANDROID_VR (anonymous — fastest, direct un-ciphered formats)
+        let mut visitor_data = self.ensure_visitor_data(false).await;
+        let mut primary_err: Option<String> = None;
+
+        // Tier 1: VISIONOS + visitorData (0 PO-Token, handles VOD & live HLS cleanly)
+        for attempt in 0..2 {
+            let vd_ref = visitor_data.as_deref();
+            match self
+                .fetch_player_with_client(
+                    &video_id,
+                    max_video_height,
+                    PlayerClientSpec {
+                        label: "VISIONOS",
+                        context: Self::visionos_context(vd_ref),
+                        user_agent: Some(VISIONOS_USER_AGENT),
+                        client_name_id: Some(VISIONOS_CLIENT_NAME_ID),
+                        client_version: Some(VISIONOS_CLIENT_VERSION),
+                    },
+                    vd_ref,
+                    None,
+                )
+                .await
+            {
+                Ok(resolved) => {
+                    if self
+                        .verify_resolved_media_playable(&resolved, true, Some(VISIONOS_USER_AGENT))
+                        .await
+                    {
+                        return Ok(resolved);
+                    }
+                    debug!("InnerTube VISIONOS stream failed GVS reachability probe for '{video_id}'");
+                    primary_err = Some("VISIONOS stream URL failed reachability probe".to_string());
+                    break;
+                }
+                Err(err) => {
+                    let is_login_req = err.to_string().contains("LOGIN_REQUIRED");
+                    debug!(
+                        "InnerTube VISIONOS /player attempt {} failed for '{video_id}': {err}",
+                        attempt + 1
+                    );
+                    primary_err = Some(err.to_string());
+                    if attempt == 0 && is_login_req {
+                        visitor_data = self.ensure_visitor_data(true).await;
+                        continue;
+                    }
+                    break;
+                }
+            }
+        }
+
+        let vd_ref = visitor_data.as_deref();
+
+        // Tier 2: ANDROID_VR (1.65.10 / Android 12L / eureka-user) + visitorData (MUST pass past-64KB probe!)
         match self
             .fetch_player_with_client(
                 &video_id,
                 max_video_height,
                 PlayerClientSpec {
                     label: "ANDROID_VR",
-                    context: Self::android_vr_context(),
+                    context: Self::android_vr_context(vd_ref),
                     user_agent: Some(ANDROID_VR_USER_AGENT),
                     client_name_id: Some(ANDROID_VR_CLIENT_NAME_ID),
                     client_version: Some(ANDROID_VR_CLIENT_VERSION),
                 },
+                vd_ref,
                 None,
             )
             .await
         {
-            Ok(resolved) => return Ok(resolved),
+            Ok(resolved) => {
+                if self
+                    .verify_resolved_media_playable(&resolved, false, Some(ANDROID_VR_USER_AGENT))
+                    .await
+                {
+                    return Ok(resolved);
+                }
+                debug!("InnerTube ANDROID_VR stream failed past-64KB probe for '{video_id}'");
+            }
             Err(err) => {
                 debug!("InnerTube ANDROID_VR /player failed for '{video_id}': {err}");
             }
         }
 
-        // Tier 2: IOS (anonymous — handles missing VR formats + live HLS manifests)
-        let mut last_err = match self
-            .fetch_player_with_client(
-                &video_id,
-                max_video_height,
-                PlayerClientSpec {
-                    label: "IOS",
-                    context: Self::ios_context(),
-                    user_agent: Some(IOS_USER_AGENT),
-                    client_name_id: Some(IOS_CLIENT_NAME_ID),
-                    client_version: Some(IOS_CLIENT_VERSION),
-                },
-                None,
-            )
-            .await
-        {
-            Ok(resolved) => return Ok(resolved),
-            Err(err) => {
-                debug!("InnerTube IOS /player failed for '{video_id}': {err}");
-                err
-            }
-        };
-
-        // Tier 3: Authenticated pure-Rust clients (private, age-restricted, members-only, Premium)
+        // Tier 3: Authenticated pure-Rust clients (ANDROID_VR -> WEB_REMIX -> WEB; MUST pass past-64KB probe!)
         if !auth_headers.is_empty() {
             let auth_attempts = [
                 PlayerClientSpec {
                     label: "ANDROID_VR(auth)",
-                    context: Self::android_vr_context(),
+                    context: Self::android_vr_context(vd_ref),
                     user_agent: Some(ANDROID_VR_USER_AGENT),
                     client_name_id: Some(ANDROID_VR_CLIENT_NAME_ID),
                     client_version: Some(ANDROID_VR_CLIENT_VERSION),
                 },
                 PlayerClientSpec {
-                    label: "TV_EMBED(auth)",
-                    context: Self::tv_embedded_context(),
+                    label: "WEB_REMIX(auth)",
+                    context: Self::inject_visitor_data(Self::web_remix_context(), vd_ref),
                     user_agent: None,
-                    client_name_id: Some(TV_EMBED_CLIENT_NAME_ID),
-                    client_version: Some(TV_EMBED_CLIENT_VERSION),
+                    client_name_id: Some(WEB_REMIX_CLIENT_NAME_ID),
+                    client_version: Some(WEB_REMIX_CLIENT_VERSION),
                 },
                 PlayerClientSpec {
                     label: "WEB(auth)",
-                    context: Self::web_context(),
+                    context: Self::inject_visitor_data(Self::web_context(), vd_ref),
                     user_agent: None,
                     client_name_id: None,
                     client_version: None,
@@ -627,25 +1063,68 @@ impl InnerTubeClient {
             ];
             for spec in auth_attempts {
                 let label = spec.label;
+                let ua = spec.user_agent;
                 match self
                     .fetch_player_with_client(
                         &video_id,
                         max_video_height,
                         spec,
+                        vd_ref,
                         Some(auth_headers),
                     )
                     .await
                 {
-                    Ok(resolved) => return Ok(resolved),
+                    Ok(resolved) => {
+                        if self.verify_resolved_media_playable(&resolved, false, ua).await {
+                            return Ok(resolved);
+                        }
+                        debug!("InnerTube {label} stream failed past-64KB probe for '{video_id}'");
+                    }
                     Err(err) => {
                         debug!("InnerTube {label} /player failed for '{video_id}': {err}");
-                        last_err = err;
                     }
                 }
             }
         }
 
-        Err(last_err)
+        // Tier 4: IOS (20.10.4) + visitorData — accepted ONLY if live HLS OR passing past-64KB probe!
+        let final_err = match self
+            .fetch_player_with_client(
+                &video_id,
+                max_video_height,
+                PlayerClientSpec {
+                    label: "IOS",
+                    context: Self::ios_context(vd_ref),
+                    user_agent: Some(IOS_USER_AGENT),
+                    client_name_id: Some(IOS_CLIENT_NAME_ID),
+                    client_version: Some(IOS_CLIENT_VERSION),
+                },
+                vd_ref,
+                None,
+            )
+            .await
+        {
+            Ok(resolved) => {
+                if self
+                    .verify_resolved_media_playable(&resolved, false, Some(IOS_USER_AGENT))
+                    .await
+                {
+                    return Ok(resolved);
+                }
+                debug!("InnerTube IOS stream failed past-64KB PO-token probe for '{video_id}'");
+                "IOS stream URL returned HTTP 403 past 64 KB".to_string()
+            }
+            Err(err) => {
+                debug!("InnerTube IOS /player failed for '{video_id}': {err}");
+                err.to_string()
+            }
+        };
+
+        if let Some(p_err) = primary_err {
+            Err(anyhow!("{p_err} ({final_err})"))
+        } else {
+            Err(anyhow!("{final_err}"))
+        }
     }
 
     fn web_context() -> Value {
@@ -683,36 +1162,35 @@ impl InnerTubeClient {
         music_only: bool,
         auth_headers: &HeaderMap,
     ) -> Result<Vec<MediaItem>> {
-        let trimmed = query.trim();
-        if trimmed.is_empty() {
-            return Ok(Vec::new());
-        }
+        Ok(self
+            .search_paged_with_sort_and_headers(
+                query,
+                music_only,
+                SearchSort::Relevance,
+                None,
+                auth_headers,
+            )
+            .await?
+            .items)
+    }
 
-        let primary = if music_only {
-            self.search_music_innertube(trimmed, auth_headers).await
-        } else {
-            self.search_web_innertube(trimmed, auth_headers).await
-        };
-
-        match primary {
-            Ok(items) if !items.is_empty() => Ok(items),
-            Ok(_) => {
-                if zeflux_core::is_managed_tool_available("yt-dlp") {
-                    debug!("InnerTube search returned empty for '{trimmed}', falling back to yt-dlp");
-                    self.ytdlp.search(trimmed, 12, music_only).await
-                } else {
-                    Ok(Vec::new())
-                }
-            }
-            Err(err) => {
-                if zeflux_core::is_managed_tool_available("yt-dlp") {
-                    debug!("InnerTube search failed ({err}), falling back to yt-dlp");
-                    self.ytdlp.search(trimmed, 12, music_only).await
-                } else {
-                    Err(err)
-                }
-            }
+    /// Real-time YouTube search with server-side `SearchSort` (`UploadDate`, `ViewCount`,
+    /// `Relevance`) and immediate client-side duration ordering for `DurationDesc`/`DurationAsc`.
+    pub async fn search_with_sort_and_headers(
+        &self,
+        query: &str,
+        sort: SearchSort,
+        auth_headers: &HeaderMap,
+    ) -> Result<Vec<MediaItem>> {
+        let mut items = self
+            .search_paged_with_sort_and_headers(query, false, sort, None, auth_headers)
+            .await?
+            .items;
+        if !sort.is_server_sort() {
+            let order = sort_media_indices_by_search(&items, sort);
+            reorder_media_items(&mut items, &order);
         }
+        Ok(items)
     }
 
     /// Real-time YouTube or YouTube Music search with pagination (`PagedFeed`).
@@ -720,6 +1198,29 @@ impl InnerTubeClient {
         &self,
         query: &str,
         music_only: bool,
+        continuation: Option<&str>,
+        auth_headers: &HeaderMap,
+    ) -> Result<PagedFeed> {
+        self.search_paged_with_sort_and_headers(
+            query,
+            music_only,
+            SearchSort::Relevance,
+            continuation,
+            auth_headers,
+        )
+        .await
+    }
+
+    /// Real-time YouTube or YouTube Music search with pagination (`PagedFeed`) and server-side
+    /// `SearchSort` (`UploadDate` -> `CAISAhAB`, `ViewCount` -> `CAMSAhAB`, others -> `EgIQAQ%3D%3D`).
+    ///
+    /// For client-only sorts (`DurationDesc`/`DurationAsc`), preserves canonical server item order
+    /// so UI callers can non-destructively apply `sort_media_indices_by_search` across pages.
+    pub async fn search_paged_with_sort_and_headers(
+        &self,
+        query: &str,
+        music_only: bool,
+        sort: SearchSort,
         continuation: Option<&str>,
         auth_headers: &HeaderMap,
     ) -> Result<PagedFeed> {
@@ -737,10 +1238,19 @@ impl InnerTubeClient {
         }
 
         let primary = if music_only {
-            self.search_music_innertube_paged(trimmed, auth_headers)
-                .await
+            let mut feed = self
+                .search_music_innertube_paged(trimmed, auth_headers)
+                .await;
+            if let Ok(ref mut ok_feed) = feed {
+                if sort == SearchSort::ViewCount {
+                    let order = sort_media_indices_by_feed(&ok_feed.items, FeedSort::ViewsDesc);
+                    reorder_media_items(&mut ok_feed.items, &order);
+                }
+            }
+            feed
         } else {
-            self.search_web_innertube_paged(trimmed, auth_headers).await
+            self.search_web_innertube_with_params(trimmed, search_sort_params(sort), auth_headers)
+                .await
         };
 
         match primary {
@@ -770,17 +1280,6 @@ impl InnerTubeClient {
                 }
             }
         }
-    }
-
-    async fn search_web_innertube(
-        &self,
-        query: &str,
-        auth_headers: &HeaderMap,
-    ) -> Result<Vec<MediaItem>> {
-        Ok(self
-            .search_web_innertube_paged(query, auth_headers)
-            .await?
-            .items)
     }
 
     async fn search_web_innertube_paged(
@@ -949,6 +1448,49 @@ impl InnerTubeClient {
         continuation: Option<&str>,
         auth_headers: &HeaderMap,
     ) -> Result<PagedFeed> {
+        Ok(self
+            .fetch_channel_videos_paged_with_sort_and_headers(
+                channel_id,
+                channel_name,
+                ChannelVideoSort::Latest,
+                continuation,
+                auth_headers,
+            )
+            .await?
+            .into_paged_feed())
+    }
+
+    /// Fetch paginated videos uploaded by a YouTube channel with server-side sort chips
+    /// (`Latest`, `Popular`, `Oldest`), parsing both 2026 `chipBarViewModel` and legacy
+    /// `feedFilterChipBarRenderer` tokens and falling back cleanly when chips are omitted.
+    pub async fn fetch_channel_videos_paged_with_sort_and_headers(
+        &self,
+        channel_id: &str,
+        channel_name: &str,
+        sort: ChannelVideoSort,
+        continuation: Option<&str>,
+        auth_headers: &HeaderMap,
+    ) -> Result<ChannelPageData> {
+        self.fetch_channel_videos_paged_with_sort_hint(
+            channel_id,
+            channel_name,
+            sort,
+            continuation,
+            ChannelSortHint::default(),
+            auth_headers,
+        )
+        .await
+    }
+
+    pub(crate) async fn fetch_channel_videos_paged_with_sort_hint(
+        &self,
+        channel_id: &str,
+        channel_name: &str,
+        sort: ChannelVideoSort,
+        continuation: Option<&str>,
+        hint: ChannelSortHint<'_>,
+        auth_headers: &HeaderMap,
+    ) -> Result<ChannelPageData> {
         let clean_name = sanitize_display_text(channel_name);
         let backfill_channel = |items: &mut [MediaItem], header_avatar: Option<&str>| {
             for item in items.iter_mut() {
@@ -969,24 +1511,56 @@ impl InnerTubeClient {
         if let Some(tok) = continuation.map(str::trim).filter(|s| !s.is_empty()) {
             let mut page = if let Some(raw) = tok.strip_prefix("search:") {
                 let p = self.search_web_continuation(raw, auth_headers).await?;
-                PagedFeed {
+                ChannelPageData {
                     items: p.items,
                     continuation: p.continuation.map(|t| format!("search:{t}")),
+                    sort_tokens: hint.sort_tokens.cloned().unwrap_or_default(),
                 }
             } else {
                 let raw = tok.strip_prefix("browse:").unwrap_or(tok);
                 let p = self.browse_web_continuation(raw, auth_headers).await?;
-                PagedFeed {
+                ChannelPageData {
                     items: p.items,
                     continuation: p.continuation.map(|t| format!("browse:{t}")),
+                    sort_tokens: hint.sort_tokens.cloned().unwrap_or_default(),
                 }
             };
-            backfill_channel(&mut page.items, None);
+            backfill_channel(&mut page.items, hint.header_avatar);
             return Ok(page);
         }
 
         let cid = channel_id.trim();
         if is_valid_channel_id(cid) {
+            // 1-RTT fast path when cached `Popular` / `Oldest` sort chip token is already available.
+            if matches!(sort, ChannelVideoSort::Popular | ChannelVideoSort::Oldest) {
+                if let Some(cached_tokens) = hint.sort_tokens {
+                    if let Some(chip_tok) = cached_tokens.get(&sort) {
+                        match self.browse_web_continuation(chip_tok, auth_headers).await {
+                            Ok(mut sorted_page) if !sorted_page.items.is_empty() => {
+                                backfill_channel(&mut sorted_page.items, hint.header_avatar);
+                                return Ok(ChannelPageData {
+                                    items: sorted_page.items,
+                                    continuation: sorted_page
+                                        .continuation
+                                        .map(|t| format!("browse:{t}")),
+                                    sort_tokens: cached_tokens.clone(),
+                                });
+                            }
+                            Ok(_) => {
+                                debug!(
+                                    "Cached channel sort chip {sort:?} for {cid} returned 0 items; refreshing Videos tab"
+                                );
+                            }
+                            Err(err) => {
+                                debug!(
+                                    "Cached channel sort chip {sort:?} for {cid} failed ({err}); refreshing Videos tab"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+
             match self
                 .browse_web_innertube_raw_with_params(
                     cid,
@@ -996,14 +1570,51 @@ impl InnerTubeClient {
                 .await
             {
                 Ok(val) => {
+                    let header_avatar = extract_channel_header_avatar(&val)
+                        .or_else(|| hint.header_avatar.map(str::to_string));
+                    let sort_tokens = extract_channel_sort_tokens(&val);
+
+                    if matches!(sort, ChannelVideoSort::Popular | ChannelVideoSort::Oldest) {
+                        if let Some(chip_tok) = sort_tokens.get(&sort) {
+                            match self.browse_web_continuation(chip_tok, auth_headers).await {
+                                Ok(mut sorted_page) if !sorted_page.items.is_empty() => {
+                                    backfill_channel(
+                                        &mut sorted_page.items,
+                                        header_avatar.as_deref(),
+                                    );
+                                    return Ok(ChannelPageData {
+                                        items: sorted_page.items,
+                                        continuation: sorted_page
+                                            .continuation
+                                            .map(|t| format!("browse:{t}")),
+                                        sort_tokens,
+                                    });
+                                }
+                                Ok(_) => {
+                                    debug!(
+                                        "Channel sort chip {sort:?} for {cid} returned 0 items; falling back to client sort"
+                                    );
+                                }
+                                Err(err) => {
+                                    debug!(
+                                        "Channel sort chip {sort:?} for {cid} failed ({err}); falling back to client sort"
+                                    );
+                                }
+                            }
+                        }
+                    }
+
                     let mut items = parse_web_response_json(&val);
                     let next = extract_continuation_token(&val);
                     if !items.is_empty() {
-                        let header_avatar = extract_channel_header_avatar(&val);
+                        if matches!(sort, ChannelVideoSort::Popular | ChannelVideoSort::Oldest) {
+                            apply_channel_sort_fallback(&mut items, sort);
+                        }
                         backfill_channel(&mut items, header_avatar.as_deref());
-                        return Ok(PagedFeed {
+                        return Ok(ChannelPageData {
                             items,
                             continuation: next.map(|t| format!("browse:{t}")),
+                            sort_tokens,
                         });
                     }
                     debug!("Channel Videos tab browse for {cid} returned 0 items, falling back to search");
@@ -1015,14 +1626,29 @@ impl InnerTubeClient {
         }
 
         if clean_name.is_empty() {
-            return Ok(PagedFeed::default());
+            return Ok(ChannelPageData::default());
         }
-        let page = self
-            .search_paged_with_headers(&clean_name, false, None, auth_headers)
+        let fallback_search_sort = match sort {
+            ChannelVideoSort::Popular => SearchSort::ViewCount,
+            ChannelVideoSort::Latest => SearchSort::UploadDate,
+            _ => SearchSort::Relevance,
+        };
+        let mut page = self
+            .search_paged_with_sort_and_headers(
+                &clean_name,
+                false,
+                fallback_search_sort,
+                None,
+                auth_headers,
+            )
             .await?;
-        Ok(PagedFeed {
+        if sort == ChannelVideoSort::Oldest {
+            apply_channel_sort_fallback(&mut page.items, sort);
+        }
+        Ok(ChannelPageData {
             items: page.items,
             continuation: page.continuation.map(|t| format!("search:{t}")),
+            sort_tokens: HashMap::new(),
         })
     }
 
@@ -1058,17 +1684,6 @@ impl InnerTubeClient {
             items: parse_web_response_json(&val),
             continuation: extract_continuation_token(&val),
         })
-    }
-
-    async fn search_music_innertube(
-        &self,
-        query: &str,
-        auth_headers: &HeaderMap,
-    ) -> Result<Vec<MediaItem>> {
-        Ok(self
-            .search_music_innertube_paged(query, auth_headers)
-            .await?
-            .items)
     }
 
     async fn search_music_innertube_paged(
@@ -3659,6 +4274,50 @@ pub fn parse_view_count(text: &str) -> Option<u64> {
     }
 }
 
+/// Extract `responseContext.visitorData` from an InnerTube `/youtubei/v1/visitor_id` JSON response.
+pub fn parse_visitor_data_json(root: &Value) -> Option<String> {
+    root.pointer("/responseContext/visitorData")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+/// Choose the GVS reachability probe HTTP `Range` header:
+/// - Default: `bytes=131072-131583` (512 bytes strictly past YouTube's 64 KiB init segment where
+///   PO-token-blocked `c=IOS`/`c=ANDROID` URLs flip from HTTP 206 to `HTTP 403 Forbidden`).
+/// - Tiny streams (`clen < 132_000` bytes): `bytes=0-1048575`.
+pub fn build_gvs_reachability_range(url: &str) -> &'static str {
+    if extract_clen_from_url(url).is_some_and(|clen| clen < 132_000) {
+        "bytes=0-1048575"
+    } else {
+        "bytes=131072-131583"
+    }
+}
+
+/// Return `true` when a direct stream URL must pass the past-64KB GVS reachability probe before
+/// being handed to `ffmpeg`:
+/// - HLS manifests (`.m3u8` / `/manifest/hls`) return `false`.
+/// - Any non-HLS URL from Tier 2/3/4 returns `true`.
+/// - Any URL carrying `c=IOS`, `c=ANDROID`, or `c=ANDROID_VR` always returns `true`.
+pub fn stream_url_needs_reachability_probe(url: &str, is_tier1_visionos: bool) -> bool {
+    if url.contains(".m3u8") || url.contains("/manifest/hls") {
+        return false;
+    }
+    if !is_tier1_visionos {
+        return true;
+    }
+    if let Ok(parsed) = Url::parse(url) {
+        return parsed.query_pairs().any(|(k, v)| {
+            k == "c"
+                && (v.eq_ignore_ascii_case("IOS")
+                    || v.eq_ignore_ascii_case("ANDROID")
+                    || v.eq_ignore_ascii_case("ANDROID_VR"))
+        });
+    }
+    url.contains("c=IOS") || url.contains("c=ANDROID")
+}
+
 /// Extract YouTube's signed `expire=<unix_ts>` query parameter (or `/expire/<unix_ts>/`
 /// path segment on HLS manifest URLs) from a resolved media stream URL.
 pub fn extract_stream_url_expiry(url: &str) -> Option<u64> {
@@ -4276,6 +4935,35 @@ pub fn parse_innertube_player_json(
         .pointer("/playerConfig/audioConfig/loudnessDb")
         .and_then(Value::as_f64)
         .filter(|v| v.is_finite())
+        .or_else(|| {
+            let selected_itag = audio_stream.as_ref().and_then(|s| s.itag);
+            let formats = raw
+                .pointer("/streamingData/adaptiveFormats")
+                .and_then(Value::as_array)?;
+            // Prefer exact per-format loudnessDb for selected audio itag (VISIONOS), else first audio entry.
+            formats
+                .iter()
+                .find(|f| selected_itag.is_some() && parse_json_u32(f.get("itag")) == selected_itag)
+                .and_then(|f| f.get("loudnessDb").and_then(Value::as_f64))
+                .filter(|v| v.is_finite())
+                .or_else(|| {
+                    formats
+                        .iter()
+                        .find_map(|f| f.get("loudnessDb").and_then(Value::as_f64).filter(|v| v.is_finite()))
+                })
+        })
+        .or_else(|| {
+            let perceptual = raw
+                .pointer("/playerConfig/audioConfig/perceptualLoudnessDb")
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite())?;
+            let target = raw
+                .pointer("/playerConfig/audioConfig/loudnessTargetLkfs")
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite())
+                .unwrap_or(-14.0);
+            Some(perceptual - target)
+        })
         .map(|v| v as f32);
 
     let mut caption_tracks = Vec::new();
@@ -4312,6 +5000,8 @@ pub fn parse_innertube_player_json(
             });
         }
     }
+
+    let caption_tracks = prune_caption_tracks(caption_tracks);
 
     let mut item = MediaItem::from_youtube(&video_id, title, channel);
     item.channel_id = channel_id;
@@ -5477,5 +6167,277 @@ mod tests {
             }]
         });
         assert!(has_playlist_error_alert(&err_pl));
+    }
+
+    #[test]
+    fn parses_visitor_data_and_gvs_past_64kb_reachability_probe_rules() {
+        let vd_json = json!({
+            "responseContext": {
+                "visitorData": "Cgszb09qVFpjQVFhNCiB5r25BjIKCgJWTiIEGgAgHA%3D%3D"
+            }
+        });
+        assert_eq!(
+            parse_visitor_data_json(&vd_json).as_deref(),
+            Some("Cgszb09qVFpjQVFhNCiB5r25BjIKCgJWTiIEGgAgHA%3D%3D")
+        );
+        assert_eq!(parse_visitor_data_json(&json!({})), None);
+
+        // Normal audio/video stream (>132KB or unknown clen) MUST probe strictly past 64 KB
+        let big_url = "https://rr1.googlevideo.com/videoplayback?clen=4605080&c=IOS&itag=251";
+        assert_eq!(build_gvs_reachability_range(big_url), "bytes=131072-131583");
+        let unknown_url = "https://rr1.googlevideo.com/videoplayback?c=ANDROID_VR&itag=251";
+        assert_eq!(build_gvs_reachability_range(unknown_url), "bytes=131072-131583");
+        // Tiny stream (<132KB) uses 0-1048575 fallback
+        let tiny_url = "https://rr1.googlevideo.com/videoplayback?clen=42000&c=IOS&itag=251";
+        assert_eq!(build_gvs_reachability_range(tiny_url), "bytes=0-1048575");
+
+        // Probe gating rules
+        let visionos_url = "https://rr1.googlevideo.com/videoplayback?clen=4605080&c=VISIONOS&itag=251";
+        let hls_url = "https://manifest.googlevideo.com/api/manifest/hls_variant/expire/1796673545/index.m3u8";
+        assert!(!stream_url_needs_reachability_probe(visionos_url, true));
+        assert!(stream_url_needs_reachability_probe(visionos_url, false));
+        assert!(stream_url_needs_reachability_probe(big_url, true));
+        assert!(stream_url_needs_reachability_probe(unknown_url, true));
+        assert!(!stream_url_needs_reachability_probe(hls_url, false));
+
+        // Verify VISIONOS client context embeds visitorData cleanly
+        let ctx = InnerTubeClient::visionos_context(Some("vd_tok_123"));
+        assert_eq!(ctx.pointer("/client/clientName").and_then(Value::as_str), Some("VISIONOS"));
+        assert_eq!(ctx.pointer("/client/clientVersion").and_then(Value::as_str), Some("1.02"));
+        assert_eq!(ctx.pointer("/client/visitorData").and_then(Value::as_str), Some("vd_tok_123"));
+    }
+
+    #[test]
+    fn search_sort_params_maps_server_and_client_sorts() {
+        assert_eq!(search_sort_params(SearchSort::Relevance), "EgIQAQ%3D%3D");
+        assert_eq!(search_sort_params(SearchSort::UploadDate), "CAISAhAB");
+        assert_eq!(search_sort_params(SearchSort::ViewCount), "CAMSAhAB");
+        assert_eq!(search_sort_params(SearchSort::DurationDesc), "EgIQAQ%3D%3D");
+        assert_eq!(search_sort_params(SearchSort::DurationAsc), "EgIQAQ%3D%3D");
+    }
+
+    #[test]
+    fn extracts_channel_sort_tokens_from_2026_chip_bar_and_legacy_feed_filter_bar() {
+        // 1. Modern 2026 YouTube `chipBarViewModel.chips[].chipViewModel`
+        let modern_2026 = json!({
+            "contents": {
+                "twoColumnBrowseResultsRenderer": {
+                    "tabs": [{
+                        "tabRenderer": {
+                            "selected": true,
+                            "content": {
+                                "richGridRenderer": {
+                                    "header": {
+                                        "chipBarViewModel": {
+                                            "chips": [
+                                                {
+                                                    "chipViewModel": {
+                                                        "text": "Latest",
+                                                        "selected": true,
+                                                        "tapCommand": {
+                                                            "innertubeCommand": {
+                                                                "continuationCommand": { "token": "tok-latest-2026" }
+                                                            }
+                                                        }
+                                                    }
+                                                },
+                                                {
+                                                    "chipViewModel": {
+                                                        "text": "Popular",
+                                                        "selected": false,
+                                                        "tapCommand": {
+                                                            "innertubeCommand": {
+                                                                "continuationCommand": { "token": "tok-popular-2026" }
+                                                            }
+                                                        }
+                                                    }
+                                                },
+                                                {
+                                                    "chipViewModel": {
+                                                        "text": "Oldest",
+                                                        "selected": false,
+                                                        "tapCommand": {
+                                                            "innertubeCommand": {
+                                                                "continuationCommand": { "token": "tok-oldest-2026" }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            ]
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }]
+                }
+            }
+        });
+        let tokens = extract_channel_sort_tokens(&modern_2026);
+        assert_eq!(
+            tokens.get(&ChannelVideoSort::Latest).map(String::as_str),
+            Some("tok-latest-2026")
+        );
+        assert_eq!(
+            tokens.get(&ChannelVideoSort::Popular).map(String::as_str),
+            Some("tok-popular-2026")
+        );
+        assert_eq!(
+            tokens.get(&ChannelVideoSort::Oldest).map(String::as_str),
+            Some("tok-oldest-2026")
+        );
+
+        // 2. Legacy `feedFilterChipBarRenderer.contents[].chipCloudChipRenderer`
+        let legacy = json!({
+            "richGridRenderer": {
+                "header": {
+                    "feedFilterChipBarRenderer": {
+                        "contents": [
+                            {
+                                "chipCloudChipRenderer": {
+                                    "text": { "simpleText": "Latest" },
+                                    "isSelected": true
+                                }
+                            },
+                            {
+                                "chipCloudChipRenderer": {
+                                    "text": { "runs": [{ "text": "Popular" }] },
+                                    "navigationEndpoint": {
+                                        "continuationCommand": { "token": "tok-popular-legacy" }
+                                    }
+                                }
+                            },
+                            {
+                                "chipCloudChipRenderer": {
+                                    "text": { "simpleText": "Oldest" },
+                                    "navigationEndpoint": {
+                                        "continuationCommand": { "token": "tok-oldest-legacy" }
+                                    }
+                                }
+                            }
+                        ]
+                    }
+                }
+            }
+        });
+        let legacy_tokens = extract_channel_sort_tokens(&legacy);
+        assert_eq!(legacy_tokens.get(&ChannelVideoSort::Latest), None);
+        assert_eq!(
+            legacy_tokens.get(&ChannelVideoSort::Popular).map(String::as_str),
+            Some("tok-popular-legacy")
+        );
+        assert_eq!(
+            legacy_tokens.get(&ChannelVideoSort::Oldest).map(String::as_str),
+            Some("tok-oldest-legacy")
+        );
+
+        // 3. Vietnamese labels
+        let vi = json!({
+            "chipBarViewModel": {
+                "chips": [
+                    {
+                        "chipViewModel": {
+                            "text": "Mới nhất",
+                            "tapCommand": { "innertubeCommand": { "continuationCommand": { "token": "tok-vi-latest" } } }
+                        }
+                    },
+                    {
+                        "chipViewModel": {
+                            "text": "Phổ biến",
+                            "tapCommand": { "innertubeCommand": { "continuationCommand": { "token": "tok-vi-popular" } } }
+                        }
+                    },
+                    {
+                        "chipViewModel": {
+                            "text": "Cũ nhất",
+                            "tapCommand": { "innertubeCommand": { "continuationCommand": { "token": "tok-vi-oldest" } } }
+                        }
+                    }
+                ]
+            }
+        });
+        let vi_tokens = extract_channel_sort_tokens(&vi);
+        assert_eq!(
+            vi_tokens.get(&ChannelVideoSort::Popular).map(String::as_str),
+            Some("tok-vi-popular")
+        );
+        assert_eq!(
+            vi_tokens.get(&ChannelVideoSort::Oldest).map(String::as_str),
+            Some("tok-vi-oldest")
+        );
+
+        // 4. Localized non-EN/VI 3-chip positional fallback inside `richGridRenderer`
+        let jp = json!({
+            "richGridRenderer": {
+                "header": {
+                    "chipBarViewModel": {
+                        "chips": [
+                            { "chipViewModel": { "text": "最新", "selected": true } },
+                            {
+                                "chipViewModel": {
+                                    "text": "人気",
+                                    "tapCommand": { "innertubeCommand": { "continuationCommand": { "token": "tok-jp-pop" } } }
+                                }
+                            },
+                            {
+                                "chipViewModel": {
+                                    "text": "古い順",
+                                    "tapCommand": { "innertubeCommand": { "continuationCommand": { "token": "tok-jp-old" } } }
+                                }
+                            }
+                        ]
+                    }
+                }
+            }
+        });
+        let jp_tokens = extract_channel_sort_tokens(&jp);
+        assert_eq!(
+            jp_tokens.get(&ChannelVideoSort::Popular).map(String::as_str),
+            Some("tok-jp-pop")
+        );
+        assert_eq!(
+            jp_tokens.get(&ChannelVideoSort::Oldest).map(String::as_str),
+            Some("tok-jp-old")
+        );
+
+        // 5. Category bar (`All`, `Shorts`, `Live`) must NOT be misclassified as sort chips
+        let categories = json!({
+            "chipBarViewModel": {
+                "chips": [
+                    { "chipViewModel": { "text": "All", "tapCommand": { "continuationCommand": { "token": "cat-all" } } } },
+                    { "chipViewModel": { "text": "Shorts", "tapCommand": { "continuationCommand": { "token": "cat-shorts" } } } },
+                    { "chipViewModel": { "text": "Live", "tapCommand": { "continuationCommand": { "token": "cat-live" } } } }
+                ]
+            }
+        });
+        assert!(extract_channel_sort_tokens(&categories).is_empty());
+
+        // 6. Tiny channel without chips
+        assert!(extract_channel_sort_tokens(&json!({})).is_empty());
+    }
+
+    #[test]
+    fn channel_sort_fallback_orders_popular_by_views_and_oldest_by_reverse() {
+        let mut a = MediaItem::from_youtube("aaaaaaaaaaa", "Newest Low", "Ch");
+        a.view_count = Some(1_200);
+        let mut b = MediaItem::from_youtube("bbbbbbbbbbb", "Mid Viral", "Ch");
+        b.view_count = Some(9_500_000);
+        let mut c = MediaItem::from_youtube("ccccccccccc", "Oldest Unknown", "Ch");
+        c.view_count = None;
+
+        let mut popular = vec![a.clone(), b.clone(), c.clone()];
+        apply_channel_sort_fallback(&mut popular, ChannelVideoSort::Popular);
+        let pop_ids: Vec<&str> = popular.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(pop_ids, vec!["bbbbbbbbbbb", "aaaaaaaaaaa", "ccccccccccc"]);
+
+        let mut oldest = vec![a.clone(), b.clone(), c.clone()];
+        apply_channel_sort_fallback(&mut oldest, ChannelVideoSort::Oldest);
+        let old_ids: Vec<&str> = oldest.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(old_ids, vec!["ccccccccccc", "bbbbbbbbbbb", "aaaaaaaaaaa"]);
+
+        let mut latest = vec![a, b, c];
+        apply_channel_sort_fallback(&mut latest, ChannelVideoSort::Latest);
+        let lat_ids: Vec<&str> = latest.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(lat_ids, vec!["aaaaaaaaaaa", "bbbbbbbbbbb", "ccccccccccc"]);
     }
 }

@@ -24,6 +24,26 @@ use symphonia::core::probe::Hint;
 /// Standard bar count used by the Floating Playback Capsule & Tactile Waveform Scrubber.
 pub const DEFAULT_WAVEFORM_BARS: usize = 140;
 
+/// Hard upper bound on in-memory peak blocks during waveform extraction (`65,536 * 4 B = 256 KB` max RAM
+/// even for 24-hour podcasts or uncompressed multi-hour FLAC sets).
+const MAX_WAVEFORM_BLOCKS: usize = 65_536;
+
+/// Append a peak block while keeping `block_peaks.len() <= MAX_WAVEFORM_BLOCKS` via in-place 2× max coalescing.
+#[inline]
+fn push_bounded_block_peak(block_peaks: &mut Vec<f32>, block_samples: &mut usize, peak: f32) {
+    if block_peaks.len() >= MAX_WAVEFORM_BLOCKS {
+        let pairs = block_peaks.len() / 2;
+        for i in 0..pairs {
+            let a = block_peaks[i * 2];
+            let b = block_peaks[i * 2 + 1];
+            block_peaks[i] = a.max(b);
+        }
+        block_peaks.truncate(pairs);
+        *block_samples = block_samples.saturating_mul(2);
+    }
+    block_peaks.push(peak);
+}
+
 /// Configure a background subprocess `Command` for cross-platform safety:
 /// on Windows, applies `CREATE_NO_WINDOW` (`0x0800_0000`) so spawning `ffmpeg`/`ffprobe`
 /// never flashes a black console window over the native GUI.
@@ -213,16 +233,30 @@ pub fn compute_waveform_peaks_from_samples(
 /// Tries pure-Rust `symphonia` first, falling back seamlessly to `ffmpeg` for containers/codecs
 /// not natively supported by Symphonia.
 pub fn compute_waveform_for_file(path: &Path, num_bars: usize) -> Result<Vec<f32>> {
-    if num_bars == 0 {
+    let never_cancel = AtomicBool::new(false);
+    compute_waveform_for_file_cancellable(path, num_bars, &never_cancel)
+}
+
+/// Cancellable variant of [`compute_waveform_for_file`] that aborts both pure-Rust `symphonia`
+/// and fallback `ffmpeg` scans immediately when `cancel` becomes `true`.
+pub fn compute_waveform_for_file_cancellable(
+    path: &Path,
+    num_bars: usize,
+    cancel: &AtomicBool,
+) -> Result<Vec<f32>> {
+    if num_bars == 0 || cancel.load(Ordering::Acquire) {
         return Ok(Vec::new());
     }
-    if let Ok(peaks) = compute_waveform_symphonia(path, num_bars) {
+    if let Ok(peaks) = compute_waveform_symphonia(path, num_bars, Some(cancel)) {
         return Ok(peaks);
+    }
+    if cancel.load(Ordering::Acquire) {
+        return Ok(Vec::new());
     }
     let path_str = path
         .to_str()
         .context("local media path is not valid UTF-8")?;
-    compute_waveform_ffmpeg(path_str, num_bars, None)
+    compute_waveform_ffmpeg(path_str, num_bars, Some(cancel))
 }
 
 /// Analyze a local path or cached stream URL using a fast low-rate mono `ffmpeg` pipe (`8 kHz`).
@@ -238,7 +272,7 @@ pub fn compute_waveform_ffmpeg(
 
     let mut cmd = Command::new(resolve_ffmpeg_bin());
     configure_background_command(&mut cmd);
-    cmd.args(["-nostdin", "-loglevel", "error"]);
+    cmd.args(["-nostdin", "-loglevel", "error", "-threads", "1"]);
     if source.starts_with("http://") || source.starts_with("https://") {
         cmd.args([
             "-reconnect",
@@ -276,22 +310,21 @@ pub fn compute_waveform_ffmpeg(
         .context("ffmpeg stdout pipe unavailable")?;
     let mut reaper = ChildReaper::new(child);
 
-    // Cap waveform scan memory cleanly (~15 minutes at 8kHz mono = 7.2M floats; downsample on the fly
-    // by keeping max/rms per 64-sample block -> strictly < 500 KB RAM even for 2-hour mixes!)
-    let mut block_peaks: Vec<f32> = Vec::with_capacity(16_384);
+    // Downsample on the fly into blocks and coalesce in-place above MAX_WAVEFORM_BLOCKS (strictly <= 256 KB RAM!)
+    let mut block_peaks: Vec<f32> = Vec::with_capacity(4_096);
     let mut byte_buf = [0u8; 8192];
     let mut leftover = [0u8; 4];
     let mut leftover_len = 0usize;
 
     let mut cur_peak = 0.0f32;
     let mut cur_count = 0usize;
-    const BLOCK_SAMPLES: usize = 64; // 8ms blocks at 8kHz
+    let mut block_samples: usize = 64; // 8ms blocks at 8kHz (doubles automatically for multi-hour inputs)
 
     loop {
         if let Some(flag) = cancel {
-            if flag.load(Ordering::Relaxed) {
+            if flag.load(Ordering::Acquire) {
                 reaper.kill_and_wait();
-                return Ok(vec![0.0; num_bars]);
+                return Ok(Vec::new());
             }
         }
         let n = stdout.read(&mut byte_buf)?;
@@ -313,8 +346,8 @@ pub fn compute_waveform_ffmpeg(
                 cur_peak = s;
             }
             cur_count += 1;
-            if cur_count >= BLOCK_SAMPLES {
-                block_peaks.push(cur_peak);
+            if cur_count >= block_samples {
+                push_bounded_block_peak(&mut block_peaks, &mut block_samples, cur_peak);
                 cur_peak = 0.0;
                 cur_count = 0;
             }
@@ -335,8 +368,8 @@ pub fn compute_waveform_ffmpeg(
                 cur_peak = s;
             }
             cur_count += 1;
-            if cur_count >= BLOCK_SAMPLES {
-                block_peaks.push(cur_peak);
+            if cur_count >= block_samples {
+                push_bounded_block_peak(&mut block_peaks, &mut block_samples, cur_peak);
                 cur_peak = 0.0;
                 cur_count = 0;
             }
@@ -349,7 +382,7 @@ pub fn compute_waveform_ffmpeg(
     }
 
     if cur_count > 0 {
-        block_peaks.push(cur_peak);
+        push_bounded_block_peak(&mut block_peaks, &mut block_samples, cur_peak);
     }
 
     drop(stdout);
@@ -357,7 +390,11 @@ pub fn compute_waveform_ffmpeg(
     Ok(compute_waveform_peaks_from_samples(&block_peaks, 1, num_bars))
 }
 
-fn compute_waveform_symphonia(path: &Path, num_bars: usize) -> Result<Vec<f32>> {
+fn compute_waveform_symphonia(
+    path: &Path,
+    num_bars: usize,
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<f32>> {
     let file = File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
 
@@ -386,15 +423,18 @@ fn compute_waveform_symphonia(path: &Path, num_bars: usize) -> Result<Vec<f32>> 
         .make(&codec_params, &DecoderOptions::default())
         .context("symphonia decoder init failed")?;
 
-    // Downsample into ~512-sample blocks on the fly so even a huge 24-bit/192kHz FLAC
-    // uses only a few dozen KB of RAM during waveform extraction!
-    let mut block_peaks: Vec<f32> = Vec::with_capacity(16_384);
+    // Downsample into blocks on the fly and coalesce above MAX_WAVEFORM_BLOCKS (strictly <= 256 KB RAM!)
+    let mut block_peaks: Vec<f32> = Vec::with_capacity(4_096);
     let mut sample_buf: Option<SampleBuffer<f32>> = None;
     let mut cur_peak = 0.0f32;
     let mut cur_count = 0usize;
-    const BLOCK_FRAMES: usize = 512;
+    let mut block_frames: usize = 512;
 
     loop {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            return Ok(Vec::new());
+        }
+
         let packet = match format.next_packet() {
             Ok(p) => p,
             Err(SymphoniaError::IoError(_)) => break,
@@ -440,8 +480,8 @@ fn compute_waveform_symphonia(path: &Path, num_bars: usize) -> Result<Vec<f32>> 
                 cur_peak = mono;
             }
             cur_count += 1;
-            if cur_count >= BLOCK_FRAMES {
-                block_peaks.push(cur_peak);
+            if cur_count >= block_frames {
+                push_bounded_block_peak(&mut block_peaks, &mut block_frames, cur_peak);
                 cur_peak = 0.0;
                 cur_count = 0;
             }
@@ -449,7 +489,7 @@ fn compute_waveform_symphonia(path: &Path, num_bars: usize) -> Result<Vec<f32>> 
     }
 
     if cur_count > 0 {
-        block_peaks.push(cur_peak);
+        push_bounded_block_peak(&mut block_peaks, &mut block_frames, cur_peak);
     }
 
     if block_peaks.is_empty() {
@@ -551,6 +591,22 @@ mod tests {
         assert!(
             late > early * 2.0,
             "ascending ramp WAV should produce higher peaks at end ({late:.3}) than start ({early:.3})"
+        );
+    }
+
+    #[test]
+    fn waveform_bounded_block_coalescing_caps_memory_and_preserves_peaks() {
+        let mut peaks = Vec::new();
+        let mut block_samples = 64usize;
+        for i in 0..(MAX_WAVEFORM_BLOCKS + 100) {
+            let v = if i == 42 { 0.99 } else { 0.1 };
+            push_bounded_block_peak(&mut peaks, &mut block_samples, v);
+            assert!(peaks.len() <= MAX_WAVEFORM_BLOCKS);
+        }
+        assert_eq!(block_samples, 128);
+        assert!(
+            peaks.iter().copied().fold(0.0f32, f32::max) >= 0.98,
+            "coalescing must preserve transient maximums"
         );
     }
 }

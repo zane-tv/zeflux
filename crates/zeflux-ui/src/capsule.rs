@@ -1,4 +1,5 @@
 use crate::icons::{render_icon, IconKind};
+use crate::loading::render_capsule_play_ring;
 use crate::marquee::{render_marquee, MarqueeConfig};
 use crate::state::{ActiveRoute, ContextMenuOrigin, ZefluxAppShell};
 use crate::tooltip::zeflux_tooltip;
@@ -8,6 +9,7 @@ use gpui::{
 };
 use std::cell::Cell;
 use std::rc::Rc;
+use std::sync::Arc;
 use zeflux_core::{model::format_duration, EcoRenderPolicy, PlaybackMode, ZefluxPalette};
 use zeflux_gpu::{
     paint_island_aura_and_rim, paint_mini_orb_with_phase, paint_vinyl_halo,
@@ -44,7 +46,7 @@ pub fn render_capsule(
         .as_ref()
         .map(|i| i.chapters.clone())
         .unwrap_or_default();
-    let sponsors = shell.sponsors.clone();
+    let sponsors = Arc::clone(&shell.sponsors);
     let metrics = shell.metrics;
     let pal_copy = *palette;
     let hover_prog = shell.scrubber_hover_progress;
@@ -505,13 +507,32 @@ pub fn render_capsule(
                                                     palette.text_secondary,
                                                 )),
                                         )
-                                        .child(
+                                        .child({
+                                            let play_loading = shell.current_item.is_some()
+                                                && (shell.is_resolving_stream
+                                                    || shell.snapshot.state
+                                                        == zeflux_media::PlaybackState::Buffering);
+                                            let loading_phase = shell.loading_anim_phase;
+                                            let reduced_motion = shell.is_reduced_motion();
+                                            let ring_color = if shell.atmosphere_t > 0.45 {
+                                                palette.spark_violet
+                                            } else {
+                                                palette.text_primary
+                                            };
                                             div()
-                                                .w(px(42.0))
-                                                .h(px(42.0))
+                                                .w(px(44.0))
+                                                .h(px(44.0))
+                                                .relative()
                                                 .flex()
                                                 .items_center()
                                                 .justify_center()
+                                                .when(play_loading, |wrap| {
+                                                    wrap.child(render_capsule_play_ring(
+                                                        loading_phase,
+                                                        reduced_motion,
+                                                        ring_color,
+                                                    ))
+                                                })
                                                 .child(
                                                     div()
                                                         .id("capsule-play-pause")
@@ -559,8 +580,8 @@ pub fn render_capsule(
                                                             px(15.0),
                                                             palette.cta_text,
                                                         )),
-                                                ),
-                                        )
+                                                )
+                                        })
                                         .child(
                                             div()
                                                 .id("capsule-next")

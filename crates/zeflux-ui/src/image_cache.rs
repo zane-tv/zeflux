@@ -224,9 +224,9 @@ impl CacheInner {
         }
     }
 
-    fn evict_stale_hero_crops_if_full(&mut self, cur_epoch: u64) {
+    fn evict_stale_hero_crops_if_full(&mut self, cur_epoch: u64, target_cap: usize) {
         let mut attempts = self.hero_crop_order.len();
-        while self.hero_crop_order.len() > MAX_CACHED_HERO_BACKDROPS && attempts > 0 {
+        while self.hero_crop_order.len() > target_cap && attempts > 0 {
             attempts -= 1;
             let Some(oldest) = self.hero_crop_order.pop_front() else {
                 break;
@@ -250,9 +250,9 @@ impl CacheInner {
         }
     }
 
-    /// Strictly cap `352×352` Pulse Stage vinyl discs (`<= 2` active) and drop older tiles from Metal atlas (#376).
-    fn evict_stale_large_circles_if_full(&mut self) {
-        while self.large_circle_order.len() > MAX_CACHED_LARGE_CIRCLES {
+    /// Strictly cap `352×352` Pulse Stage vinyl discs and drop older tiles from Metal atlas (#376, #398).
+    fn evict_stale_large_circles_if_full(&mut self, target_cap: usize) {
+        while self.large_circle_order.len() > target_cap {
             let Some(oldest) = self.large_circle_order.pop_front() else {
                 break;
             };
@@ -441,10 +441,28 @@ impl ThumbnailCache {
             let mut guard = self.inner.write();
             guard.evict_oldest_if_full(epoch, MAX_CACHED_THUMBNAILS);
             guard.evict_oldest_avatar_if_full(epoch, MAX_CACHED_AVATARS);
-            guard.evict_stale_hero_crops_if_full(epoch);
-            guard.evict_stale_large_circles_if_full();
+            guard.evict_stale_hero_crops_if_full(epoch, MAX_CACHED_HERO_BACKDROPS);
+            guard.evict_stale_large_circles_if_full(MAX_CACHED_LARGE_CIRCLES);
         }
         epoch
+    }
+
+    /// Reclaim stale off-screen GPU textures & RAM when paused/unfocused or on route switches (#398).
+    /// Respects `ACTIVE_FRAME_PROTECT_EPOCHS` and `pinned` so currently visible cards NEVER flicker,
+    /// while queuing evicted `RenderImage`s for immediate `window.drop_image(...)` Metal reclamation.
+    pub fn trim_idle_caches(
+        &self,
+        max_thumbs: usize,
+        max_avatars: usize,
+        max_heroes: usize,
+        max_large_circles: usize,
+    ) {
+        let epoch = self.current_render_epoch();
+        let mut guard = self.inner.write();
+        guard.evict_oldest_if_full(epoch, max_thumbs);
+        guard.evict_oldest_avatar_if_full(epoch, max_avatars);
+        guard.evict_stale_hero_crops_if_full(epoch, max_heroes);
+        guard.evict_stale_large_circles_if_full(max_large_circles);
     }
 
     /// Current monotonic UI render-frame epoch.
@@ -758,7 +776,7 @@ impl ThumbnailCache {
                 None
             }
         };
-        guard.evict_stale_hero_crops_if_full(cur_epoch);
+        guard.evict_stale_hero_crops_if_full(cur_epoch, MAX_CACHED_HERO_BACKDROPS);
         cropped_result
     }
 
@@ -951,7 +969,7 @@ impl ThumbnailCache {
                 None
             }
         };
-        guard.evict_stale_large_circles_if_full();
+        guard.evict_stale_large_circles_if_full(MAX_CACHED_LARGE_CIRCLES);
         result
     }
 
@@ -1061,9 +1079,12 @@ impl ThumbnailCache {
             return None;
         };
 
+        // When SSD disk cache is active, omit retaining compressed `encoded_bytes` in RAM to
+        // eliminate duplicate heap buffers (`decode_temp_rgba` reads SSD page cache in <0.3 ms, #398).
+        let keep_in_mem_encoded = self.disk_cache_dir.is_none();
         let decoded = tokio::task::spawn_blocking(move || {
             let (full, dominant_rgb) = decode_bgra_and_dominant_sized(&bytes, max_w, max_h)?;
-            let encoded_bytes = if bytes.len() <= MAX_IN_MEM_ENCODED_BYTES {
+            let encoded_bytes = if keep_in_mem_encoded && bytes.len() <= MAX_IN_MEM_ENCODED_BYTES {
                 Some(Arc::<[u8]>::from(bytes.into_boxed_slice()))
             } else {
                 None
@@ -1783,5 +1804,17 @@ mod tests {
         assert_eq!(MAX_CACHED_THUMBNAILS, 56);
         assert_eq!(MAX_CACHED_AVATARS, 128);
         assert!(std::mem::size_of::<CachedThumbVariants>() <= 128);
+
+        // Verify idle trim reclaims stale entries > 8 epochs old while protecting active-frame tiles (#398)
+        for _ in 0..10 {
+            cache.begin_render_frame();
+        }
+        // Keep only urls[0] hot in the active frame
+        assert!(cache.get(&urls[0]).is_some());
+        cache.trim_idle_caches(1, 0, 0, 0);
+        let trimmed_evicted = cache.drain_evicted();
+        assert!(!trimmed_evicted.is_empty());
+        assert!(cache.get(&urls[0]).is_some());
+        assert_eq!(cache.inner.read().entries.len(), 1);
     }
 }

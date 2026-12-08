@@ -27,7 +27,12 @@ pub const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 pub const HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(18);
 
 /// Keep-alive idle timeout for pooled HTTP/2 & TLS 1.3 connections.
-pub const HTTP_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+/// Tightened to `45s` so idle `googlevideo.com` CDN TLS sockets are reclaimed promptly while
+/// active `www.youtube.com` / `music.youtube.com` HTTP/2 streams stay warm.
+pub const HTTP_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
+
+/// Maximum idle connections retained per host (HTTP/2 multiplexes concurrent streams on 1–2 sockets).
+pub const HTTP_POOL_MAX_IDLE_PER_HOST: usize = 4;
 
 pub const DEFAULT_USER_AGENT: &str =
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -137,7 +142,7 @@ pub fn build_http_client() -> Client {
         .min_tls_version(reqwest::tls::Version::TLS_1_2)
         .tcp_nodelay(true)
         .gzip(true)
-        .pool_max_idle_per_host(8)
+        .pool_max_idle_per_host(HTTP_POOL_MAX_IDLE_PER_HOST)
         .pool_idle_timeout(HTTP_POOL_IDLE_TIMEOUT)
         .build()
         .unwrap_or_else(|_| Client::new())

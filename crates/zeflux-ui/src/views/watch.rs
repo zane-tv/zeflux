@@ -1,18 +1,25 @@
 use crate::icons::{render_icon, IconKind};
+use crate::loading::{render_card_grid_skeleton, render_liquid_arc_spinner};
 use crate::motion::{ease_out_cubic, stagger_progress};
-use crate::state::{format_views, ContextMenuOrigin, FeedState, ScrollTarget, ZefluxAppShell};
+use crate::state::{
+    format_views, ContextMenuOrigin, FeedState, ScrollTarget, SortMenuTarget, ZefluxAppShell,
+};
 use crate::text::clean_clamp;
 use crate::tooltip::zeflux_tooltip;
 use crate::views::{
-    grid_16_9_thumb_height, inner_content_w, is_scrolled_past_top_threshold,
-    render_back_to_top_pill, responsive_continue_cols, responsive_video_cols, sticky_header_bg,
+    feed_sort_label, grid_16_9_thumb_height, inner_content_w, is_scrolled_past_top_threshold,
+    render_back_to_top_pill, render_sort_pill, responsive_continue_cols, responsive_video_cols,
+    sticky_header_bg,
 };
 use gpui::{
     canvas, div, fill, img, linear_color_stop, linear_gradient, point, prelude::*, px, quad, rgb,
     rgba, size, BorderStyle, Bounds, Context, Corners, Edges, FontWeight, Hsla, MouseButton,
     ObjectFit, Pixels, Rgba, SharedString,
 };
-use zeflux_core::{model::format_duration, MediaItem, PlaybackMode, ZefluxPalette};
+use zeflux_core::{
+    model::format_duration, sort_media_indices_by_feed, FeedSort, MediaItem, PlaybackMode,
+    ZefluxPalette,
+};
 use zeflux_yt::InboxItem;
 
 /// Apple TV+ × MUBI × Criterion Editorial Watch Home (#141):
@@ -37,6 +44,14 @@ pub fn render_watch_view(
     let view_w = content_width.max(320.0);
     let header_bg = sticky_header_bg(shell.atmosphere_t, shell.glass_t);
     let show_back_to_top = is_scrolled_past_top_threshold(&shell.watch_scroll);
+    let watch_refreshing = if active_filter == 4 {
+        shell.inbox_loading
+    } else {
+        matches!(shell.active_watch_feed(), FeedState::Loading)
+    };
+    let watch_sort = shell.watch_sort;
+    let loading_phase = shell.loading_anim_phase;
+    let reduced_motion = shell.is_reduced_motion();
 
     div()
         .w(px(view_w))
@@ -145,6 +160,18 @@ pub fn render_watch_view(
                                 }))
                                 .child(label)
                         }))
+                        .child(render_sort_pill(
+                            "watch-sort-pill",
+                            feed_sort_label(watch_sort, &s),
+                            watch_sort != FeedSort::Default,
+                            false,
+                            s.sort_label,
+                            pal,
+                            cx.listener(|shell, ev: &gpui::MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                shell.toggle_sort_popover(SortMenuTarget::Watch, ev.position, cx);
+                            }),
+                        ))
                         .child(
                             div()
                                 .id("watch-refresh-btn")
@@ -167,11 +194,23 @@ pub fn render_watch_view(
                                         shell.refresh_watch_filter_feed(shell.watch_filter, cx);
                                     }
                                 }))
-                                .child(render_icon(
-                                    IconKind::Refresh,
-                                    px(14.0),
-                                    palette.text_secondary,
-                                )),
+                                .child(if watch_refreshing {
+                                    render_liquid_arc_spinner(
+                                        13.0,
+                                        1.6,
+                                        palette.text_secondary,
+                                        loading_phase,
+                                        reduced_motion,
+                                    )
+                                    .into_any_element()
+                                } else {
+                                    render_icon(
+                                        IconKind::Refresh,
+                                        px(14.0),
+                                        palette.text_secondary,
+                                    )
+                                    .into_any_element()
+                                }),
                         ),
                 ),
         )
@@ -205,9 +244,17 @@ pub fn render_watch_view(
                     render_subscription_inbox_section(shell, inner_w, palette, cx).into_any_element()
                 } else {
                     match shell.active_watch_feed() {
-                        FeedState::Loading => {
-                            render_watch_shimmer(inner_w, palette).into_any_element()
-                        }
+                        FeedState::Loading => render_card_grid_skeleton(
+                            inner_w,
+                            responsive_video_cols(inner_w),
+                            2,
+                            true,
+                            loading_phase,
+                            reduced_motion,
+                            palette,
+                            shell.atmosphere_t,
+                        )
+                        .into_any_element(),
                         FeedState::Error(err) => {
                             let err_msg = err.clone();
                             let signed_in = shell.active_account.is_some();
@@ -458,11 +505,17 @@ pub fn render_watch_view(
                                 let cont_cols = responsive_continue_cols(inner_w);
 
                                 // Exclude only the active hero item so switching picks keeps the rest alive cleanly
-                                let remaining: Vec<MediaItem> = items
+                                let remaining_raw: Vec<MediaItem> = items
                                     .iter()
                                     .enumerate()
                                     .filter(|(i, _)| *i != hero_idx)
                                     .map(|(_, it)| it.clone())
+                                    .collect();
+                                let sorted_rem_indices =
+                                    sort_media_indices_by_feed(&remaining_raw, shell.watch_sort);
+                                let remaining: Vec<MediaItem> = sorted_rem_indices
+                                    .into_iter()
+                                    .map(|idx| remaining_raw[idx].clone())
                                     .collect();
                                 let strip_items: Vec<MediaItem> =
                                     remaining.iter().take(video_cols).cloned().collect();
@@ -679,7 +732,9 @@ pub fn render_watch_view(
                                                             .text_size(px(12.5))
                                                             .text_color(palette.text_secondary)
                                                             .flex()
+                                                            .flex_row()
                                                             .items_center()
+                                                            .gap(px(7.0))
                                                             .when(!loading, |b| {
                                                                 b.cursor_pointer()
                                                                     .hover(|st| st.bg(palette.plate))
@@ -691,11 +746,16 @@ pub fn render_watch_view(
                                                                         },
                                                                     ))
                                                             })
-                                                            .child(if loading {
-                                                                s.loading_more
-                                                            } else {
-                                                                s.load_more
-                                                            }),
+                                                            .when(loading, |b| {
+                                                                b.child(render_liquid_arc_spinner(
+                                                                    13.0,
+                                                                    1.6,
+                                                                    palette.text_secondary,
+                                                                    loading_phase,
+                                                                    reduced_motion,
+                                                                ))
+                                                            })
+                                                            .child(s.load_more),
                                                     ),
                                             )
                                         },
@@ -1942,11 +2002,18 @@ fn render_subscription_inbox_section(
 
     let cols = responsive_video_cols(inner_w);
     let thumb_h = grid_16_9_thumb_height(inner_w, cols, 18.0);
-    let rows: Vec<Vec<InboxItem>> = shell
-        .inbox_items
-        .chunks(cols)
-        .map(|c| c.to_vec())
-        .collect();
+    let loading_phase = shell.loading_anim_phase;
+    let reduced_motion = shell.is_reduced_motion();
+    let inbox_sorted: Vec<InboxItem> = if shell.watch_sort == FeedSort::Default {
+        shell.inbox_items.clone()
+    } else {
+        let media: Vec<MediaItem> = shell.inbox_items.iter().map(|e| e.item.clone()).collect();
+        sort_media_indices_by_feed(&media, shell.watch_sort)
+            .into_iter()
+            .map(|idx| shell.inbox_items[idx].clone())
+            .collect()
+    };
+    let rows: Vec<Vec<InboxItem>> = inbox_sorted.chunks(cols).map(|c| c.to_vec()).collect();
 
     div()
         .w_full()
@@ -1996,7 +2063,16 @@ fn render_subscription_inbox_section(
                 ),
         )
         .when(shell.inbox_loading, |col| {
-            col.child(render_watch_shimmer(inner_w, palette))
+            col.child(render_card_grid_skeleton(
+                inner_w,
+                cols,
+                2,
+                false,
+                loading_phase,
+                reduced_motion,
+                palette,
+                shell.atmosphere_t,
+            ))
         })
         .when(!shell.inbox_loading && shell.inbox_items.is_empty(), |col| {
             col.child(
@@ -2056,7 +2132,9 @@ fn render_subscription_inbox_section(
                                 .text_size(px(12.5))
                                 .text_color(palette.text_secondary)
                                 .flex()
+                                .flex_row()
                                 .items_center()
+                                .gap(px(7.0))
                                 .when(!loading, |b| {
                                     b.cursor_pointer()
                                         .hover(|st| st.bg(palette.plate))
@@ -2064,73 +2142,19 @@ fn render_subscription_inbox_section(
                                             shell.load_more_inbox(cx);
                                         }))
                                 })
-                                .child(if loading {
-                                    s.loading_more
-                                } else {
-                                    s.load_more
-                                }),
+                                .when(loading, |b| {
+                                    b.child(render_liquid_arc_spinner(
+                                        13.0,
+                                        1.6,
+                                        palette.text_secondary,
+                                        loading_phase,
+                                        reduced_motion,
+                                    ))
+                                })
+                                .child(s.load_more),
                         ),
                 )
             },
         )
         .into_any_element()
-}
-
-fn render_watch_shimmer(inner_w: f32, palette: &ZefluxPalette) -> impl IntoElement {
-    let cols = responsive_video_cols(inner_w);
-    let thumb_h = grid_16_9_thumb_height(inner_w, cols, 18.0);
-    div()
-        .w_full()
-        .min_w_0()
-        .flex()
-        .flex_col()
-        .gap(px(28.0))
-        .child(
-            div()
-                .w_full()
-                .h(px(360.0))
-                .rounded(px(24.0))
-                .bg(palette.panel)
-                .border_1()
-                .border_color(palette.border_hairline),
-        )
-        .child(
-            div()
-                .w_full()
-                .min_w_0()
-                .flex()
-                .flex_row()
-                .gap(px(18.0))
-                .children((0..cols).map(|_| {
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .gap(px(10.0))
-                        .child(
-                            div()
-                                .w_full()
-                                .h(px(thumb_h))
-                                .rounded(px(16.0))
-                                .bg(palette.panel)
-                                .border_1()
-                                .border_color(palette.border_hairline),
-                        )
-                        .child(
-                            div()
-                                .w(gpui::relative(0.82))
-                                .h(px(14.0))
-                                .rounded_full()
-                                .bg(palette.panel),
-                        )
-                        .child(
-                            div()
-                                .w(gpui::relative(0.48))
-                                .h(px(11.0))
-                                .rounded_full()
-                                .bg(palette.panel),
-                        )
-                })),
-        )
 }

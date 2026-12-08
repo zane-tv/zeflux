@@ -1,4 +1,5 @@
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
 
 /// Standard 10-band parametric EQ center frequencies in Hz.
@@ -929,8 +930,23 @@ impl Default for AudioMetrics {
     }
 }
 
-#[derive(Serialize, Deserialize)]
-struct AudioMetricsSerde {
+#[derive(Serialize)]
+struct AudioMetricsSerialize<'a> {
+    sub_bass: f32,
+    bass: f32,
+    low_mid: f32,
+    mid: f32,
+    vocal: f32,
+    treble: f32,
+    rms: f32,
+    beat_pulse: f32,
+    flux: f32,
+    centroid: f32,
+    bands: &'a [f32],
+}
+
+#[derive(Deserialize)]
+struct AudioMetricsDeserialize {
     sub_bass: f32,
     bass: f32,
     low_mid: f32,
@@ -946,7 +962,7 @@ struct AudioMetricsSerde {
 
 impl Serialize for AudioMetrics {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let proxy = AudioMetricsSerde {
+        let proxy = AudioMetricsSerialize {
             sub_bass: self.sub_bass,
             bass: self.bass,
             low_mid: self.low_mid,
@@ -957,7 +973,7 @@ impl Serialize for AudioMetrics {
             beat_pulse: self.beat_pulse,
             flux: self.flux,
             centroid: self.centroid,
-            bands: self.bands.to_vec(),
+            bands: &self.bands,
         };
         proxy.serialize(serializer)
     }
@@ -965,7 +981,7 @@ impl Serialize for AudioMetrics {
 
 impl<'de> Deserialize<'de> for AudioMetrics {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let proxy = AudioMetricsSerde::deserialize(deserializer)?;
+        let proxy = AudioMetricsDeserialize::deserialize(deserializer)?;
         let mut bands = [0.0f32; 64];
         for (dst, src) in bands.iter_mut().zip(proxy.bands) {
             *dst = src;
@@ -1179,6 +1195,441 @@ impl AppSettings {
                 .unwrap_or_else(|| kind.default_dir())
         }
     }
+}
+
+// =============================================================================
+// Multi-Screen Hybrid Sorting Models & Deterministic Helpers
+// =============================================================================
+
+/// Client-side sort order for feed lists (`Watch`, `Listen`, `Watch Later`, `Liked Music`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum FeedSort {
+    #[default]
+    Default,
+    ViewsDesc,
+    DurationDesc,
+    DurationAsc,
+    TitleAsc,
+}
+
+impl FeedSort {
+    pub const ALL: [Self; 5] = [
+        Self::Default,
+        Self::ViewsDesc,
+        Self::DurationDesc,
+        Self::DurationAsc,
+        Self::TitleAsc,
+    ];
+}
+
+/// Hybrid sort order for Channel video listings (server-backed chips + client-side sorts).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ChannelVideoSort {
+    #[default]
+    Latest,
+    Popular,
+    Oldest,
+    DurationDesc,
+    DurationAsc,
+    TitleAsc,
+}
+
+impl ChannelVideoSort {
+    pub const ALL: [Self; 6] = [
+        Self::Latest,
+        Self::Popular,
+        Self::Oldest,
+        Self::DurationDesc,
+        Self::DurationAsc,
+        Self::TitleAsc,
+    ];
+
+    /// Returns `true` when this sort maps to a YouTube server-side channel tab ordering.
+    pub fn is_server_sort(self) -> bool {
+        matches!(self, Self::Latest | Self::Popular | Self::Oldest)
+    }
+}
+
+/// Hybrid sort order for Command Bar (`⌘K`) YouTube search results.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SearchSort {
+    #[default]
+    Relevance,
+    UploadDate,
+    ViewCount,
+    DurationDesc,
+    DurationAsc,
+}
+
+impl SearchSort {
+    pub const ALL: [Self; 5] = [
+        Self::Relevance,
+        Self::UploadDate,
+        Self::ViewCount,
+        Self::DurationDesc,
+        Self::DurationAsc,
+    ];
+
+    /// Returns `true` when this sort maps to a YouTube server-side search parameter.
+    pub fn is_server_sort(self) -> bool {
+        matches!(self, Self::Relevance | Self::UploadDate | Self::ViewCount)
+    }
+}
+
+/// Sort order for `Library -> History`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum HistorySort {
+    #[default]
+    Recent,
+    MostPlayed,
+    DurationDesc,
+    TitleAsc,
+}
+
+impl HistorySort {
+    pub const ALL: [Self; 4] = [
+        Self::Recent,
+        Self::MostPlayed,
+        Self::DurationDesc,
+        Self::TitleAsc,
+    ];
+}
+
+/// Sort order for `Library -> Downloads`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum DownloadsSort {
+    #[default]
+    Newest,
+    TitleAsc,
+    Kind,
+}
+
+impl DownloadsSort {
+    pub const ALL: [Self; 3] = [Self::Newest, Self::TitleAsc, Self::Kind];
+}
+
+/// Sort order for the left playlist sidebar in `Library -> Playlists`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PlaylistListSort {
+    #[default]
+    Default,
+    NameAsc,
+    TrackCountDesc,
+}
+
+impl PlaylistListSort {
+    pub const ALL: [Self; 3] = [Self::Default, Self::NameAsc, Self::TrackCountDesc];
+}
+
+/// Sort order for tracks inside the selected playlist detail pane (`Library -> Playlists`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PlaylistTrackSort {
+    #[default]
+    Default,
+    TitleAsc,
+    ArtistAsc,
+    DurationDesc,
+    DurationAsc,
+    ViewsDesc,
+}
+
+impl PlaylistTrackSort {
+    pub const ALL: [Self; 6] = [
+        Self::Default,
+        Self::TitleAsc,
+        Self::ArtistAsc,
+        Self::DurationDesc,
+        Self::DurationAsc,
+        Self::ViewsDesc,
+    ];
+}
+
+/// Sort order for `Library -> Subscriptions`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SubscriptionSort {
+    #[default]
+    Activity,
+    NameAsc,
+    RecentlyAdded,
+}
+
+impl SubscriptionSort {
+    pub const ALL: [Self; 3] = [Self::Activity, Self::NameAsc, Self::RecentlyAdded];
+}
+
+/// Sort order for `Library -> Local`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum LocalLibrarySort {
+    #[default]
+    TitleAsc,
+    ArtistAsc,
+    DurationDesc,
+    DurationAsc,
+}
+
+impl LocalLibrarySort {
+    pub const ALL: [Self; 4] = [
+        Self::TitleAsc,
+        Self::ArtistAsc,
+        Self::DurationDesc,
+        Self::DurationAsc,
+    ];
+}
+
+/// Persisted independent per-tab / per-pane sort selections for the Library workspace.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct LibrarySortPrefs {
+    #[serde(default)]
+    pub history: HistorySort,
+    #[serde(default)]
+    pub downloads: DownloadsSort,
+    #[serde(default)]
+    pub playlist_list: PlaylistListSort,
+    #[serde(default)]
+    pub playlist_tracks: PlaylistTrackSort,
+    #[serde(default)]
+    pub subscriptions: SubscriptionSort,
+    #[serde(default)]
+    pub watch_later: FeedSort,
+    #[serde(default)]
+    pub liked_music: FeedSort,
+    #[serde(default)]
+    pub local: LocalLibrarySort,
+}
+
+fn cmp_str_ci(a: &str, b: &str) -> Ordering {
+    a.trim()
+        .chars()
+        .flat_map(char::to_lowercase)
+        .cmp(b.trim().chars().flat_map(char::to_lowercase))
+}
+
+fn sanitized_duration(seconds: f64) -> f64 {
+    if seconds.is_finite() && seconds > 0.0 {
+        seconds
+    } else {
+        0.0
+    }
+}
+
+fn cmp_duration_desc(a: f64, b: f64) -> Ordering {
+    sanitized_duration(b).total_cmp(&sanitized_duration(a))
+}
+
+/// Ascending duration comparison that places valid positive durations first (`short -> long`)
+/// while sinking unknown (`0.0` / non-finite) durations cleanly to the bottom.
+fn cmp_duration_asc(a: f64, b: f64) -> Ordering {
+    let da = sanitized_duration(a);
+    let db = sanitized_duration(b);
+    match (da > 0.0, db > 0.0) {
+        (true, true) => da.total_cmp(&db),
+        (true, false) => Ordering::Less,
+        (false, true) => Ordering::Greater,
+        (false, false) => Ordering::Equal,
+    }
+}
+
+fn download_kind_rank(kind: DownloadKind) -> u8 {
+    match kind {
+        DownloadKind::AudioM4a => 0,
+        DownloadKind::AudioOpus => 1,
+        DownloadKind::AudioMp3 => 2,
+        DownloadKind::Video720p => 3,
+        DownloadKind::Video1080p => 4,
+        DownloadKind::Video4k => 5,
+    }
+}
+
+/// Returns non-destructive sorted indices into `items` for `FeedSort`.
+/// `FeedSort::Default` preserves exact original order.
+pub fn sort_media_indices_by_feed(items: &[MediaItem], sort: FeedSort) -> Vec<usize> {
+    let mut indices: Vec<usize> = (0..items.len()).collect();
+    if matches!(sort, FeedSort::Default) || indices.len() < 2 {
+        return indices;
+    }
+    indices.sort_by(|&i, &j| {
+        let a = &items[i];
+        let b = &items[j];
+        let ord = match sort {
+            FeedSort::Default => Ordering::Equal,
+            FeedSort::ViewsDesc => b.view_count.cmp(&a.view_count),
+            FeedSort::DurationDesc => cmp_duration_desc(a.duration_sec, b.duration_sec),
+            FeedSort::DurationAsc => cmp_duration_asc(a.duration_sec, b.duration_sec),
+            FeedSort::TitleAsc => cmp_str_ci(&a.title, &b.title),
+        };
+        ord.then_with(|| i.cmp(&j))
+    });
+    indices
+}
+
+/// Returns non-destructive sorted indices into `items` for `ChannelVideoSort`.
+/// Server-ordered modes (`Latest`, `Popular`, `Oldest`) preserve exact server order.
+pub fn sort_media_indices_by_channel(items: &[MediaItem], sort: ChannelVideoSort) -> Vec<usize> {
+    match sort {
+        ChannelVideoSort::Latest | ChannelVideoSort::Popular | ChannelVideoSort::Oldest => {
+            (0..items.len()).collect()
+        }
+        ChannelVideoSort::DurationDesc => sort_media_indices_by_feed(items, FeedSort::DurationDesc),
+        ChannelVideoSort::DurationAsc => sort_media_indices_by_feed(items, FeedSort::DurationAsc),
+        ChannelVideoSort::TitleAsc => sort_media_indices_by_feed(items, FeedSort::TitleAsc),
+    }
+}
+
+/// Returns non-destructive sorted indices into `items` for `SearchSort`.
+/// Server-ordered modes (`Relevance`, `UploadDate`, `ViewCount`) preserve exact server order.
+pub fn sort_media_indices_by_search(items: &[MediaItem], sort: SearchSort) -> Vec<usize> {
+    match sort {
+        SearchSort::Relevance | SearchSort::UploadDate | SearchSort::ViewCount => {
+            (0..items.len()).collect()
+        }
+        SearchSort::DurationDesc => sort_media_indices_by_feed(items, FeedSort::DurationDesc),
+        SearchSort::DurationAsc => sort_media_indices_by_feed(items, FeedSort::DurationAsc),
+    }
+}
+
+/// Returns non-destructive sorted indices into `items` for `PlaylistTrackSort`.
+/// `PlaylistTrackSort::Default` preserves exact playlist track order.
+pub fn sort_media_indices_by_playlist_track(
+    items: &[MediaItem],
+    sort: PlaylistTrackSort,
+) -> Vec<usize> {
+    let mut indices: Vec<usize> = (0..items.len()).collect();
+    if matches!(sort, PlaylistTrackSort::Default) || indices.len() < 2 {
+        return indices;
+    }
+    indices.sort_by(|&i, &j| {
+        let a = &items[i];
+        let b = &items[j];
+        let ord = match sort {
+            PlaylistTrackSort::Default => Ordering::Equal,
+            PlaylistTrackSort::TitleAsc => cmp_str_ci(&a.title, &b.title),
+            PlaylistTrackSort::ArtistAsc => {
+                cmp_str_ci(&a.channel, &b.channel).then_with(|| cmp_str_ci(&a.title, &b.title))
+            }
+            PlaylistTrackSort::DurationDesc => cmp_duration_desc(a.duration_sec, b.duration_sec),
+            PlaylistTrackSort::DurationAsc => cmp_duration_asc(a.duration_sec, b.duration_sec),
+            PlaylistTrackSort::ViewsDesc => b.view_count.cmp(&a.view_count),
+        };
+        ord.then_with(|| i.cmp(&j))
+    });
+    indices
+}
+
+/// Returns non-destructive sorted indices into `items` for `LocalLibrarySort`.
+pub fn sort_media_indices_by_local(items: &[MediaItem], sort: LocalLibrarySort) -> Vec<usize> {
+    let mut indices: Vec<usize> = (0..items.len()).collect();
+    if indices.len() < 2 {
+        return indices;
+    }
+    indices.sort_by(|&i, &j| {
+        let a = &items[i];
+        let b = &items[j];
+        let ord = match sort {
+            LocalLibrarySort::TitleAsc => cmp_str_ci(&a.title, &b.title),
+            LocalLibrarySort::ArtistAsc => {
+                cmp_str_ci(&a.channel, &b.channel).then_with(|| cmp_str_ci(&a.title, &b.title))
+            }
+            LocalLibrarySort::DurationDesc => cmp_duration_desc(a.duration_sec, b.duration_sec),
+            LocalLibrarySort::DurationAsc => cmp_duration_asc(a.duration_sec, b.duration_sec),
+        };
+        ord.then_with(|| i.cmp(&j))
+    });
+    indices
+}
+
+/// Returns non-destructive sorted indices into `playlists` for `PlaylistListSort`.
+/// `PlaylistListSort::Default` preserves exact original order.
+pub fn sort_playlist_indices(playlists: &[Playlist], sort: PlaylistListSort) -> Vec<usize> {
+    let mut indices: Vec<usize> = (0..playlists.len()).collect();
+    if matches!(sort, PlaylistListSort::Default) || indices.len() < 2 {
+        return indices;
+    }
+    indices.sort_by(|&i, &j| {
+        let a = &playlists[i];
+        let b = &playlists[j];
+        let ord = match sort {
+            PlaylistListSort::Default => Ordering::Equal,
+            PlaylistListSort::NameAsc => cmp_str_ci(&a.name, &b.name),
+            PlaylistListSort::TrackCountDesc => {
+                b.item_count.cmp(&a.item_count).then_with(|| cmp_str_ci(&a.name, &b.name))
+            }
+        };
+        ord.then_with(|| i.cmp(&j))
+    });
+    indices
+}
+
+/// Returns non-destructive sorted indices into `entries` for `HistorySort`.
+pub fn sort_history_indices(entries: &[HistoryEntry], sort: HistorySort) -> Vec<usize> {
+    let mut indices: Vec<usize> = (0..entries.len()).collect();
+    if indices.len() < 2 {
+        return indices;
+    }
+    indices.sort_by(|&i, &j| {
+        let a = &entries[i];
+        let b = &entries[j];
+        let ord = match sort {
+            HistorySort::Recent => b.played_at.cmp(&a.played_at),
+            HistorySort::MostPlayed => b
+                .play_count
+                .cmp(&a.play_count)
+                .then_with(|| b.played_at.cmp(&a.played_at)),
+            HistorySort::DurationDesc => cmp_duration_desc(a.item.duration_sec, b.item.duration_sec),
+            HistorySort::TitleAsc => cmp_str_ci(&a.item.title, &b.item.title),
+        };
+        ord.then_with(|| i.cmp(&j))
+    });
+    indices
+}
+
+/// Returns non-destructive sorted indices into `jobs` (`&[DownloadRecord]`) for `DownloadsSort`.
+pub fn sort_download_indices(jobs: &[DownloadRecord], sort: DownloadsSort) -> Vec<usize> {
+    let mut indices: Vec<usize> = (0..jobs.len()).collect();
+    if indices.len() < 2 {
+        return indices;
+    }
+    indices.sort_by(|&i, &j| {
+        let a = &jobs[i];
+        let b = &jobs[j];
+        let ord = match sort {
+            DownloadsSort::Newest => b.created_at.cmp(&a.created_at),
+            DownloadsSort::TitleAsc => cmp_str_ci(&a.title, &b.title),
+            DownloadsSort::Kind => download_kind_rank(a.kind)
+                .cmp(&download_kind_rank(b.kind))
+                .then_with(|| b.created_at.cmp(&a.created_at)),
+        };
+        ord.then_with(|| i.cmp(&j))
+    });
+    indices
+}
+
+/// Returns non-destructive sorted indices into `subs` for `SubscriptionSort`.
+pub fn sort_subscription_indices(
+    subs: &[ChannelSubscription],
+    sort: SubscriptionSort,
+) -> Vec<usize> {
+    let mut indices: Vec<usize> = (0..subs.len()).collect();
+    if indices.len() < 2 {
+        return indices;
+    }
+    indices.sort_by(|&i, &j| {
+        let a = &subs[i];
+        let b = &subs[j];
+        let ord = match sort {
+            SubscriptionSort::Activity => b
+                .unread
+                .cmp(&a.unread)
+                .then_with(|| b.subscribed_at.cmp(&a.subscribed_at))
+                .then_with(|| cmp_str_ci(&a.name, &b.name)),
+            SubscriptionSort::NameAsc => cmp_str_ci(&a.name, &b.name),
+            SubscriptionSort::RecentlyAdded => b
+                .subscribed_at
+                .cmp(&a.subscribed_at)
+                .then_with(|| cmp_str_ci(&a.name, &b.name)),
+        };
+        ord.then_with(|| i.cmp(&j))
+    });
+    indices
 }
 
 #[cfg(test)]
@@ -1477,5 +1928,330 @@ mod tests {
         assert_eq!(parsed.source_url, None);
         assert_eq!(parsed.source_thumbnail_url, None);
         assert_eq!(parsed.last_synced_at, None);
+    }
+
+    #[test]
+    fn library_sort_prefs_defaults_and_empty_json_fallback() {
+        let from_empty: LibrarySortPrefs = serde_json::from_str("{}").unwrap();
+        assert_eq!(from_empty, LibrarySortPrefs::default());
+        assert_eq!(from_empty.history, HistorySort::Recent);
+        assert_eq!(from_empty.downloads, DownloadsSort::Newest);
+        assert_eq!(from_empty.playlist_list, PlaylistListSort::Default);
+        assert_eq!(from_empty.playlist_tracks, PlaylistTrackSort::Default);
+        assert_eq!(from_empty.subscriptions, SubscriptionSort::Activity);
+        assert_eq!(from_empty.watch_later, FeedSort::Default);
+        assert_eq!(from_empty.liked_music, FeedSort::Default);
+        assert_eq!(from_empty.local, LocalLibrarySort::TitleAsc);
+
+        assert!(ChannelVideoSort::Latest.is_server_sort());
+        assert!(ChannelVideoSort::Popular.is_server_sort());
+        assert!(ChannelVideoSort::Oldest.is_server_sort());
+        assert!(!ChannelVideoSort::DurationDesc.is_server_sort());
+        assert!(!ChannelVideoSort::DurationAsc.is_server_sort());
+        assert!(!ChannelVideoSort::TitleAsc.is_server_sort());
+
+        assert!(SearchSort::Relevance.is_server_sort());
+        assert!(SearchSort::UploadDate.is_server_sort());
+        assert!(SearchSort::ViewCount.is_server_sort());
+        assert!(!SearchSort::DurationDesc.is_server_sort());
+        assert!(!SearchSort::DurationAsc.is_server_sort());
+
+        let custom = LibrarySortPrefs {
+            history: HistorySort::MostPlayed,
+            downloads: DownloadsSort::Kind,
+            playlist_list: PlaylistListSort::TrackCountDesc,
+            playlist_tracks: PlaylistTrackSort::ArtistAsc,
+            subscriptions: SubscriptionSort::NameAsc,
+            watch_later: FeedSort::DurationAsc,
+            liked_music: FeedSort::ViewsDesc,
+            local: LocalLibrarySort::DurationDesc,
+        };
+        let rt: LibrarySortPrefs =
+            serde_json::from_str(&serde_json::to_string(&custom).unwrap()).unwrap();
+        assert_eq!(rt, custom);
+    }
+
+    #[test]
+    fn hybrid_sort_helpers_are_deterministic_case_insensitive_and_non_destructive() {
+        let mut a = MediaItem::from_youtube("id_a", "zebra Song", "Beta Artist");
+        a.duration_sec = 0.0; // unknown/live sinks to bottom for both DurationDesc & DurationAsc
+        a.view_count = None;
+
+        let mut b = MediaItem::from_youtube("id_b", "Alpha Track", "alpha Artist");
+        b.duration_sec = 240.0;
+        b.view_count = Some(500);
+
+        let mut c = MediaItem::from_youtube("id_c", "đêm nhạc", "Alpha Artist");
+        c.duration_sec = 95.0;
+        c.view_count = Some(25_000);
+
+        let mut d = MediaItem::from_youtube("id_d", "beta track", "Gamma");
+        d.duration_sec = 240.0;
+        d.view_count = Some(500);
+
+        let items = vec![a, b, c, d];
+
+        // FeedSort
+        assert_eq!(
+            sort_media_indices_by_feed(&items, FeedSort::Default),
+            vec![0, 1, 2, 3]
+        );
+        assert_eq!(
+            sort_media_indices_by_feed(&items, FeedSort::ViewsDesc),
+            vec![2, 1, 3, 0]
+        );
+        assert_eq!(
+            sort_media_indices_by_feed(&items, FeedSort::DurationDesc),
+            vec![1, 3, 2, 0]
+        );
+        assert_eq!(
+            sort_media_indices_by_feed(&items, FeedSort::DurationAsc),
+            vec![2, 1, 3, 0]
+        );
+        assert_eq!(
+            sort_media_indices_by_feed(&items, FeedSort::TitleAsc),
+            vec![1, 3, 0, 2]
+        );
+
+        // ChannelVideoSort & SearchSort
+        assert_eq!(
+            sort_media_indices_by_channel(&items, ChannelVideoSort::Popular),
+            vec![0, 1, 2, 3]
+        );
+        assert_eq!(
+            sort_media_indices_by_channel(&items, ChannelVideoSort::DurationAsc),
+            vec![2, 1, 3, 0]
+        );
+        assert_eq!(
+            sort_media_indices_by_search(&items, SearchSort::UploadDate),
+            vec![0, 1, 2, 3]
+        );
+        assert_eq!(
+            sort_media_indices_by_search(&items, SearchSort::DurationDesc),
+            vec![1, 3, 2, 0]
+        );
+
+        // PlaylistTrackSort
+        assert_eq!(
+            sort_media_indices_by_playlist_track(&items, PlaylistTrackSort::Default),
+            vec![0, 1, 2, 3]
+        );
+        assert_eq!(
+            sort_media_indices_by_playlist_track(&items, PlaylistTrackSort::ArtistAsc),
+            vec![1, 2, 0, 3]
+        );
+        assert_eq!(
+            sort_media_indices_by_playlist_track(&items, PlaylistTrackSort::ViewsDesc),
+            vec![2, 1, 3, 0]
+        );
+
+        // LocalLibrarySort
+        assert_eq!(
+            sort_media_indices_by_local(&items, LocalLibrarySort::TitleAsc),
+            vec![1, 3, 0, 2]
+        );
+        assert_eq!(
+            sort_media_indices_by_local(&items, LocalLibrarySort::ArtistAsc),
+            vec![1, 2, 0, 3]
+        );
+        assert_eq!(
+            sort_media_indices_by_local(&items, LocalLibrarySort::DurationDesc),
+            vec![1, 3, 2, 0]
+        );
+        assert_eq!(
+            sort_media_indices_by_local(&items, LocalLibrarySort::DurationAsc),
+            vec![2, 1, 3, 0]
+        );
+
+        // PlaylistListSort
+        let playlists = vec![
+            Playlist {
+                id: "p1".into(),
+                name: "Chill".into(),
+                description: None,
+                created_at: 1,
+                updated_at: 2,
+                item_count: 5,
+                source_playlist_id: None,
+                source_url: None,
+                source_thumbnail_url: None,
+                last_synced_at: None,
+            },
+            Playlist {
+                id: "p2".into(),
+                name: "ambient".into(),
+                description: None,
+                created_at: 1,
+                updated_at: 3,
+                item_count: 18,
+                source_playlist_id: None,
+                source_url: None,
+                source_thumbnail_url: None,
+                last_synced_at: None,
+            },
+            Playlist {
+                id: "p3".into(),
+                name: "Beats".into(),
+                description: None,
+                created_at: 1,
+                updated_at: 1,
+                item_count: 18,
+                source_playlist_id: None,
+                source_url: None,
+                source_thumbnail_url: None,
+                last_synced_at: None,
+            },
+        ];
+        assert_eq!(
+            sort_playlist_indices(&playlists, PlaylistListSort::Default),
+            vec![0, 1, 2]
+        );
+        assert_eq!(
+            sort_playlist_indices(&playlists, PlaylistListSort::NameAsc),
+            vec![1, 2, 0]
+        );
+        assert_eq!(
+            sort_playlist_indices(&playlists, PlaylistListSort::TrackCountDesc),
+            vec![1, 2, 0]
+        );
+
+        // HistorySort
+        let history = vec![
+            HistoryEntry {
+                item: items[0].clone(),
+                position_sec: 0.0,
+                played_at: 100,
+                play_count: 5,
+            },
+            HistoryEntry {
+                item: items[1].clone(),
+                position_sec: 12.0,
+                played_at: 300,
+                play_count: 1,
+            },
+            HistoryEntry {
+                item: items[2].clone(),
+                position_sec: 45.0,
+                played_at: 200,
+                play_count: 5,
+            },
+        ];
+        assert_eq!(
+            sort_history_indices(&history, HistorySort::Recent),
+            vec![1, 2, 0]
+        );
+        assert_eq!(
+            sort_history_indices(&history, HistorySort::MostPlayed),
+            vec![2, 0, 1]
+        );
+        assert_eq!(
+            sort_history_indices(&history, HistorySort::DurationDesc),
+            vec![1, 2, 0]
+        );
+        assert_eq!(
+            sort_history_indices(&history, HistorySort::TitleAsc),
+            vec![1, 0, 2]
+        );
+
+        // DownloadsSort
+        let downloads = vec![
+            DownloadRecord {
+                id: "d1".into(),
+                media_id: "m1".into(),
+                title: "zeta".into(),
+                channel: "C".into(),
+                thumbnail_url: None,
+                kind: DownloadKind::Video1080p,
+                status: DownloadStatus::Completed,
+                progress_pct: 100.0,
+                speed_text: None,
+                eta_text: None,
+                output_path: None,
+                file_size_bytes: None,
+                created_at: 100,
+            },
+            DownloadRecord {
+                id: "d2".into(),
+                media_id: "m2".into(),
+                title: "Alpha".into(),
+                channel: "C".into(),
+                thumbnail_url: None,
+                kind: DownloadKind::AudioM4a,
+                status: DownloadStatus::Completed,
+                progress_pct: 100.0,
+                speed_text: None,
+                eta_text: None,
+                output_path: None,
+                file_size_bytes: None,
+                created_at: 300,
+            },
+            DownloadRecord {
+                id: "d3".into(),
+                media_id: "m3".into(),
+                title: "beta".into(),
+                channel: "C".into(),
+                thumbnail_url: None,
+                kind: DownloadKind::AudioOpus,
+                status: DownloadStatus::Queued,
+                progress_pct: 0.0,
+                speed_text: None,
+                eta_text: None,
+                output_path: None,
+                file_size_bytes: None,
+                created_at: 200,
+            },
+        ];
+        assert_eq!(
+            sort_download_indices(&downloads, DownloadsSort::Newest),
+            vec![1, 2, 0]
+        );
+        assert_eq!(
+            sort_download_indices(&downloads, DownloadsSort::TitleAsc),
+            vec![1, 2, 0]
+        );
+        assert_eq!(
+            sort_download_indices(&downloads, DownloadsSort::Kind),
+            vec![1, 2, 0]
+        );
+
+        // SubscriptionSort
+        let subs = vec![
+            ChannelSubscription {
+                channel_id: "c1".into(),
+                name: "Zeta".into(),
+                handle: None,
+                avatar_url: None,
+                subscribed_at: 500,
+                unread: false,
+            },
+            ChannelSubscription {
+                channel_id: "c2".into(),
+                name: "beta".into(),
+                handle: None,
+                avatar_url: None,
+                subscribed_at: 100,
+                unread: true,
+            },
+            ChannelSubscription {
+                channel_id: "c3".into(),
+                name: "Alpha".into(),
+                handle: None,
+                avatar_url: None,
+                subscribed_at: 300,
+                unread: true,
+            },
+        ];
+        assert_eq!(
+            sort_subscription_indices(&subs, SubscriptionSort::Activity),
+            vec![2, 1, 0]
+        );
+        assert_eq!(
+            sort_subscription_indices(&subs, SubscriptionSort::NameAsc),
+            vec![2, 1, 0]
+        );
+        assert_eq!(
+            sort_subscription_indices(&subs, SubscriptionSort::RecentlyAdded),
+            vec![0, 2, 1]
+        );
     }
 }

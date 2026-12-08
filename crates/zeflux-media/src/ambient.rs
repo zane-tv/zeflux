@@ -217,6 +217,12 @@ impl AmbientSynth {
         }
     }
 
+    /// Returns `true` when all smoothed ambient layer levels have fully decayed to silence.
+    #[inline]
+    pub fn is_silent(&self) -> bool {
+        self.vinyl_level < 1e-5 && self.rain_level < 1e-5 && self.brown_level < 1e-5
+    }
+
     /// Synthesize one stereo ambient frame given target layer levels in `[0.0, 1.0]`.
     /// Strictly bounded inside `[-1.0, 1.0]` with zero heap allocations.
     #[inline]

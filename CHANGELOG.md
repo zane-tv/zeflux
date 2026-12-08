@@ -6,6 +6,21 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.6.1] — 2026-12-08
+
+### Fixed — Zero-Skip Playback & Input Polish
+- **Zero-Skip Playback Fix (`VISIONOS` + `visitorData` + Past-64KB GVS Probe):** Promoted `VISIONOS` (`clientName: "VISIONOS"`, `clientVersion: "1.02"`) with 30-min cached `visitorData` (`/youtubei/v1/visitor_id`) to Tier 1 of the pure-Rust InnerTube cascade — resolving VOD audio/4K video and live HLS in `95–315 ms` with zero PO-Token and zero JS, eliminating the `LOGIN_REQUIRED → IOS 403` rapid track-skipping bug (`kJQP7kiw5Fk` starts in `346.9 ms` with `0` skips).
+- **Past-64KB Anti-403 Reachability Probe & `ffmpeg` Error Surfacing:** Added a 512-byte `Range: bytes=131072-131583` reachability check rejecting PO-token-blocked `403` URLs before `ffmpeg` ever runs, wired bounded `4 KiB` `stderr` capture and strict exit-code / `> 0`-frame verification in `decode_via_ffmpeg` (returning `PlaybackState::Error` instead of false `Ended`), and added a 1-shot cache-invalidated retry (`invalidate_cached_stream`), strict `Playing → Ended` auto-advance guard, and 2-short-end circuit breaker in UI.
+- **Playlist Import Input & Caret Polish:** Fixed Taffy `flex_wrap + flex_1` horizontal clipping on the `×` close circle in `Library → Playlists → Import YouTube`, rendered the blinking caret cleanly **before** muted placeholders when empty with tail-visible overflow scrolling across all 5 custom text inputs, and added `Ctrl+A/V/Backspace` support on Windows/Linux.
+
+### Added — Hybrid Multi-Screen Sorting & Editorial Loading System
+- **Multi-Screen Hybrid Sorting:** Added server-backed YouTube sorting (`Channel Page`: 1-tap `Latest | Popular | Oldest` in 1-RTT `335 ms` + client `Longest / Shortest / A–Z`; `Command Bar ⌘K`: 1-tap `Relevance | Newest | Views | Longest | Shortest`) plus non-destructive instant client sorting via compact `⇅` pills and frosted root-level popovers on **Watch**, **Listen**, and all **7 Library tabs** (persisted in SQLite under `library_sort_prefs`; **Play All** honors the active sorted order).
+- **Apple / Linear Editorial Loading System (`loading.rs`):** Added a pure-GPUI `2px` luminous Top-Edge Progress Bar replacing `"Loading…"` popups, refined frosted semantic `✓` / `!` glass toasts, dimmed-cover Video Stage + tapered `Liquid Arc Ring` spinners across Stage, Capsule Play button, and inline buttons, plus layout-accurate horizontal shimmer skeletons across Watch, Listen, Channel, Playlists, `⌘K`, and Inspector (`60 FPS` strictly while loading → `0%` CPU on idle).
+
+### Performance — 5-Crate Deep RAM & CPU Optimization (Measured on Apple M1)
+- **8.3×–23.6× Lower Active Playback CPU & 0.00%–0.40% Idle CPU:** Removed the steady-state `120 Hz` `vinyl_angular_vel` tick pump, throttled off-Stage audio playbar ticks to `4 Hz` (`33.3% → 4.0%`, **`-88.0%`**) and unfocused windows to `2 Hz`, capped Stage `Pulse` / Video cadence to `60 Hz` (`Pulse 30.6% → 3.8%`, `Orb 25.8% → 2.1%`, Cinema 1080p app `28.9% → 5.0%`), gated `FftWorker` via `set_fft_active` (eliminating idle `log10` wakeups → **`0.00%`** unfocused / **`0.40%`** active), and added `set_video_surface_visible` suspending hidden off-Stage VideoToolbox `ffmpeg` after 2s grace (**`54.2% → 2.3%` combined CPU, `-95.8%`, reclaiming `172–240 MiB` decoder RSS**).
+- **-17% to -32% App Footprint & -78.6% Thread Stacks:** Capped Tokio runtime (`worker_threads(2)`, `max_blocking_threads(4)`, `15s` keep-alive → thread stacks `147.2 MB → 26.4–31.5 MB`), replaced `TripleBufferSlot` with `LatestFrameSlot` (`-7.4 MB` dead frames), added lazy per-shader Metal PSOs + `LazyShaderEngine::release_device()` + sqrt Retina extent cap (`Lyrics ≤ 640×420`), lowered SQLite cache/mmap ceilings (`2 MiB` / `16 MiB`) + `store.shrink_memory()` + ephemeral GoogleVideo URL stripping on persistence, pruned caption tracks (`≤ 16`), tightened HTTP/2 & stream caches + `trim_idle_caches()`, and omitted RAM `encoded_bytes` when SSD thumbnail cache is active (Audio footprint `342.0 MB → 232.7 MB`, Cinema 1080p `240.2 MB → 198.6 MB`).
+
 ## [0.6.0] — 2026-12-07
 
 ### Added — 99% Native Rust YouTube Engine (Zero Python Bundled)

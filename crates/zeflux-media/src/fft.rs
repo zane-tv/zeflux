@@ -6,7 +6,7 @@
 //! 6 macro envelopes, adaptive spectral-flux `beat_pulse`, `flux`, `centroid`, `rms`)
 //! plus graceful subtle organic breathing when paused.
 
-use parking_lot::RwLock;
+use parking_lot::{Condvar, Mutex, RwLock};
 use ringbuf::traits::Consumer;
 use ringbuf::HeapCons;
 use rustfft::num_complex::Complex;
@@ -425,10 +425,15 @@ impl DoubleBufferedMetrics {
 
 /// Dedicated lightweight background worker reading lock-free SPSC PCM taps
 /// (playback tap or live mic tap) and publishing fresh `AudioMetrics` at `<8ms` latency.
+///
+/// When `set_active(false)` is called (off-Stage / unfocused), drains residual samples and
+/// parks on a `Condvar` at true `0.0%` CPU (zero FFT computations, zero timer wakeups).
 pub struct FftWorker {
     shared_metrics: Arc<DoubleBufferedMetrics>,
+    fft_active: Arc<AtomicBool>,
+    wake: Arc<(Mutex<()>, Condvar)>,
     stop_flag: Arc<AtomicBool>,
-    handle: parking_lot::Mutex<Option<JoinHandle<()>>>,
+    handle: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl FftWorker {
@@ -439,9 +444,13 @@ impl FftWorker {
         is_playing: Arc<AtomicBool>,
         mic_active: Arc<AtomicBool>,
         fft_reset_epoch: Arc<AtomicU64>,
+        fft_active: Arc<AtomicBool>,
     ) -> Self {
         let shared_metrics = Arc::new(DoubleBufferedMetrics::new());
         let metrics_writer = Arc::clone(&shared_metrics);
+        let wake = Arc::new((Mutex::new(()), Condvar::new()));
+        let wake_worker = Arc::clone(&wake);
+        let fft_active_worker = Arc::clone(&fft_active);
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_reader = Arc::clone(&stop_flag);
 
@@ -455,6 +464,27 @@ impl FftWorker {
                 let mut observed_reset_epoch = fft_reset_epoch.load(Ordering::Acquire);
 
                 while !stop_reader.load(Ordering::Acquire) {
+                    // Gate FFT completely when off-Stage / window inactive -> true 0.0% CPU!
+                    if !fft_active_worker.load(Ordering::Acquire) {
+                        while playback_tap.pop_slice(&mut scratch) > 0 {}
+                        while mic_tap.pop_slice(&mut scratch) > 0 {}
+                        analyzer.reset();
+                        metrics_writer.publish(analyzer.metrics());
+                        let (lock, cvar) = &*wake_worker;
+                        let mut guard = lock.lock();
+                        while !stop_reader.load(Ordering::Acquire)
+                            && !fft_active_worker.load(Ordering::Acquire)
+                        {
+                            cvar.wait(&mut guard);
+                        }
+                        drop(guard);
+                        while playback_tap.pop_slice(&mut scratch) > 0 {}
+                        while mic_tap.pop_slice(&mut scratch) > 0 {}
+                        observed_reset_epoch = fft_reset_epoch.load(Ordering::Acquire);
+                        last_tick = Instant::now();
+                        continue;
+                    }
+
                     let now = Instant::now();
                     let dt = now.duration_since(last_tick).as_secs_f32();
                     last_tick = now;
@@ -514,10 +544,14 @@ impl FftWorker {
                         metrics_writer.publish(idle);
                     }
 
-                    // 3 ms active cadence keeps audio-to-metrics latency <8 ms; relax to 16 ms (~60 Hz)
-                    // when paused/stopped to cut idle CPU wakeups by >5x while keeping breathing smooth.
-                    let sleep_ms = if playing_now || got_samples { 3 } else { 16 };
-                    thread::sleep(Duration::from_millis(sleep_ms));
+                    // 3 ms active cadence keeps audio-to-metrics latency <8 ms; relax to 33 ms (~30 Hz)
+                    // for smooth 0.22 Hz idle breathing when paused on Stage (with instant Condvar wake).
+                    let sleep_ms = if playing_now || got_samples { 3 } else { 33 };
+                    let (lock, cvar) = &*wake_worker;
+                    let mut guard = lock.lock();
+                    if !stop_reader.load(Ordering::Acquire) {
+                        cvar.wait_for(&mut guard, Duration::from_millis(sleep_ms));
+                    }
                 }
             })
             .map_err(|e| {
@@ -528,9 +562,26 @@ impl FftWorker {
 
         Self {
             shared_metrics,
+            fft_active,
+            wake,
             stop_flag,
-            handle: parking_lot::Mutex::new(handle),
+            handle: Mutex::new(handle),
         }
+    }
+
+    /// Enable or pause FFT computation & RT tap pushing (`false` parks worker at true `0.0%` CPU).
+    pub fn set_active(&self, active: bool) {
+        let prev = self.fft_active.swap(active, Ordering::AcqRel);
+        if prev != active {
+            let (lock, cvar) = &*self.wake;
+            let _guard = lock.lock();
+            cvar.notify_all();
+        }
+    }
+
+    #[inline]
+    pub fn is_active(&self) -> bool {
+        self.fft_active.load(Ordering::Acquire)
     }
 
     #[inline]
@@ -541,6 +592,11 @@ impl FftWorker {
     /// Gracefully stop the background FFT analysis thread (idempotent).
     pub fn shutdown(&self) {
         self.stop_flag.store(true, Ordering::Release);
+        {
+            let (lock, cvar) = &*self.wake;
+            let _guard = lock.lock();
+            cvar.notify_all();
+        }
         if let Some(h) = self.handle.lock().take() {
             let _ = h.join();
         }

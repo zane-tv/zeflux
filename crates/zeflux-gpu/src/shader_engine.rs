@@ -26,11 +26,15 @@ const MAP_ERR: i8 = -1;
 const BACKEND_METAL_GPU: u8 = 0;
 const BACKEND_CPU_FALLBACK: u8 = 1;
 
-/// Crisp Retina-grade upper caps on offscreen visualizer texture size balancing razor-sharp
-/// liquid-crystal optics with bounded VRAM/RAM usage (<= 1.70M px, <= 13.6 MiB Metal backing
-/// even on 6K Pro Display XDR or 32:9 ultra-wide displays).
-const MAX_OFFSCREEN_WIDTH: u32 = 1600;
-const MAX_OFFSCREEN_HEIGHT: u32 = 1066;
+/// Balanced Retina upper caps on offscreen visualizer texture size preventing 4x Retina
+/// oversampling while preserving crisp liquid-crystal optics (<= 1.02M px, <= 4.09 MiB per
+/// target texture/staging buffer vs 6.82 MiB at 1600x1066 -> ~40% less Metal VRAM & churn).
+const MAX_OFFSCREEN_WIDTH: u32 = 1280;
+const MAX_OFFSCREEN_HEIGHT: u32 = 800;
+/// Soft peripheral optical backdrop (`Lyrics`) needs only low-frequency gradients that Metal
+/// bilinear-upscales invisibly (<= 0.27M px, <= 1.07 MiB -> ~84% less VRAM & readback bandwidth).
+const MAX_LYRICS_WIDTH: u32 = 640;
+const MAX_LYRICS_HEIGHT: u32 = 420;
 const MIN_OFFSCREEN_DIM: u32 = 64;
 const MAX_LOGICAL_DIM_INPUT: u32 = 16_384;
 
@@ -154,8 +158,9 @@ pub fn combined_wgsl_source(mode: VisualizerMode) -> String {
 }
 
 /// Compute bounded, aspect-ratio-preserving offscreen dimensions according to `EcoRenderPolicy`.
-/// Uses crisp Retina scaling (`0.90x` Full, `0.75x` Balanced, `0.60x` Eco) uniformly fitted within
-/// `1600x1066` so 6K/ultra-wide external displays never bloat Metal VRAM or stretch geometry.
+/// Uses `sqrt(dpi)` scaling (`1.0x` on 1x displays, `1.414x` on 2x Retina — avoiding 4x pixel
+/// oversampling!) with `0.85x` Full / `0.70x` Balanced / `0.55x` Eco uniformly fitted within
+/// `1280x800` so 5K/6K/ultra-wide displays stay crisp without bloating Metal VRAM.
 /// Returns `None` when `EcoRenderPolicy::Suspended0Fps` (0% GPU budget) or dimensions are zero.
 pub fn resolve_target_extent(
     logical_width: u32,
@@ -163,33 +168,82 @@ pub fn resolve_target_extent(
     dpi_scale: f32,
     eco_policy: EcoRenderPolicy,
 ) -> Option<(u32, u32)> {
+    resolve_bounded_extent(
+        logical_width,
+        logical_height,
+        dpi_scale,
+        eco_policy,
+        1.0,
+        MAX_OFFSCREEN_WIDTH,
+        MAX_OFFSCREEN_HEIGHT,
+    )
+}
+
+/// Mode-aware offscreen target resolution: uses full crisp Retina bounds (`<= 1280x800`) for
+/// sharp geometric/volumetric shaders (`Orb`, `Silk`, `Aurora`) and an ultra-light soft-gradient
+/// cap (`<= 640x420`, ~84% less VRAM/readback) for `Lyrics` optical backdrop.
+pub fn resolve_target_extent_for_mode(
+    mode: VisualizerMode,
+    logical_width: u32,
+    logical_height: u32,
+    dpi_scale: f32,
+    eco_policy: EcoRenderPolicy,
+) -> Option<(u32, u32)> {
+    if !mode.uses_wgpu_shader() {
+        return None;
+    }
+    match mode {
+        VisualizerMode::Lyrics => resolve_bounded_extent(
+            logical_width,
+            logical_height,
+            dpi_scale,
+            eco_policy,
+            0.55,
+            MAX_LYRICS_WIDTH,
+            MAX_LYRICS_HEIGHT,
+        ),
+        _ => resolve_target_extent(logical_width, logical_height, dpi_scale, eco_policy),
+    }
+}
+
+fn resolve_bounded_extent(
+    logical_width: u32,
+    logical_height: u32,
+    dpi_scale: f32,
+    eco_policy: EcoRenderPolicy,
+    mode_scale: f32,
+    max_w: u32,
+    max_h: u32,
+) -> Option<(u32, u32)> {
     let scale = match eco_policy {
-        EcoRenderPolicy::Full120Fps => 0.90,
-        EcoRenderPolicy::Balanced60Fps => 0.75,
-        EcoRenderPolicy::Eco30Fps => 0.60,
+        EcoRenderPolicy::Full120Fps => 0.85,
+        EcoRenderPolicy::Balanced60Fps => 0.70,
+        EcoRenderPolicy::Eco30Fps => 0.55,
         EcoRenderPolicy::Suspended0Fps => return None,
     };
     if logical_width == 0 || logical_height == 0 {
         return None;
     }
-    let dpi = if dpi_scale.is_finite() {
-        dpi_scale.clamp(1.0, 2.5)
+    // Avoid 4x pixel oversampling on 2x Retina: sqrt(2.0) ~= 1.414x linear (2x pixels vs 4x)
+    let effective_dpi = if dpi_scale.is_finite() {
+        dpi_scale.clamp(1.0, 2.0).sqrt()
     } else {
         1.0
     };
     let clamped_lw = logical_width.min(MAX_LOGICAL_DIM_INPUT) as f32;
     let clamped_lh = logical_height.min(MAX_LOGICAL_DIM_INPUT) as f32;
-    let raw_w = (clamped_lw * dpi * scale).max(1.0);
-    let raw_h = (clamped_lh * dpi * scale).max(1.0);
-    // Uniform aspect-preserving fit inside MAX_OFFSCREEN_WIDTH x MAX_OFFSCREEN_HEIGHT
-    let fit = (MAX_OFFSCREEN_WIDTH as f32 / raw_w)
-        .min(MAX_OFFSCREEN_HEIGHT as f32 / raw_h)
+    let total_scale = effective_dpi * scale * mode_scale;
+    let raw_w = (clamped_lw * total_scale).max(1.0);
+    let raw_h = (clamped_lh * total_scale).max(1.0);
+    // Uniform aspect-preserving fit inside max_w x max_h
+    let fit = (max_w as f32 / raw_w)
+        .min(max_h as f32 / raw_h)
         .min(1.0);
     let fitted_w = (raw_w * fit).round() as u32;
     let fitted_h = (raw_h * fit).round() as u32;
-    // Clamp and round to even pixels for clean bilinear upscaling in Metal.
-    let w = (fitted_w.clamp(MIN_OFFSCREEN_DIM, MAX_OFFSCREEN_WIDTH) & !1).max(MIN_OFFSCREEN_DIM);
-    let h = (fitted_h.clamp(MIN_OFFSCREEN_DIM, MAX_OFFSCREEN_HEIGHT) & !1).max(MIN_OFFSCREEN_DIM);
+    // Clamp and round to even pixels for clean bilinear upscaling in Metal/Vulkan/DX12.
+    let w = (fitted_w.clamp(MIN_OFFSCREEN_DIM, max_w) & !1).max(MIN_OFFSCREEN_DIM);
+    let h = (fitted_h.clamp(MIN_OFFSCREEN_DIM, max_h) & !1).max(MIN_OFFSCREEN_DIM);
     Some((w, h))
 }
 
@@ -254,15 +308,24 @@ impl OffscreenTarget {
     }
 }
 
+impl Drop for OffscreenTarget {
+    fn drop(&mut self) {
+        // Explicitly destroy Metal/Vulkan/DX12 backing allocations immediately instead of waiting
+        // on deferred driver garbage collection.
+        self.texture.destroy();
+        self.staging_buffer.destroy();
+    }
+}
+
 struct GpuState {
     device: wgpu::Device,
     queue: wgpu::Queue,
     uniform_buffer: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
-    orb_pipeline: wgpu::RenderPipeline,
-    silk_pipeline: wgpu::RenderPipeline,
-    aurora_pipeline: wgpu::RenderPipeline,
-    lyrics_pipeline: wgpu::RenderPipeline,
+    pipeline_layout: wgpu::PipelineLayout,
+    /// Lazily compiled per-shader pipelines (`[Orb, Silk, Aurora, Lyrics]`): avoids compiling
+    /// 3 unused Metal/Naga shader libraries into RAM when only one visualizer is active.
+    pipelines: [Option<wgpu::RenderPipeline>; 4],
     target: Option<OffscreenTarget>,
     /// Reusable atomic completion flag avoiding per-frame `mpsc::channel()` heap allocations.
     map_status: Arc<AtomicI8>,
@@ -366,35 +429,35 @@ impl GpuState {
             push_constant_ranges: &[],
         });
 
-        let orb_pipeline =
-            Self::compile_pipeline(&device, &pipeline_layout, VisualizerMode::Orb, "orb")?;
-        let silk_pipeline =
-            Self::compile_pipeline(&device, &pipeline_layout, VisualizerMode::Silk, "silk")?;
-        let aurora_pipeline =
-            Self::compile_pipeline(&device, &pipeline_layout, VisualizerMode::Aurora, "aurora")?;
-        let lyrics_pipeline = Self::compile_pipeline(
-            &device,
-            &pipeline_layout,
-            VisualizerMode::Lyrics,
-            "lyrics_bg",
-        )?;
-
         Ok((
             Self {
                 device,
                 queue,
                 uniform_buffer,
                 bind_group,
-                orb_pipeline,
-                silk_pipeline,
-                aurora_pipeline,
-                lyrics_pipeline,
+                pipeline_layout,
+                pipelines: [None, None, None, None],
                 target: None,
                 map_status: Arc::new(AtomicI8::new(MAP_PENDING)),
                 gpu_healthy,
             },
             adapter_name,
         ))
+    }
+
+    #[inline]
+    fn pipeline_slot(mode: VisualizerMode) -> (usize, VisualizerMode, &'static str) {
+        match mode {
+            VisualizerMode::Orb => (0, VisualizerMode::Orb, "orb"),
+            VisualizerMode::Silk => (1, VisualizerMode::Silk, "silk"),
+            VisualizerMode::Aurora => (2, VisualizerMode::Aurora, "aurora"),
+            VisualizerMode::Lyrics | VisualizerMode::Pulse => (3, VisualizerMode::Lyrics, "lyrics_bg"),
+        }
+    }
+
+    #[cfg(test)]
+    fn compiled_pipeline_count(&self) -> usize {
+        self.pipelines.iter().filter(|p| p.is_some()).count()
     }
 
     fn compile_pipeline(
@@ -467,17 +530,24 @@ impl GpuState {
             None => true,
         };
         if needs_realloc {
+            // Drop old target first so its texture/staging buffer are destroyed before allocating new ones
+            self.target = None;
             self.target = Some(OffscreenTarget::new(&self.device, width, height));
+        }
+
+        // Lazily compile only the requested WGSL shader pipeline on first draw
+        let (slot_idx, compile_mode, label) = Self::pipeline_slot(mode);
+        if self.pipelines[slot_idx].is_none() {
+            let compiled =
+                Self::compile_pipeline(&self.device, &self.pipeline_layout, compile_mode, label)?;
+            self.pipelines[slot_idx] = Some(compiled);
         }
 
         self.queue
             .write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(uniforms));
 
-        let pipeline = match mode {
-            VisualizerMode::Orb => &self.orb_pipeline,
-            VisualizerMode::Silk => &self.silk_pipeline,
-            VisualizerMode::Aurora => &self.aurora_pipeline,
-            VisualizerMode::Lyrics | VisualizerMode::Pulse => &self.lyrics_pipeline,
+        let Some(pipeline) = self.pipelines[slot_idx].as_ref() else {
+            return Err(anyhow::anyhow!("shader pipeline missing after compilation"));
         };
         let target = self
             .target
@@ -648,9 +718,20 @@ impl ShaderEngine {
     pub fn release_targets(&self) {
         let mut guard = self.inner.lock();
         if let EngineInner::Gpu(gpu) = &mut *guard {
-            if gpu.target.take().is_some() {
-                gpu.device.poll(wgpu::Maintain::Poll);
+            if let Some(target) = gpu.target.take() {
+                drop(target);
+                gpu.device.poll(wgpu::Maintain::Wait);
             }
+        }
+    }
+
+    /// Number of lazily compiled WGSL render pipelines currently resident on the GPU device.
+    #[cfg(test)]
+    pub(crate) fn compiled_pipeline_count(&self) -> usize {
+        let guard = self.inner.lock();
+        match &*guard {
+            EngineInner::Gpu(gpu) => gpu.compiled_pipeline_count(),
+            EngineInner::CpuFallback => 0,
         }
     }
 
@@ -664,10 +745,8 @@ impl ShaderEngine {
         req: &ShaderRenderRequest,
         out_bgra: &mut Vec<u8>,
     ) -> Option<(u32, u32, RenderBackend)> {
-        if !req.mode.uses_wgpu_shader() {
-            return None;
-        }
-        let (width, height) = resolve_target_extent(
+        let (width, height) = resolve_target_extent_for_mode(
+            req.mode,
             req.logical_width,
             req.logical_height,
             req.dpi_scale,
@@ -829,15 +908,21 @@ impl Default for ShaderEngine {
     }
 }
 
-/// Zero-VRAM-startup lazy wrapper around [`ShaderEngine`].
+/// Zero-VRAM-startup lazy & re-releasable wrapper around [`ShaderEngine`].
 ///
-/// `LazyShaderEngine::new()` allocates **zero** `wgpu`/Metal devices, adapters, shader
-/// pipelines, textures, or staging buffers at application startup. The underlying
-/// [`ShaderEngine`] is initialized strictly on the first active [`render_frame`],
-/// [`render_image`], or [`benchmark_shaders`] call (e.g. when entering Audio Studio or
-/// running `--bench`).
+/// - `LazyShaderEngine::new()` allocates **zero** `wgpu`/Metal devices, adapters, shader
+///   pipelines, textures, or staging buffers at application startup.
+/// - The underlying [`ShaderEngine`] is initialized strictly on the first active WGSL
+///   [`render_into`], [`render_frame`], [`render_image`], or [`benchmark_shaders`] call.
+/// - [`release_targets`] immediately destroys the offscreen texture & staging buffer while
+///   keeping the GPU device ready for instant resume.
+/// - [`release_device`] tears down the entire `wgpu::Device`, `wgpu::Queue`, and compiled
+///   shader pipelines back to **0 MB `wgpu` RAM** during idle/off-Stage browsing, and
+///   transparently re-initializes if a WGSL visualizer is opened again later.
 pub struct LazyShaderEngine {
-    inner: OnceLock<ShaderEngine>,
+    inner: Mutex<Option<ShaderEngine>>,
+    initialized: AtomicBool,
+    cached_adapter_name: OnceLock<String>,
 }
 
 const _: () = {
@@ -849,35 +934,62 @@ impl LazyShaderEngine {
     /// Construct a standby shader engine without touching Metal or allocating any VRAM.
     pub const fn new() -> Self {
         Self {
-            inner: OnceLock::new(),
+            inner: parking_lot::const_mutex(None),
+            initialized: AtomicBool::new(false),
+            cached_adapter_name: OnceLock::new(),
         }
     }
 
-    /// Returns `true` once the underlying [`ShaderEngine`] has been initialized.
+    /// Returns `true` while an underlying [`ShaderEngine`] device is currently live.
     pub fn is_initialized(&self) -> bool {
-        self.inner.get().is_some()
+        self.initialized.load(Ordering::Acquire)
     }
 
-    /// Active rendering backend if already initialized; returns `None` while in lazy standby
+    /// Active rendering backend if currently initialized; returns `None` while in lazy standby
     /// (never triggers GPU initialization).
     pub fn backend(&self) -> Option<RenderBackend> {
-        self.inner.get().map(ShaderEngine::backend)
+        if !self.is_initialized() {
+            return None;
+        }
+        self.inner.lock().as_ref().map(ShaderEngine::backend)
     }
 
-    /// Human-readable adapter name if initialized, or `"Standby"` before first render
-    /// (never triggers GPU initialization).
+    /// Human-readable adapter name if currently initialized, or `"Standby"` before first render
+    /// or after [`release_device`] (never triggers GPU initialization).
     pub fn adapter_name(&self) -> &str {
-        self.inner
+        if !self.is_initialized() {
+            return "Standby";
+        }
+        self.cached_adapter_name
             .get()
-            .map_or("Standby", ShaderEngine::adapter_name)
+            .map_or("Standby", String::as_str)
     }
 
-    /// Release offscreen `Bgra8Unorm` texture and staging buffer if initialized.
+    /// Release offscreen `Bgra8Unorm` texture and staging buffer immediately if initialized.
     /// Pure no-op while in lazy standby (never triggers GPU initialization).
     pub fn release_targets(&self) {
-        if let Some(engine) = self.inner.get() {
+        if !self.is_initialized() {
+            return;
+        }
+        if let Some(engine) = self.inner.lock().as_ref() {
             engine.release_targets();
         }
+    }
+
+    /// Full idle GPU teardown: destroys offscreen textures/staging buffers AND drops the entire
+    /// `wgpu::Device`, `wgpu::Queue`, and compiled shader pipelines back to **0 MB `wgpu` RAM**.
+    /// Transparently re-initializes on the next active WGSL shader render.
+    pub fn release_device(&self) {
+        if !self.is_initialized() {
+            return;
+        }
+        let mut guard = self.inner.lock();
+        if let Some(engine) = guard.take() {
+            engine.release_targets();
+            drop(engine);
+            info!("zeflux-gpu released wgpu device and shader pipelines (0 MB GPU standby)");
+        }
+        self.initialized.store(false, Ordering::Release);
     }
 
     /// Zero-allocation steady-state render into a caller-reused BGRA `Vec<u8>` buffer.
@@ -889,16 +1001,14 @@ impl LazyShaderEngine {
         req: &ShaderRenderRequest,
         out_bgra: &mut Vec<u8>,
     ) -> Option<(u32, u32, RenderBackend)> {
-        if !req.mode.uses_wgpu_shader() {
-            return None;
-        }
-        resolve_target_extent(
+        resolve_target_extent_for_mode(
+            req.mode,
             req.logical_width,
             req.logical_height,
             req.dpi_scale,
             req.eco_policy,
         )?;
-        self.get_or_init().render_into(req, out_bgra)
+        self.with_engine(|engine| engine.render_into(req, out_bgra))
     }
 
     /// Render a single frame into a tightly packed BGRA [`RenderedShaderFrame`].
@@ -907,16 +1017,14 @@ impl LazyShaderEngine {
     /// (`!req.mode.uses_wgpu_shader()`, e.g. `VisualizerMode::Pulse`), `req.eco_policy` is
     /// `EcoRenderPolicy::Suspended0Fps`, or viewport dimensions are zero.
     pub fn render_frame(&self, req: &ShaderRenderRequest) -> Option<RenderedShaderFrame> {
-        if !req.mode.uses_wgpu_shader() {
-            return None;
-        }
-        resolve_target_extent(
+        resolve_target_extent_for_mode(
+            req.mode,
             req.logical_width,
             req.logical_height,
             req.dpi_scale,
             req.eco_policy,
         )?;
-        self.get_or_init().render_frame(req)
+        self.with_engine(|engine| engine.render_frame(req))
     }
 
     /// Render directly into a GPUI [`RenderImage`].
@@ -937,17 +1045,28 @@ impl LazyShaderEngine {
         eco_policy: EcoRenderPolicy,
         frames_per_mode: usize,
     ) -> Vec<ShaderBenchResult> {
-        self.get_or_init().benchmark_shaders(
-            logical_width,
-            logical_height,
-            dpi_scale,
-            eco_policy,
-            frames_per_mode,
-        )
+        self.with_engine(|engine| {
+            engine.benchmark_shaders(
+                logical_width,
+                logical_height,
+                dpi_scale,
+                eco_policy,
+                frames_per_mode,
+            )
+        })
     }
 
-    fn get_or_init(&self) -> &ShaderEngine {
-        self.inner.get_or_init(ShaderEngine::new)
+    fn with_engine<R>(&self, f: impl FnOnce(&ShaderEngine) -> R) -> R {
+        let mut guard = self.inner.lock();
+        let engine = guard.get_or_insert_with(|| {
+            let created = ShaderEngine::new();
+            let _ = self
+                .cached_adapter_name
+                .set(created.adapter_name().to_string());
+            self.initialized.store(true, Ordering::Release);
+            created
+        });
+        f(engine)
     }
 }
 

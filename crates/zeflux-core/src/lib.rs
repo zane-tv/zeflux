@@ -21,12 +21,16 @@ pub use browser_cookies::{
     CHROMIUM_AES_CBC_IV, CHROMIUM_MACOS_PBKDF2_ITERATIONS, CHROMIUM_MACOS_PBKDF2_SALT,
 };
 pub use model::{
+    sort_download_indices, sort_history_indices, sort_media_indices_by_channel,
+    sort_media_indices_by_feed, sort_media_indices_by_local, sort_media_indices_by_playlist_track,
+    sort_media_indices_by_search, sort_playlist_indices, sort_subscription_indices,
     AmbientSettings, AppLanguage, AppSettings, Atmosphere, AudioMetrics, ChannelSubscription,
-    Chapter, CommentSort, CustomEqPreset, DownloadKind, DownloadRecord, DownloadStatus,
-    DspSettings, EcoRenderPolicy, EqPreset, HistoryEntry, LyricLine, MediaItem, MediaSource,
-    PagedComments, PlaybackMode, Playlist, SponsorCategory, SponsorSegment, StreamFormat,
-    UserPreferences, VideoComment, VideoDetails, VideoQuality, VisualizerMode,
-    EQ_BAND_FREQUENCIES_HZ, EQ_BAND_LABELS,
+    ChannelVideoSort, Chapter, CommentSort, CustomEqPreset, DownloadKind, DownloadRecord,
+    DownloadStatus, DownloadsSort, DspSettings, EcoRenderPolicy, EqPreset, FeedSort, HistoryEntry,
+    HistorySort, LibrarySortPrefs, LocalLibrarySort, LyricLine, MediaItem, MediaSource,
+    PagedComments, PlaybackMode, Playlist, PlaylistListSort, PlaylistTrackSort, SearchSort,
+    SponsorCategory, SponsorSegment, StreamFormat, SubscriptionSort, UserPreferences, VideoComment,
+    VideoDetails, VideoQuality, VisualizerMode, EQ_BAND_FREQUENCIES_HZ, EQ_BAND_LABELS,
 };
 pub use rich_text::{parse_rich_text, RichTextSegment};
 pub use store::{

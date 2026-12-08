@@ -24,8 +24,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tracing::debug;
 use zeflux_core::{
-    AccountProfile, ChannelSubscription, LyricLine, MediaItem, MediaSource, PagedComments,
-    SponsorSegment, UpdateProgress, UpdateRelease, VideoComment, VideoDetails, VideoQuality,
+    AccountProfile, ChannelSubscription, ChannelVideoSort, LyricLine, MediaItem, MediaSource,
+    PagedComments, SearchSort, SponsorSegment, UpdateProgress, UpdateRelease, VideoComment,
+    VideoDetails, VideoQuality,
 };
 
 pub use auth::{
@@ -51,17 +52,20 @@ pub use http::{
     build_http_client, configure_background_std_command, configure_background_tokio_command,
     is_valid_channel_id, is_valid_playlist_id, kill_process_group, sanitize_ytdlp_search_query,
     shared_http_client, validate_ytdlp_playlist_url, validate_ytdlp_target, ProcessGroupGuard,
-    HTTP_CONNECT_TIMEOUT, HTTP_POOL_IDLE_TIMEOUT, HTTP_REQUEST_TIMEOUT, MAX_RESPONSE_BYTES,
-    MAX_SUBPROCESS_STDOUT_BYTES,
+    HTTP_CONNECT_TIMEOUT, HTTP_POOL_IDLE_TIMEOUT, HTTP_POOL_MAX_IDLE_PER_HOST,
+    HTTP_REQUEST_TIMEOUT, MAX_RESPONSE_BYTES, MAX_SUBPROCESS_STDOUT_BYTES,
 };
 pub use innertube::{
-    canonical_16_9_thumbnail, extract_continuation_token, extract_playlist_id,
+    apply_channel_sort_fallback, build_gvs_reachability_range, canonical_16_9_thumbnail,
+    extract_channel_sort_tokens, extract_continuation_token, extract_playlist_id,
     extract_stream_url_expiry, has_playlist_error_alert, is_letterboxed_4_3_thumbnail,
     is_resolved_media_fresh, is_stream_url_fresh, is_valid_video_id, parse_duration_text,
-    parse_innertube_player_json, parse_view_count, parse_watch_next_up_next_json,
-    parse_youtube_playlist_page_json, parse_youtube_url, select_best_16_9_thumbnail,
-    should_follow_lazy_continuation, upgrade_thumbnail_url, watch_filter_search_spec,
-    InnerTubeClient, PagedFeed, ParsedYouTubeUrl, ResolvedPlaylistPage, UpNextPage,
+    parse_innertube_player_json, parse_view_count, parse_visitor_data_json,
+    parse_watch_next_up_next_json, parse_youtube_playlist_page_json, parse_youtube_url,
+    search_sort_params, select_best_16_9_thumbnail, should_follow_lazy_continuation,
+    stream_url_needs_reachability_probe, upgrade_thumbnail_url, watch_filter_search_spec,
+    ChannelPageData, InnerTubeClient, PagedFeed, ParsedYouTubeUrl, ResolvedPlaylistPage,
+    UpNextPage,
 };
 pub use local::{
     is_audio_file, is_supported_media_file, is_video_file, local_item_from_path_fallback,
@@ -94,16 +98,17 @@ pub use ytdlp::{
     build_playlist_ytdlp_args, build_resolve_attempt_plan, ffmpeg_location_dir, find_ffmpeg_binary,
     find_ffprobe_binary, find_ytdlp_binary, format_playlist_ytdlp_error, format_ytdlp_error,
     is_tool_available, parse_ytdlp_info_json, parse_ytdlp_info_json_with_max_height,
-    resolved_ffmpeg_location, should_retry_ytdlp_error, CaptionTrack, ResolvedMedia, YtDlpAttempt,
-    YtDlpResolver,
+    prune_caption_tracks, resolved_ffmpeg_location, should_retry_ytdlp_error, CaptionTrack,
+    ResolvedMedia, YtDlpAttempt, YtDlpResolver,
 };
 
 const STREAM_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
-const STREAM_CACHE_MAX_ENTRIES: usize = 64;
+const STREAM_CACHE_MAX_ENTRIES: usize = 32;
 const STREAM_EXPIRY_SAFETY_MARGIN_SEC: u64 = 5 * 60;
+const MAX_CONCURRENT_PREFETCHES: usize = 2;
 
 const METADATA_CACHE_TTL: Duration = Duration::from_secs(12 * 60);
-const METADATA_CACHE_MAX_ENTRIES: usize = 32;
+const METADATA_CACHE_MAX_ENTRIES: usize = 24;
 
 fn current_unix_timestamp_sec() -> u64 {
     SystemTime::now()
@@ -224,12 +229,25 @@ impl<K: Eq + Hash + Clone, V: Clone> BoundedTtlCache<K, V> {
 
     fn clear(&mut self) {
         self.entries.clear();
+        self.entries.shrink_to_fit();
+    }
+
+    fn purge_expired_and_shrink(&mut self) {
+        let ttl = self.ttl;
+        self.entries.retain(|_, v| v.inserted_at.elapsed() < ttl);
+        self.entries.shrink_to_fit();
     }
 
     #[cfg(test)]
     fn len(&self) -> usize {
         self.entries.len()
     }
+}
+
+#[derive(Clone, Debug, Default)]
+struct CachedChannelSortMeta {
+    sort_tokens: HashMap<ChannelVideoSort, String>,
+    header_avatar: Option<String>,
 }
 
 /// Unified, cheaply cloneable facade for Zeflux's YouTube, YouTube Music, SponsorBlock,
@@ -248,9 +266,11 @@ pub struct ZefluxYt {
     auth_epoch: Arc<AtomicU64>,
     stream_cache: Arc<RwLock<HashMap<StreamCacheKey, CachedStream>>>,
     in_flight_streams: InFlightStreamMap,
+    prefetch_semaphore: Arc<tokio::sync::Semaphore>,
     details_cache: Arc<RwLock<BoundedTtlCache<(String, u64), VideoDetails>>>,
     sponsor_cache: Arc<RwLock<BoundedTtlCache<String, Vec<SponsorSegment>>>>,
     lyrics_cache: Arc<RwLock<BoundedTtlCache<String, Vec<LyricLine>>>>,
+    channel_sort_cache: Arc<RwLock<BoundedTtlCache<(String, u64), CachedChannelSortMeta>>>,
 }
 
 impl Default for ZefluxYt {
@@ -277,6 +297,7 @@ impl ZefluxYt {
             auth_epoch: Arc::new(AtomicU64::new(0)),
             stream_cache: Arc::new(RwLock::new(HashMap::new())),
             in_flight_streams: Arc::new(Mutex::new(HashMap::new())),
+            prefetch_semaphore: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_PREFETCHES)),
             details_cache: Arc::new(RwLock::new(BoundedTtlCache::new(
                 METADATA_CACHE_MAX_ENTRIES,
                 METADATA_CACHE_TTL,
@@ -286,6 +307,10 @@ impl ZefluxYt {
                 METADATA_CACHE_TTL,
             ))),
             lyrics_cache: Arc::new(RwLock::new(BoundedTtlCache::new(
+                METADATA_CACHE_MAX_ENTRIES,
+                METADATA_CACHE_TTL,
+            ))),
+            channel_sort_cache: Arc::new(RwLock::new(BoundedTtlCache::new(
                 METADATA_CACHE_MAX_ENTRIES,
                 METADATA_CACHE_TTL,
             ))),
@@ -365,14 +390,18 @@ impl ZefluxYt {
 
     /// Real-time YouTube or YouTube Music search (injects auth headers when signed in & not Incognito).
     pub async fn search(&self, query: &str, music_only: bool) -> Result<Vec<MediaItem>> {
-        let origin = if music_only {
-            YOUTUBE_MUSIC_ORIGIN
-        } else {
-            YOUTUBE_ORIGIN
-        };
-        let headers = self.auth_headers(origin);
+        Ok(self
+            .search_paged_with_sort(query, music_only, SearchSort::Relevance, None)
+            .await?
+            .items)
+    }
+
+    /// Real-time YouTube search with server-side `SearchSort` (`Relevance`, `UploadDate`,
+    /// `ViewCount`) and immediate client-side duration ordering for `DurationDesc`/`DurationAsc`.
+    pub async fn search_with_sort(&self, query: &str, sort: SearchSort) -> Result<Vec<MediaItem>> {
+        let headers = self.auth_headers(YOUTUBE_ORIGIN);
         self.innertube
-            .search_with_headers(query, music_only, &headers)
+            .search_with_sort_and_headers(query, sort, &headers)
             .await
     }
 
@@ -383,6 +412,19 @@ impl ZefluxYt {
         music_only: bool,
         continuation: Option<&str>,
     ) -> Result<PagedFeed> {
+        self.search_paged_with_sort(query, music_only, SearchSort::Relevance, continuation)
+            .await
+    }
+
+    /// Paginated real-time YouTube or YouTube Music search with server-side `SearchSort`
+    /// (`UploadDate` -> `CAISAhAB`, `ViewCount` -> `CAMSAhAB`, others -> `EgIQAQ%3D%3D`).
+    pub async fn search_paged_with_sort(
+        &self,
+        query: &str,
+        music_only: bool,
+        sort: SearchSort,
+        continuation: Option<&str>,
+    ) -> Result<PagedFeed> {
         let origin = if music_only {
             YOUTUBE_MUSIC_ORIGIN
         } else {
@@ -390,7 +432,7 @@ impl ZefluxYt {
         };
         let headers = self.auth_headers(origin);
         self.innertube
-            .search_paged_with_headers(query, music_only, continuation, &headers)
+            .search_paged_with_sort_and_headers(query, music_only, sort, continuation, &headers)
             .await
     }
 
@@ -449,16 +491,64 @@ impl ZefluxYt {
         channel_name: &str,
         continuation: Option<&str>,
     ) -> Result<PagedFeed> {
-        let headers = self.auth_headers(YOUTUBE_ORIGIN);
+        Ok(self
+            .fetch_channel_videos_paged_with_sort(
+                channel_id,
+                channel_name,
+                ChannelVideoSort::Latest,
+                continuation,
+            )
+            .await?
+            .into_paged_feed())
+    }
+
+    /// Fetch paginated videos for a real YouTube channel with server-side sort chips
+    /// (`Latest`, `Popular`, `Oldest`), returning `ChannelPageData { items, continuation, sort_tokens }`.
+    ///
+    /// Caches parsed sort chip tokens + header avatar in a bounded 12-minute TTL cache so
+    /// switching `Latest -> Popular / Oldest` completes in a single HTTP request, and falls back
+    /// gracefully to client-side `ViewsDesc`/reversed order if YouTube omits chips on tiny channels.
+    pub async fn fetch_channel_videos_paged_with_sort(
+        &self,
+        channel_id: &str,
+        channel_name: &str,
+        sort: ChannelVideoSort,
+        continuation: Option<&str>,
+    ) -> Result<ChannelPageData> {
+        let auth_mgr = self.auth.read().clone();
+        let auth_epoch = self.effective_auth_epoch(auth_mgr.as_ref());
+        let headers = auth_mgr
+            .as_ref()
+            .map(|a| a.auth_headers_for_origin(YOUTUBE_ORIGIN))
+            .unwrap_or_default();
+
+        let cid = channel_id.trim();
+        let cache_key = (!cid.is_empty()).then(|| (cid.to_string(), auth_epoch));
+        let cached_meta = cache_key
+            .as_ref()
+            .and_then(|key| self.channel_sort_cache.write().get(key));
+
+        let hint = innertube::ChannelSortHint {
+            sort_tokens: cached_meta.as_ref().map(|m| &m.sort_tokens),
+            header_avatar: cached_meta
+                .as_ref()
+                .and_then(|m| m.header_avatar.as_deref()),
+        };
+
         let mut page = self
             .innertube
-            .fetch_channel_videos_paged_with_headers(channel_id, channel_name, continuation, &headers)
+            .fetch_channel_videos_paged_with_sort_hint(
+                channel_id,
+                channel_name,
+                sort,
+                continuation,
+                hint,
+                &headers,
+            )
             .await?;
 
         // Backfill missing channel_avatar_url from local subscription record if available.
-        let sub_avatar = self
-            .auth
-            .read()
+        let sub_avatar = auth_mgr
             .as_ref()
             .and_then(|a| a.store().list_subscriptions().ok())
             .and_then(|subs| {
@@ -473,6 +563,32 @@ impl ZefluxYt {
                 }
             }
         }
+
+        if let Some(key) = cache_key {
+            let discovered_avatar = page
+                .items
+                .iter()
+                .find_map(|i| i.channel_avatar_url.clone())
+                .or_else(|| cached_meta.as_ref().and_then(|m| m.header_avatar.clone()));
+            let merged_tokens = if !page.sort_tokens.is_empty() {
+                page.sort_tokens.clone()
+            } else {
+                cached_meta
+                    .as_ref()
+                    .map(|m| m.sort_tokens.clone())
+                    .unwrap_or_default()
+            };
+            if !merged_tokens.is_empty() || discovered_avatar.is_some() {
+                self.channel_sort_cache.write().insert(
+                    key,
+                    CachedChannelSortMeta {
+                        sort_tokens: merged_tokens,
+                        header_avatar: discovered_avatar,
+                    },
+                );
+            }
+        }
+
         Ok(page)
     }
 
@@ -516,13 +632,34 @@ impl ZefluxYt {
     }
 
     /// Warm the bounded stream URL cache in the background for an upcoming track.
-    /// Concurrent `resolve_stream*` calls for the same key automatically join this in-flight
-    /// resolution instead of issuing a duplicate network request.
+    /// - Short-circuits in O(1) if already cached or already resolving.
+    /// - Strictly bounded to `MAX_CONCURRENT_PREFETCHES` (`2`) concurrent speculative requests
+    ///   so rapid queue/playlist changes never trigger a network/RAM spike.
+    /// - Concurrent `resolve_stream*` calls for the same key automatically join this in-flight
+    ///   resolution instead of issuing a duplicate network request.
     pub async fn prefetch_stream(&self, video_id: &str, max_video_height: Option<u32>) {
         let trimmed = video_id.trim();
         if trimmed.is_empty() {
             return;
         }
+        let base_id = parse_youtube_url(trimmed)
+            .and_then(|p| p.video_id)
+            .unwrap_or_else(|| trimmed.to_string());
+        let auth_mgr = self.auth.read().clone();
+        let key = StreamCacheKey {
+            video_id: base_id,
+            max_video_height,
+            auth_epoch: self.effective_auth_epoch(auth_mgr.as_ref()),
+        };
+        if self.get_cached_stream(&key).is_some()
+            || self.in_flight_streams.lock().contains_key(&key)
+        {
+            return;
+        }
+        let Ok(_permit) = self.prefetch_semaphore.clone().try_acquire_owned() else {
+            debug!("Skipping speculative prefetch for '{trimmed}': max concurrent prefetches active");
+            return;
+        };
         if let Err(err) = self.resolve_stream_inner(trimmed, max_video_height).await {
             debug!("Background stream prefetch skipped for '{trimmed}': {err}");
         }
@@ -1232,24 +1369,59 @@ impl ZefluxYt {
     }
 
     /// Clear all cached stream URLs and metadata micro-caches (e.g. on account switch,
-    /// sign-out, or Incognito toggle) and bump `auth_epoch`.
+    /// sign-out, or Incognito toggle), release hash-table capacity, and bump `auth_epoch`.
     pub fn invalidate_stream_cache(&self) {
         self.auth_epoch.fetch_add(1, Ordering::Relaxed);
-        self.stream_cache.write().clear();
+        {
+            let mut guard = self.stream_cache.write();
+            guard.clear();
+            guard.shrink_to_fit();
+        }
         self.details_cache.write().clear();
         self.sponsor_cache.write().clear();
         self.lyrics_cache.write().clear();
+        self.channel_sort_cache.write().clear();
     }
 
-    /// Evict cached stream URLs for a single YouTube video ID or URL (e.g. after HTTP 403 or
-    /// manual retry).
-    pub fn invalidate_stream_for(&self, video_id: &str) {
-        let base_id = parse_youtube_url(video_id)
+    /// Purge expired / near-expiry entries across stream & metadata caches and shrink map
+    /// allocations during idle/background periods without disturbing fresh hot entries.
+    pub fn trim_idle_caches(&self) {
+        let now_unix = current_unix_timestamp_sec();
+        {
+            let mut guard = self.stream_cache.write();
+            guard.retain(|_, v| {
+                v.fetched_at.elapsed() < STREAM_CACHE_TTL
+                    && is_resolved_media_fresh(
+                        &v.resolved,
+                        now_unix,
+                        STREAM_EXPIRY_SAFETY_MARGIN_SEC,
+                    )
+            });
+            guard.shrink_to_fit();
+        }
+        self.details_cache.write().purge_expired_and_shrink();
+        self.sponsor_cache.write().purge_expired_and_shrink();
+        self.lyrics_cache.write().purge_expired_and_shrink();
+        self.channel_sort_cache.write().purge_expired_and_shrink();
+    }
+
+    /// Evict all cached stream URLs matching `video_id_or_url` (regardless of quality or auth
+    /// epoch) so the UI can force a clean fresh resolve after a playback error or HTTP 403.
+    pub fn invalidate_cached_stream(&self, video_id_or_url: &str) {
+        let base_id = parse_youtube_url(video_id_or_url)
             .and_then(|p| p.video_id)
-            .unwrap_or_else(|| video_id.trim().to_string());
+            .unwrap_or_else(|| video_id_or_url.trim().to_string());
+        if base_id.is_empty() {
+            return;
+        }
         self.stream_cache
             .write()
             .retain(|k, _| k.video_id != base_id);
+    }
+
+    /// Alias for `invalidate_cached_stream`.
+    pub fn invalidate_stream_for(&self, video_id: &str) {
+        self.invalidate_cached_stream(video_id);
     }
 
     fn get_cached_stream(&self, key: &StreamCacheKey) -> Option<ResolvedMedia> {
@@ -2169,10 +2341,17 @@ mod tests {
         assert!(yt.get_cached_stream(&key0).is_some(), "MRU key0 must survive LRU eviction");
         assert!(yt.get_cached_stream(&key1).is_none(), "LRU key1 must be evicted");
 
-        // Targeted single-video invalidation (also accepts full YouTube URL)
-        yt.invalidate_stream_for("https://www.youtube.com/watch?v=vid_0000000");
+        // Targeted single-video invalidation (`invalidate_cached_stream` evicts across all qualities/epochs!)
+        let key0_720 = StreamCacheKey {
+            video_id: "vid_0000000".into(),
+            max_video_height: Some(720),
+            auth_epoch: epoch.wrapping_add(42),
+        };
+        yt.put_cached_stream(key0_720.clone(), make_dummy_resolved_media("vid_0000000", fresh_exp));
+        yt.invalidate_cached_stream("https://www.youtube.com/watch?v=vid_0000000");
         assert!(yt.get_cached_stream(&key0).is_none());
-        assert_eq!(yt.stream_cache.read().len(), STREAM_CACHE_MAX_ENTRIES - 1);
+        assert!(yt.get_cached_stream(&key0_720).is_none());
+        assert_eq!(yt.stream_cache.read().len(), STREAM_CACHE_MAX_ENTRIES - 2);
 
         // Full invalidation clears stream cache + bumps auth_epoch
         let epoch_before = yt.effective_auth_epoch(None);
@@ -2300,6 +2479,77 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn prunes_caption_tracks_trims_idle_caches_and_caps_prefetch_concurrency() {
+        // 1. 200 caption tracks prune to <= 16 with manual + en/vi prioritized
+        let mut raw_tracks = Vec::new();
+        for i in 0..190 {
+            raw_tracks.push(CaptionTrack {
+                lang: format!("xx-{i}"),
+                ext: "vtt".into(),
+                url: format!("https://example.invalid/{i}"),
+                is_auto: true,
+            });
+        }
+        raw_tracks.push(CaptionTrack {
+            lang: "vi".into(),
+            ext: "json3".into(),
+            url: "https://example.invalid/vi".into(),
+            is_auto: false,
+        });
+        raw_tracks.push(CaptionTrack {
+            lang: "en".into(),
+            ext: "json3".into(),
+            url: "https://example.invalid/en".into(),
+            is_auto: false,
+        });
+        let pruned = prune_caption_tracks(raw_tracks);
+        assert_eq!(pruned.len(), 16);
+        assert!(pruned.iter().any(|t| t.lang == "en" && !t.is_auto));
+        assert!(pruned.iter().any(|t| t.lang == "vi" && !t.is_auto));
+
+        // 2. trim_idle_caches evicts near-expiry streams while keeping fresh entries
+        let yt = ZefluxYt::new();
+        let now = current_unix_timestamp_sec();
+        let epoch = yt.effective_auth_epoch(None);
+        let fresh_key = StreamCacheKey {
+            video_id: "freshVid001".into(),
+            max_video_height: Some(1080),
+            auth_epoch: epoch,
+        };
+        let stale_key = StreamCacheKey {
+            video_id: "staleVid002".into(),
+            max_video_height: Some(1080),
+            auth_epoch: epoch,
+        };
+        yt.stream_cache.write().insert(
+            fresh_key.clone(),
+            CachedStream {
+                resolved: make_dummy_resolved_media("freshVid001", now + 3600),
+                fetched_at: Instant::now(),
+                last_accessed: Instant::now(),
+            },
+        );
+        yt.stream_cache.write().insert(
+            stale_key.clone(),
+            CachedStream {
+                resolved: make_dummy_resolved_media("staleVid002", now + 60),
+                fetched_at: Instant::now(),
+                last_accessed: Instant::now(),
+            },
+        );
+        yt.trim_idle_caches();
+        assert!(yt.stream_cache.read().contains_key(&fresh_key));
+        assert!(!yt.stream_cache.read().contains_key(&stale_key));
+
+        // 3. Prefetch concurrency cap strictly enforces MAX_CONCURRENT_PREFETCHES (2)
+        let _p1 = yt.prefetch_semaphore.clone().try_acquire_owned().unwrap();
+        let _p2 = yt.prefetch_semaphore.clone().try_acquire_owned().unwrap();
+        assert!(yt.prefetch_semaphore.clone().try_acquire_owned().is_err());
+        // Speculative prefetch returns immediately without blocking when semaphore is saturated
+        yt.prefetch_stream("dQw4w9WgXcQ", Some(1080)).await;
+    }
+
+    #[tokio::test]
     #[ignore = "live read-only timed InnerTube ANDROID_VR /player fast-path & cache test"]
     async fn live_innertube_player_fast_resolve_and_cache_timing() {
         let yt = ZefluxYt::new();
@@ -2370,6 +2620,186 @@ mod tests {
             resolved.loudness_db,
             resolved.available_qualities,
             resolved.caption_tracks.len()
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "live read-only VISIONOS + visitorData + past-64KB probe verification on kJQP7kiw5Fk & dQw4w9WgXcQ"]
+    async fn live_visionos_resolve_and_past_64kb_probe_readonly() {
+        let yt = ZefluxYt::new();
+
+        for vid in ["kJQP7kiw5Fk", "dQw4w9WgXcQ"] {
+            let t0 = Instant::now();
+            let resolved = yt
+                .resolve_stream_innertube_fast(vid, Some(1080))
+                .await
+                .unwrap_or_else(|e| panic!("VISIONOS fast resolve failed for {vid}: {e}"));
+            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let audio = resolved
+                .audio_stream
+                .as_ref()
+                .unwrap_or_else(|| panic!("expected audio stream for {vid}"));
+            let video = resolved
+                .video_stream
+                .as_ref()
+                .unwrap_or_else(|| panic!("expected video stream for {vid}"));
+
+            assert!(
+                audio.url.contains("c=VISIONOS"),
+                "expected VISIONOS client for {vid}, got audio URL: {}",
+                &audio.url[..audio.url.len().min(120)]
+            );
+            assert!(
+                yt.innertube()
+                    .probe_stream_url_playable(&audio.url, None)
+                    .await,
+                "audio URL for {vid} must pass past-64KB HTTP 206 probe"
+            );
+            assert!(
+                yt.innertube()
+                    .probe_stream_url_playable(&video.url, None)
+                    .await,
+                "video URL for {vid} must pass past-64KB HTTP 206 probe"
+            );
+
+            println!(
+                "Live VISIONOS OK ({vid}): {elapsed_ms:.1} ms, audio={} (past-64KB HTTP 206), video={} (past-64KB HTTP 206)",
+                audio.badge_label(),
+                video.badge_label()
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "live read-only server-side SearchSort & ChannelVideoSort verification against YouTube InnerTube"]
+    async fn live_search_and_channel_server_sort_readonly() {
+        let yt = ZefluxYt::new();
+
+        // 1. Server-side SearchSort: UploadDate (`CAISAhAB`) & ViewCount (`CAMSAhAB`)
+        let newest = yt
+            .search_with_sort("ambient piano", SearchSort::UploadDate)
+            .await
+            .expect("search_with_sort UploadDate");
+        assert!(
+            newest.len() >= 5,
+            "expected >= 5 results for UploadDate search, got {}",
+            newest.len()
+        );
+
+        let most_viewed = yt
+            .search_with_sort("ambient piano", SearchSort::ViewCount)
+            .await
+            .expect("search_with_sort ViewCount");
+        assert!(
+            most_viewed.len() >= 5,
+            "expected >= 5 results for ViewCount search, got {}",
+            most_viewed.len()
+        );
+        let top_views = most_viewed
+            .iter()
+            .take(5)
+            .filter_map(|i| i.view_count)
+            .max()
+            .unwrap_or(0);
+        assert!(
+            top_views >= 100_000,
+            "expected ViewCount top-5 to include high-view video (>=100K), got {top_views}"
+        );
+
+        // Client-side DurationDesc via search_with_sort
+        let longest = yt
+            .search_with_sort("ambient piano", SearchSort::DurationDesc)
+            .await
+            .expect("search_with_sort DurationDesc");
+        assert!(longest.len() >= 5);
+        let known_durs: Vec<f64> = longest
+            .iter()
+            .map(|i| i.duration_sec)
+            .filter(|&d| d.is_finite() && d > 0.0)
+            .collect();
+        for w in known_durs.windows(2) {
+            assert!(
+                w[0] >= w[1],
+                "DurationDesc results must be non-increasing: {} < {}",
+                w[0],
+                w[1]
+            );
+        }
+
+        // 2. Server-side ChannelVideoSort on Rick Astley (`UCuAXFkgsw1L7xaCfnd5JJOw`)
+        let latest_ch = yt
+            .fetch_channel_videos_paged_with_sort(
+                "UCuAXFkgsw1L7xaCfnd5JJOw",
+                "Rick Astley",
+                ChannelVideoSort::Latest,
+                None,
+            )
+            .await
+            .expect("channel Latest");
+        assert!(latest_ch.items.len() >= 5);
+        assert!(
+            latest_ch.sort_tokens.contains_key(&ChannelVideoSort::Popular),
+            "expected Popular sort chip token on channel Videos tab"
+        );
+        assert!(
+            latest_ch.sort_tokens.contains_key(&ChannelVideoSort::Oldest),
+            "expected Oldest sort chip token on channel Videos tab"
+        );
+
+        let t_pop = Instant::now();
+        let popular_ch = yt
+            .fetch_channel_videos_paged_with_sort(
+                "UCuAXFkgsw1L7xaCfnd5JJOw",
+                "Rick Astley",
+                ChannelVideoSort::Popular,
+                None,
+            )
+            .await
+            .expect("channel Popular");
+        let pop_ms = t_pop.elapsed().as_secs_f64() * 1000.0;
+        assert!(popular_ch.items.len() >= 5);
+        assert!(
+            popular_ch
+                .items
+                .iter()
+                .take(3)
+                .any(|i| i.id == "dQw4w9WgXcQ"),
+            "expected dQw4w9WgXcQ in top 3 Popular videos for Rick Astley, got: {:?}",
+            popular_ch
+                .items
+                .iter()
+                .take(5)
+                .map(|i| (&i.id, &i.title, i.view_count))
+                .collect::<Vec<_>>()
+        );
+
+        let oldest_ch = yt
+            .fetch_channel_videos_paged_with_sort(
+                "UCuAXFkgsw1L7xaCfnd5JJOw",
+                "Rick Astley",
+                ChannelVideoSort::Oldest,
+                None,
+            )
+            .await
+            .expect("channel Oldest");
+        assert!(oldest_ch.items.len() >= 5);
+        assert_ne!(
+            latest_ch.items[0].id, oldest_ch.items[0].id,
+            "Oldest and Latest first video should differ on multi-year channel"
+        );
+
+        println!(
+            "Live Hybrid Sort OK: search(UploadDate={}, ViewCount={} top_views={}, DurationDesc={}), channel(Latest={}, Popular={} [1-RTT {:.1} ms, #1={}], Oldest={} [#1={}])",
+            newest.len(),
+            most_viewed.len(),
+            top_views,
+            longest.len(),
+            latest_ch.items.len(),
+            popular_ch.items.len(),
+            pop_ms,
+            popular_ch.items[0].id,
+            oldest_ch.items.len(),
+            oldest_ch.items[0].id
         );
     }
 }

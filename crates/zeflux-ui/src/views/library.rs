@@ -1,17 +1,24 @@
 use crate::icons::{render_icon, IconKind};
-use crate::state::{ContextMenuOrigin, LibraryTab, ScrollTarget, ZefluxAppShell};
+use crate::loading::{render_liquid_arc_spinner, render_track_list_skeleton};
+use crate::state::{ContextMenuOrigin, LibraryTab, ScrollTarget, SortMenuTarget, ZefluxAppShell};
 use crate::text::clean_clamp;
 use crate::tooltip::zeflux_tooltip;
 use crate::views::{
-    inner_content_w, is_scrolled_past_top_threshold, render_back_to_top_pill,
-    responsive_list_cols, sticky_header_bg,
+    downloads_sort_label, feed_sort_label, history_sort_label, inner_content_w,
+    is_scrolled_past_top_threshold, local_library_sort_label, playlist_list_sort_label,
+    playlist_track_sort_label, render_back_to_top_pill, render_sort_pill, responsive_list_cols,
+    sticky_header_bg, subscription_sort_label,
 };
 use gpui::{
     canvas, div, img, point, prelude::*, px, rgba, Context, ElementInputHandler, FontWeight,
     MouseButton, ObjectFit, SharedString,
 };
 use zeflux_core::{
-    model::format_duration, DownloadStatus, MediaItem, MediaSource, PlaybackMode, ZefluxPalette,
+    model::format_duration, sort_download_indices, sort_history_indices,
+    sort_media_indices_by_feed, sort_media_indices_by_local, sort_media_indices_by_playlist_track,
+    sort_playlist_indices, sort_subscription_indices, DownloadStatus, DownloadsSort, FeedSort,
+    HistorySort, LocalLibrarySort, MediaItem, MediaSource, PlaybackMode, PlaylistListSort,
+    PlaylistTrackSort, SubscriptionSort, ZefluxPalette,
 };
 
 /// Render the local SQLite Library View (History, Downloads, Playlists, Subscriptions, Local)
@@ -233,6 +240,8 @@ pub fn render_library_view(
                                 &shell.watch_later_items,
                                 PlaybackMode::CinemaVideo,
                                 false,
+                                SortMenuTarget::LibraryWatchLater,
+                                shell.library_sorts.watch_later,
                                 list_cols,
                                 palette,
                                 cx,
@@ -243,6 +252,8 @@ pub fn render_library_view(
                                 &shell.liked_music_items,
                                 PlaybackMode::AudioStudio,
                                 true,
+                                SortMenuTarget::LibraryLikedMusic,
+                                shell.library_sorts.liked_music,
                                 list_cols,
                                 palette,
                                 cx,
@@ -293,6 +304,15 @@ fn render_history_tab(
             .into_any_element();
     }
 
+    let s = shell.strings();
+    let pal = *palette;
+    let active_sort = shell.library_sorts.history;
+    let sorted_history: Vec<zeflux_core::HistoryEntry> =
+        sort_history_indices(&shell.history, active_sort)
+            .into_iter()
+            .map(|idx| shell.history[idx].clone())
+            .collect();
+
     div()
         .w_full()
         .flex()
@@ -303,11 +323,25 @@ fn render_history_tab(
                 .w_full()
                 .flex()
                 .flex_row()
+                .items_center()
                 .justify_end()
+                .gap(px(8.0))
+                .child(render_sort_pill(
+                    "lib-history-sort-pill",
+                    history_sort_label(active_sort, &s),
+                    active_sort != HistorySort::Recent,
+                    true,
+                    s.sort_label,
+                    pal,
+                    cx.listener(|shell, ev: &gpui::MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        shell.toggle_sort_popover(SortMenuTarget::LibraryHistory, ev.position, cx);
+                    }),
+                ))
                 .child(
                     div()
                         .id("lib-clear-history")
-                        .h(px(28.0))
+                        .h(px(26.0))
                         .px(px(12.0))
                         .rounded_full()
                         .border_1()
@@ -327,14 +361,12 @@ fn render_history_tab(
                 ),
         )
         .child({
-            let hist_len = shell.history.len();
+            let hist_len = sorted_history.len();
             let s = shell.strings();
             let pal_copy = *palette;
             let grid_mode = cols >= 2;
-            let rows: Vec<Vec<(usize, zeflux_core::HistoryEntry)>> = shell
-                .history
-                .iter()
-                .cloned()
+            let rows: Vec<Vec<(usize, zeflux_core::HistoryEntry)>> = sorted_history
+                .into_iter()
                 .enumerate()
                 .collect::<Vec<_>>()
                 .chunks(cols.max(1))
@@ -602,16 +634,49 @@ fn render_downloads_tab(
 
     let s = shell.strings();
     let pal_copy = *palette;
+    let active_sort = shell.library_sorts.downloads;
+    let dl_indices = sort_download_indices(&shell.downloads, active_sort);
 
     div()
         .w_full()
-        .rounded(px(20.0))
-        .bg(palette.panel)
-        .border_1()
-        .border_color(palette.border_hairline)
         .flex()
         .flex_col()
-        .children(shell.downloads.iter().enumerate().map(move |(idx, job)| {
+        .gap(px(12.0))
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_end()
+                .child(render_sort_pill(
+                    "lib-downloads-sort-pill",
+                    downloads_sort_label(active_sort, &s),
+                    active_sort != DownloadsSort::Newest,
+                    true,
+                    s.sort_label,
+                    pal_copy,
+                    cx.listener(|shell, ev: &gpui::MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        shell.toggle_sort_popover(
+                            SortMenuTarget::LibraryDownloads,
+                            ev.position,
+                            cx,
+                        );
+                    }),
+                )),
+        )
+        .child(
+            div()
+                .w_full()
+                .rounded(px(20.0))
+                .bg(palette.panel)
+                .border_1()
+                .border_color(palette.border_hairline)
+                .flex()
+                .flex_col()
+                .children(dl_indices.into_iter().enumerate().map(move |(idx, orig_idx)| {
+                    let job = &shell.downloads[orig_idx];
             let job_id_cancel = job.id.clone();
             let job_id_del = job.id.clone();
             let job_play = job.clone();
@@ -911,6 +976,7 @@ fn render_downloads_tab(
                     )
                 })
         }))
+        )
         .into_any_element()
 }
 
@@ -930,6 +996,42 @@ fn render_playlists_tab(
     let import_busy = shell.playlist_import_busy;
     let resync_busy = shell.playlist_resync_busy;
     let loading_more = shell.remote_playlist_loading_more;
+    let syncing_library = shell.syncing_library;
+    let loading_phase = shell.loading_anim_phase;
+    let reduced_motion = shell.is_reduced_motion();
+    let pl_list_sort = shell.library_sorts.playlist_list;
+    let local_pl_indices = sort_playlist_indices(&shell.playlists, pl_list_sort);
+    let mut remote_pl_indices: Vec<usize> = (0..shell.remote_playlists.len()).collect();
+    match pl_list_sort {
+        PlaylistListSort::Default => {}
+        PlaylistListSort::NameAsc => {
+            remote_pl_indices.sort_by(|&i, &j| {
+                let a = &shell.remote_playlists[i];
+                let b = &shell.remote_playlists[j];
+                a.title
+                    .trim()
+                    .to_lowercase()
+                    .cmp(&b.title.trim().to_lowercase())
+                    .then_with(|| i.cmp(&j))
+            });
+        }
+        PlaylistListSort::TrackCountDesc => {
+            remote_pl_indices.sort_by(|&i, &j| {
+                let a = &shell.remote_playlists[i];
+                let b = &shell.remote_playlists[j];
+                b.item_count
+                    .unwrap_or(0)
+                    .cmp(&a.item_count.unwrap_or(0))
+                    .then_with(|| {
+                        a.title
+                            .trim()
+                            .to_lowercase()
+                            .cmp(&b.title.trim().to_lowercase())
+                    })
+                    .then_with(|| i.cmp(&j))
+            });
+        }
+    }
     let entity_imp = cx.entity().clone();
     let focus_imp = shell.inline_input_focus.clone();
     let caret_alpha = shell.caret_opacity();
@@ -1101,23 +1203,37 @@ fn render_playlists_tab(
                                     .on_click(cx.listener(|shell, _, _, cx| {
                                         shell.refresh_account_library(cx);
                                     }))
-                                    .child(render_icon(
-                                        IconKind::Refresh,
-                                        px(13.0),
-                                        palette.text_secondary,
-                                    )),
+                                    .child(if syncing_library {
+                                        render_liquid_arc_spinner(
+                                            13.0,
+                                            1.6,
+                                            palette.text_secondary,
+                                            loading_phase,
+                                            reduced_motion,
+                                        )
+                                        .into_any_element()
+                                    } else {
+                                        render_icon(
+                                            IconKind::Refresh,
+                                            px(13.0),
+                                            palette.text_secondary,
+                                        )
+                                        .into_any_element()
+                                    }),
                             )
                         }),
                 )
                 // Collapsible YouTube Playlist URL Import Bar (auto-focused on open, closes on Esc / Import)
                 .when(import_bar_open, |col| {
+                    let import_empty = shell.playlist_import_url_input.is_empty();
+                    let import_overflow_tail = shell.playlist_import_url_input.chars().count() > 44;
                     col.child(
                         div()
                             .w_full()
+                            .max_w_full()
                             .min_w_0()
                             .flex()
                             .flex_row()
-                            .flex_wrap()
                             .items_center()
                             .gap(px(8.0))
                             .child(
@@ -1125,7 +1241,7 @@ fn render_playlists_tab(
                                     .id("lib-import-pl-input")
                                     .track_focus(&shell.inline_input_focus)
                                     .flex_1()
-                                    .min_w(px(180.0))
+                                    .min_w_0()
                                     .overflow_hidden()
                                     .h(px(34.0))
                                     .px(px(12.0))
@@ -1175,7 +1291,7 @@ fn render_playlists_tab(
                                         px(13.0),
                                         palette.text_tertiary,
                                     ))
-                                    .child(
+                                    .child(if import_empty {
                                         div()
                                             .flex_1()
                                             .min_w_0()
@@ -1183,31 +1299,55 @@ fn render_playlists_tab(
                                             .flex()
                                             .flex_row()
                                             .items_center()
+                                            .when(import_active, |r| {
+                                                r.child(
+                                                    div()
+                                                        .w(px(1.5))
+                                                        .h(px(14.0))
+                                                        .mr(px(1.5))
+                                                        .flex_none()
+                                                        .bg(palette.text_primary)
+                                                        .opacity(caret_alpha),
+                                                )
+                                            })
                                             .child(
                                                 div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .overflow_hidden()
                                                     .whitespace_nowrap()
                                                     .text_size(px(12.5))
-                                                    .text_color(
-                                                        if shell
-                                                            .playlist_import_url_input
-                                                            .is_empty()
-                                                        {
-                                                            palette.text_muted
-                                                        } else {
-                                                            palette.text_primary
-                                                        },
-                                                    )
-                                                    .child(
-                                                        if shell
-                                                            .playlist_import_url_input
-                                                            .is_empty()
-                                                        {
-                                                            s.import_playlist_placeholder
-                                                                .to_string()
-                                                        } else {
-                                                            shell.playlist_import_url_input.clone()
-                                                        },
-                                                    ),
+                                                    .text_color(palette.text_muted)
+                                                    .child(s.import_playlist_placeholder),
+                                            )
+                                            .into_any_element()
+                                    } else {
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .when(import_overflow_tail, |r| r.justify_end())
+                                            .child(
+                                                div()
+                                                    .flex_none()
+                                                    .px(if shell.input_select_all {
+                                                        px(3.0)
+                                                    } else {
+                                                        px(0.0)
+                                                    })
+                                                    .rounded(px(4.0))
+                                                    .bg(if shell.input_select_all {
+                                                        palette.plate
+                                                    } else {
+                                                        rgba(0x00000000).into()
+                                                    })
+                                                    .whitespace_nowrap()
+                                                    .text_size(px(12.5))
+                                                    .text_color(palette.text_primary)
+                                                    .child(shell.playlist_import_url_input.clone()),
                                             )
                                             .when(import_active, |r| {
                                                 r.child(
@@ -1219,8 +1359,9 @@ fn render_playlists_tab(
                                                         .bg(palette.text_primary)
                                                         .opacity(caret_alpha),
                                                 )
-                                            }),
-                                    ),
+                                            })
+                                            .into_any_element()
+                                    }),
                             )
                             // 1-Click Paste URL & Import shortcut
                             .child(
@@ -1268,7 +1409,9 @@ fn render_playlists_tab(
                                     .text_size(px(12.0))
                                     .font_weight(FontWeight::MEDIUM)
                                     .flex()
+                                    .flex_row()
                                     .items_center()
+                                    .gap(px(6.0))
                                     .whitespace_nowrap()
                                     .when(!import_busy, |b| {
                                         b.cursor_pointer().on_click(cx.listener(
@@ -1279,11 +1422,16 @@ fn render_playlists_tab(
                                             },
                                         ))
                                     })
-                                    .child(if import_busy {
-                                        s.importing
-                                    } else {
-                                        s.import_btn
-                                    }),
+                                    .when(import_busy, |b| {
+                                        b.child(render_liquid_arc_spinner(
+                                            13.0,
+                                            1.6,
+                                            palette.text_muted,
+                                            loading_phase,
+                                            reduced_motion,
+                                        ))
+                                    })
+                                    .child(s.import_btn),
                             )
                             // Compact close pill
                             .child(
@@ -1316,8 +1464,12 @@ fn render_playlists_tab(
                 .when(shell.new_playlist_input_open, |col| {
                     let entity = cx.entity().clone();
                     let focus_ime = shell.inline_input_focus.clone();
+                    let name_empty = shell.new_playlist_name_input.is_empty();
+                    let name_overflow_tail = shell.new_playlist_name_input.chars().count() > 24;
                     col.child(
                         div()
+                            .w_full()
+                            .min_w_0()
                             .flex()
                             .flex_row()
                             .items_center()
@@ -1328,6 +1480,9 @@ fn render_playlists_tab(
                                     .track_focus(&shell.inline_input_focus)
                                     .h(px(34.0))
                                     .w(px(260.0))
+                                    .max_w_full()
+                                    .min_w_0()
+                                    .overflow_hidden()
                                     .px(px(12.0))
                                     .rounded_full()
                                     .bg(palette.canvas)
@@ -1364,28 +1519,62 @@ fn render_playlists_tab(
                                             .size_full(),
                                         ),
                                     )
-                                    .child(
+                                    .child(if name_empty {
                                         div()
-                                            .text_size(px(12.5))
-                                            .text_color(if shell.new_playlist_name_input.is_empty() {
-                                                palette.text_muted
-                                            } else {
-                                                palette.text_primary
-                                            })
-                                            .child(if shell.new_playlist_name_input.is_empty() {
-                                                s.playlist_name_placeholder.to_string()
-                                            } else {
-                                                shell.new_playlist_name_input.clone()
-                                            }),
-                                    )
-                                    .child(
+                                            .flex_1()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .w(px(1.5))
+                                                    .h(px(14.0))
+                                                    .mr(px(1.5))
+                                                    .flex_none()
+                                                    .bg(palette.text_primary)
+                                                    .opacity(caret_alpha),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .overflow_hidden()
+                                                    .whitespace_nowrap()
+                                                    .text_size(px(12.5))
+                                                    .text_color(palette.text_muted)
+                                                    .child(s.playlist_name_placeholder),
+                                            )
+                                            .into_any_element()
+                                    } else {
                                         div()
-                                            .w(px(1.5))
-                                            .h(px(14.0))
-                                            .ml(px(1.0))
-                                            .bg(palette.text_primary)
-                                            .opacity(caret_alpha),
-                                    ),
+                                            .flex_1()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .when(name_overflow_tail, |r| r.justify_end())
+                                            .child(
+                                                div()
+                                                    .flex_none()
+                                                    .whitespace_nowrap()
+                                                    .text_size(px(12.5))
+                                                    .text_color(palette.text_primary)
+                                                    .child(shell.new_playlist_name_input.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w(px(1.5))
+                                                    .h(px(14.0))
+                                                    .ml(px(1.0))
+                                                    .flex_none()
+                                                    .bg(palette.text_primary)
+                                                    .opacity(caret_alpha),
+                                            )
+                                            .into_any_element()
+                                    }),
                             )
                             .child(
                                 div()
@@ -1450,18 +1639,50 @@ fn render_playlists_tab(
                                         .flex()
                                         .flex_col()
                                         .gap(px(6.0))
-                                        // Section 1 Header: Local Playlists
+                                        // Section 1 Header: Local Playlists + Compact Sidebar Sort Pill
                         .child(
                             div()
-                                .px(px(8.0))
+                                .w_full()
+                                .px(px(6.0))
                                 .pt(px(2.0))
-                                .text_size(px(10.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(palette.text_tertiary)
-                                .child(format!(
-                                    "{} ({})",
-                                    s.local_playlists,
-                                    shell.playlists.len()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .line_clamp(1)
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(palette.text_tertiary)
+                                        .child(format!(
+                                            "{} ({})",
+                                            s.local_playlists,
+                                            shell.playlists.len()
+                                        )),
+                                )
+                                .child(render_sort_pill(
+                                    "lib-pl-list-sort-pill",
+                                    if pl_list_sort == PlaylistListSort::Default {
+                                        ""
+                                    } else {
+                                        playlist_list_sort_label(pl_list_sort, &s)
+                                    },
+                                    pl_list_sort != PlaylistListSort::Default,
+                                    true,
+                                    s.sort_label,
+                                    pal_copy,
+                                    cx.listener(|shell, ev: &gpui::MouseDownEvent, _, cx| {
+                                        cx.stop_propagation();
+                                        shell.toggle_sort_popover(
+                                            SortMenuTarget::LibraryPlaylistList,
+                                            ev.position,
+                                            cx,
+                                        );
+                                    }),
                                 )),
                         )
                         .when(shell.playlists.is_empty(), |col| {
@@ -1475,10 +1696,10 @@ fn render_playlists_tab(
                             )
                         })
                         .children(
-                            shell
-                                .playlists
-                                .iter()
-                                .map(|pl| {
+                            local_pl_indices
+                                .into_iter()
+                                .map(|orig_idx| {
+                                    let pl = &shell.playlists[orig_idx];
                                     let active = selected_remote_id.is_none()
                                         && selected_id.as_deref() == Some(pl.id.as_str());
                                     let is_linked = pl.source_playlist_id.is_some();
@@ -1633,10 +1854,10 @@ fn render_playlists_tab(
                         })
                         .when(signed_in_sync, |col| {
                             col.children(
-                                shell
-                                    .remote_playlists
-                                    .iter()
-                                    .map(|rp| {
+                                remote_pl_indices
+                                    .into_iter()
+                                    .map(|orig_idx| {
+                                        let rp = &shell.remote_playlists[orig_idx];
                                         let active = selected_remote_id.as_deref()
                                             == Some(rp.id.as_str());
                                         let is_saved = local_by_source.contains_key(&rp.id);
@@ -1855,6 +2076,15 @@ fn render_playlist_detail_panel(
     };
 
     let cover_img = shell.thumbnail_image(cover_url.as_deref());
+    let track_sort = shell.library_sorts.playlist_tracks;
+    let loading_phase = shell.loading_anim_phase;
+    let reduced_motion = shell.is_reduced_motion();
+    // Apply non-destructive track sort BEFORE cloning Play All / Shuffle / Queue / Download All
+    // so Play All (`Phát tất cả`) queues tracks in the exact active sorted order (#412)!
+    let tracks: Vec<MediaItem> = sort_media_indices_by_playlist_track(&tracks, track_sort)
+        .into_iter()
+        .map(|idx| tracks[idx].clone())
+        .collect();
     let has_tracks = !tracks.is_empty();
     let tracks_play = tracks.clone();
     let tracks_shuffle = tracks.clone();
@@ -2118,12 +2348,24 @@ fn render_playlist_detail_panel(
                                                     );
                                                 }))
                                         })
-                                        .child(render_icon(
-                                            IconKind::Refresh,
-                                            px(12.0),
-                                            palette.text_secondary,
-                                        ))
-                                        .child(if resync_busy { s.syncing } else { s.resync }),
+                                        .child(if resync_busy {
+                                            render_liquid_arc_spinner(
+                                                12.5,
+                                                1.5,
+                                                palette.text_secondary,
+                                                loading_phase,
+                                                reduced_motion,
+                                            )
+                                            .into_any_element()
+                                        } else {
+                                            render_icon(
+                                                IconKind::Refresh,
+                                                px(12.0),
+                                                palette.text_secondary,
+                                            )
+                                            .into_any_element()
+                                        })
+                                        .child(s.resync),
                                 )
                             } else if let Some(rid) = remote_id_opt.clone() {
                                 bar.child(
@@ -2184,16 +2426,46 @@ fn render_playlist_detail_panel(
                                                     shell.resync_imported_playlist(&lid, cx);
                                                 }))
                                         })
-                                        .child(render_icon(
-                                            IconKind::Refresh,
-                                            px(12.0),
-                                            palette.text_secondary,
-                                        ))
-                                        .child(if resync_busy { s.syncing } else { s.resync }),
+                                        .child(if resync_busy {
+                                            render_liquid_arc_spinner(
+                                                12.5,
+                                                1.5,
+                                                palette.text_secondary,
+                                                loading_phase,
+                                                reduced_motion,
+                                            )
+                                            .into_any_element()
+                                        } else {
+                                            render_icon(
+                                                IconKind::Refresh,
+                                                px(12.0),
+                                                palette.text_secondary,
+                                            )
+                                            .into_any_element()
+                                        })
+                                        .child(s.resync),
                                 )
                             } else {
                                 bar
                             }
+                        })
+                        .when(has_tracks, |bar| {
+                            bar.child(render_sort_pill(
+                                "pl-tracks-sort-pill",
+                                playlist_track_sort_label(track_sort, &s),
+                                track_sort != PlaylistTrackSort::Default,
+                                false,
+                                s.sort_label,
+                                pal_copy,
+                                cx.listener(|shell, ev: &gpui::MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    shell.toggle_sort_popover(
+                                        SortMenuTarget::LibraryPlaylistTracks,
+                                        ev.position,
+                                        cx,
+                                    );
+                                }),
+                            ))
                         }),
                 ),
         )
@@ -2221,11 +2493,14 @@ fn render_playlist_detail_panel(
                         // Loading or Empty Body
         .when(is_loading && tracks.is_empty(), |col| {
             col.child(
-                div()
-                    .p(px(24.0))
-                    .text_size(px(13.0))
-                    .text_color(palette.text_muted)
-                    .child(s.loading_playlist),
+                div().p(px(12.0)).child(render_track_list_skeleton(
+                    6,
+                    false,
+                    loading_phase,
+                    reduced_motion,
+                    palette,
+                    shell.atmosphere_t,
+                )),
             )
         })
         .when(!is_loading && tracks.is_empty(), |col| {
@@ -2413,7 +2688,9 @@ fn render_playlist_detail_panel(
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(palette.text_primary)
                             .flex()
+                            .flex_row()
                             .items_center()
+                            .gap(px(7.0))
                             .when(!loading_more, |b| {
                                 b.cursor_pointer()
                                     .hover(|st| st.bg(palette.plate))
@@ -2421,11 +2698,16 @@ fn render_playlist_detail_panel(
                                         shell.load_more_active_playlist(cx);
                                     }))
                             })
-                            .child(if loading_more {
-                                s.loading_more
-                            } else {
-                                s.load_more
-                            }),
+                            .when(loading_more, |b| {
+                                b.child(render_liquid_arc_spinner(
+                                    13.0,
+                                    1.6,
+                                    palette.text_secondary,
+                                    loading_phase,
+                                    reduced_motion,
+                                ))
+                            })
+                            .child(s.load_more),
                     ),
             )
         }),
@@ -2471,8 +2753,13 @@ fn render_subscriptions_tab(
     }
 
     let grid_mode = cols >= 2;
-    let rows: Vec<Vec<zeflux_core::ChannelSubscription>> = shell
-        .subscriptions
+    let active_sort = shell.library_sorts.subscriptions;
+    let sorted_subs: Vec<zeflux_core::ChannelSubscription> =
+        sort_subscription_indices(&shell.subscriptions, active_sort)
+            .into_iter()
+            .map(|idx| shell.subscriptions[idx].clone())
+            .collect();
+    let rows: Vec<Vec<zeflux_core::ChannelSubscription>> = sorted_subs
         .chunks(cols.max(1))
         .map(|c| c.to_vec())
         .collect();
@@ -2484,6 +2771,30 @@ fn render_subscriptions_tab(
         .flex()
         .flex_col()
         .gap(px(10.0))
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_end()
+                .child(render_sort_pill(
+                    "lib-subs-sort-pill",
+                    subscription_sort_label(active_sort, &s),
+                    active_sort != SubscriptionSort::Activity,
+                    true,
+                    s.sort_label,
+                    pal,
+                    cx.listener(|shell, ev: &gpui::MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        shell.toggle_sort_popover(
+                            SortMenuTarget::LibrarySubscriptions,
+                            ev.position,
+                            cx,
+                        );
+                    }),
+                )),
+        )
         .children(rows.into_iter().map(|row_subs| {
             let missing = cols.saturating_sub(row_subs.len());
             div()
@@ -2612,11 +2923,14 @@ fn render_subscriptions_tab(
         .into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_synced_media_tab(
     shell: &ZefluxAppShell,
     items: &[MediaItem],
     default_mode: PlaybackMode,
     square_art: bool,
+    sort_target: SortMenuTarget,
+    active_sort: FeedSort,
     cols: usize,
     palette: &ZefluxPalette,
     cx: &mut Context<ZefluxAppShell>,
@@ -2709,8 +3023,23 @@ fn render_synced_media_tab(
     }
 
     let grid_mode = cols >= 2;
-    let rows: Vec<Vec<MediaItem>> = items.chunks(cols.max(1)).map(|c| c.to_vec()).collect();
+    let sorted_items: Vec<MediaItem> = sort_media_indices_by_feed(items, active_sort)
+        .into_iter()
+        .map(|idx| items[idx].clone())
+        .collect();
+    let rows: Vec<Vec<MediaItem>> = sorted_items
+        .chunks(cols.max(1))
+        .map(|c| c.to_vec())
+        .collect();
     let pal = *palette;
+    let sort_pill_id = if square_art {
+        "lib-liked-music-sort-pill"
+    } else {
+        "lib-watch-later-sort-pill"
+    };
+    let syncing_library = shell.syncing_library;
+    let loading_phase = shell.loading_anim_phase;
+    let reduced_motion = shell.is_reduced_motion();
 
     div()
         .w_full()
@@ -2718,6 +3047,63 @@ fn render_synced_media_tab(
         .flex()
         .flex_col()
         .gap(px(10.0))
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_end()
+                .gap(px(8.0))
+                .child(render_sort_pill(
+                    sort_pill_id,
+                    feed_sort_label(active_sort, &s),
+                    active_sort != FeedSort::Default,
+                    true,
+                    s.sort_label,
+                    pal,
+                    cx.listener(move |shell, ev: &gpui::MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        shell.toggle_sort_popover(sort_target, ev.position, cx);
+                    }),
+                ))
+                .child(
+                    div()
+                        .id(if square_art {
+                            "lib-liked-refresh-btn"
+                        } else {
+                            "lib-wl-refresh-btn"
+                        })
+                        .flex_none()
+                        .w(px(26.0))
+                        .h(px(26.0))
+                        .rounded_full()
+                        .border_1()
+                        .border_color(pal.border_hairline)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(|st| st.bg(pal.plate))
+                        .tooltip(move |_, cx| zeflux_tooltip(s.refresh, None, pal, cx))
+                        .on_click(cx.listener(|shell, _, _, cx| {
+                            shell.refresh_account_library(cx);
+                        }))
+                        .child(if syncing_library {
+                            render_liquid_arc_spinner(
+                                12.0,
+                                1.5,
+                                pal.text_secondary,
+                                loading_phase,
+                                reduced_motion,
+                            )
+                            .into_any_element()
+                        } else {
+                            render_icon(IconKind::Refresh, px(12.5), pal.text_secondary)
+                                .into_any_element()
+                        }),
+                ),
+        )
         .children(rows.into_iter().map(|row_items| {
             let missing = cols.saturating_sub(row_items.len());
             div()
@@ -2968,13 +3354,43 @@ fn render_local_tab(
                 ),
         )
         .when(!shell.local_items.is_empty(), |col| {
-            let rows: Vec<Vec<MediaItem>> = shell
-                .local_items
+            let s = shell.strings();
+            let active_sort = shell.library_sorts.local;
+            let sorted_local: Vec<MediaItem> =
+                sort_media_indices_by_local(&shell.local_items, active_sort)
+                    .into_iter()
+                    .map(|idx| shell.local_items[idx].clone())
+                    .collect();
+            let rows: Vec<Vec<MediaItem>> = sorted_local
                 .chunks(cols.max(1))
                 .map(|c| c.to_vec())
                 .collect();
             let pal = *palette;
             col.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_end()
+                    .child(render_sort_pill(
+                        "lib-local-sort-pill",
+                        local_library_sort_label(active_sort, &s),
+                        active_sort != LocalLibrarySort::TitleAsc,
+                        true,
+                        s.sort_label,
+                        pal,
+                        cx.listener(|shell, ev: &gpui::MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            shell.toggle_sort_popover(
+                                SortMenuTarget::LibraryLocal,
+                                ev.position,
+                                cx,
+                            );
+                        }),
+                    )),
+            )
+            .child(
                 div()
                     .w_full()
                     .min_w_0()

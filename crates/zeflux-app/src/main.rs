@@ -12,7 +12,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use zeflux_core::{
     default_logs_dir, ensure_private_dir, harden_file_permissions, EcoRenderPolicy, MediaItem,
     ZefluxStore,
@@ -294,9 +294,13 @@ fn main() -> anyhow::Result<()> {
         tracing::info!("ZEFLUX_MUTE=1 active (speaker output muted; DSP & FFT live)");
     }
 
+    // Compact Tokio pool (2 async workers + capped 4 blocking threads, 15s keep-alive)
+    // saves ~12-20 MB of permanent OS thread stacks & allocator arenas (#398).
     let runtime = Arc::new(
         tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(4)
+            .worker_threads(2)
+            .max_blocking_threads(4)
+            .thread_keep_alive(Duration::from_secs(15))
             .enable_all()
             .thread_name("zeflux-tokio")
             .build()?,

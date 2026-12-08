@@ -24,7 +24,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::DecoderOptions;
 use symphonia::core::errors::Error as SymphoniaError;
@@ -352,11 +352,13 @@ impl AudioDecoderController {
             cmd.start_sec = 0.0;
             cmd.hint_duration_sec = None;
             cmd.seq = next_seq;
+            // Reset status synchronously under `command` lock so a finishing decoder for the
+            // previous track can NEVER race and overwrite `Buffering` with stale `Ended`/`Error`.
+            self.status.reset_status(PlaybackState::Buffering, 0.0);
             cvar.notify_all();
         }
         self.kill_active_child_now();
         let _ = self.audio_state.advance_playback_epoch(0.0);
-        self.status.reset_status(PlaybackState::Buffering, 0.0);
     }
 
     /// Start decoding a new source from `start_sec`.
@@ -367,10 +369,6 @@ impl AudioDecoderController {
         hint_duration_sec: Option<f64>,
     ) {
         let speed = self.audio_state.playback_speed();
-        self.status.reset_status(
-            PlaybackState::Buffering,
-            hint_duration_sec.unwrap_or(0.0).max(0.0),
-        );
         {
             let (lock, cvar) = &*self.command;
             let mut cmd = lock.lock();
@@ -380,6 +378,10 @@ impl AudioDecoderController {
             cmd.speed = speed;
             cmd.hint_duration_sec = hint_duration_sec;
             cmd.seq = next_seq;
+            self.status.reset_status(
+                PlaybackState::Buffering,
+                hint_duration_sec.unwrap_or(0.0).max(0.0),
+            );
             cvar.notify_all();
         }
         self.kill_active_child_now();
@@ -466,17 +468,22 @@ impl AudioDecoderController {
             cmd.start_sec = 0.0;
             cmd.hint_duration_sec = None;
             cmd.seq = next_seq;
+            self.status.reset_status(PlaybackState::Stopped, 0.0);
             cvar.notify_all();
         }
         self.kill_active_child_now();
         let _ = self.audio_state.advance_playback_epoch(0.0);
-        self.status.reset_status(PlaybackState::Stopped, 0.0);
     }
 
     pub fn set_playing(&self, playing: bool) {
         self.audio_state
             .is_playing
             .store(playing, Ordering::Release);
+        {
+            let (lock, cvar) = &*self.command;
+            let _guard = lock.lock();
+            cvar.notify_all();
+        }
         if self.status.apply_playing_toggle(playing) {
             self.seek(0.0);
         }
@@ -536,6 +543,7 @@ fn run_decoder_loop(
                     &mut pcm_prod,
                     &audio_state,
                     &status,
+                    &command,
                     &command_seq,
                     handled_seq,
                     &stop_flag,
@@ -558,6 +566,7 @@ fn run_decoder_loop(
                                 &mut pcm_prod,
                                 &audio_state,
                                 &status,
+                                &command,
                                 &command_seq,
                                 handled_seq,
                                 &active_child,
@@ -581,6 +590,7 @@ fn run_decoder_loop(
                         &mut pcm_prod,
                         &audio_state,
                         &status,
+                        &command,
                         &command_seq,
                         handled_seq,
                         &active_child,
@@ -599,6 +609,7 @@ fn run_decoder_loop(
                 &mut pcm_prod,
                 &audio_state,
                 &status,
+                &command,
                 &command_seq,
                 handled_seq,
                 &active_child,
@@ -613,18 +624,26 @@ fn run_decoder_loop(
 
         match result {
             Ok(true) => {
-                // Drain remaining buffered PCM smoothly before marking Ended
+                // Drain remaining buffered PCM smoothly before marking Ended (Condvar-backed for instant interrupt)
                 while pcm_prod.occupied_len() > 0 {
                     if stop_flag.load(Ordering::Acquire)
                         || command_seq.load(Ordering::Acquire) != handled_seq
                     {
                         break;
                     }
-                    thread::sleep(Duration::from_millis(12));
+                    let wait_ms = if audio_state.is_playing.load(Ordering::Relaxed) {
+                        16
+                    } else {
+                        250
+                    };
+                    let (lock, cvar) = &*command;
+                    let mut guard = lock.lock();
+                    if !stop_flag.load(Ordering::Acquire) && guard.seq == handled_seq {
+                        cvar.wait_for(&mut guard, Duration::from_millis(wait_ms));
+                    }
                 }
-                if !stop_flag.load(Ordering::Acquire)
-                    && command_seq.load(Ordering::Acquire) == handled_seq
-                {
+                let guard = command.0.lock();
+                if !stop_flag.load(Ordering::Acquire) && guard.seq == handled_seq {
                     audio_state.is_playing.store(false, Ordering::Release);
                     status.set_state(PlaybackState::Ended);
                 }
@@ -633,19 +652,26 @@ fn run_decoder_loop(
                 // Interrupted cleanly by seek or track change
             }
             Err(err) => {
-                warn!(error = %err, "audio decode failed");
-                audio_state.is_playing.store(false, Ordering::Release);
-                status.set_error(err);
+                let guard = command.0.lock();
+                if !stop_flag.load(Ordering::Acquire) && guard.seq == handled_seq {
+                    warn!(error = %err, "audio decode failed");
+                    audio_state.is_playing.store(false, Ordering::Release);
+                    status.set_error(err);
+                }
             }
         }
     }
 }
 
-/// Push epoch-tagged 48 kHz stereo frames into the lock-free SPSC ringbuffer with responsive backpressure.
-/// Returns `false` if interrupted by a newer command or shutdown.
+/// Push epoch-tagged native-rate stereo frames into the lock-free SPSC ringbuffer with low-CPU Condvar backpressure.
+///
+/// - When actively playing and full: sleeps 12 ms (~45 wakeups/s vs 333/s) with instant Condvar interrupt on seek/stop.
+/// - When paused and full: sleeps 250 ms (~0.0% CPU vs 333 wakeups/s) with <0.05 ms wakeup on `set_playing(true)`.
 fn push_frames_with_backpressure(
     pcm_prod: &mut HeapProd<TaggedStereoFrame>,
     mut slice: &[TaggedStereoFrame],
+    audio_state: &AudioSharedState,
+    command: &(Mutex<DecodeCommand>, Condvar),
     command_seq: &AtomicU64,
     expected_seq: u64,
     stop_flag: &AtomicBool,
@@ -658,7 +684,17 @@ fn push_frames_with_backpressure(
         let pushed = pcm_prod.push_slice(slice);
         slice = &slice[pushed..];
         if !slice.is_empty() {
-            thread::sleep(Duration::from_millis(3));
+            let wait_ms = if audio_state.is_playing.load(Ordering::Relaxed) {
+                12
+            } else {
+                250
+            };
+            let (lock, cvar) = command;
+            let mut guard = lock.lock();
+            if stop_flag.load(Ordering::Acquire) || guard.seq != expected_seq {
+                return false;
+            }
+            cvar.wait_for(&mut guard, Duration::from_millis(wait_ms));
         }
     }
     true
@@ -672,6 +708,7 @@ fn decode_local_symphonia(
     pcm_prod: &mut HeapProd<TaggedStereoFrame>,
     audio_state: &AudioSharedState,
     status: &AtomicDecoderStatus,
+    command: &(Mutex<DecodeCommand>, Condvar),
     command_seq: &AtomicU64,
     expected_seq: u64,
     stop_flag: &AtomicBool,
@@ -728,12 +765,6 @@ fn decode_local_symphonia(
         decoder.reset();
     }
 
-    status.set_state(if audio_state.is_playing.load(Ordering::Relaxed) {
-        PlaybackState::Playing
-    } else {
-        PlaybackState::Paused
-    });
-
     info!(
         path = %path.display(),
         source_sample_rate = source_sr,
@@ -749,6 +780,8 @@ fn decode_local_symphonia(
     let mut prev_l = 0.0f32;
     let mut prev_r = 0.0f32;
     let mut has_prev = false;
+    let mut marked_playing = false;
+    let mut total_decoded_frames = 0u64;
 
     loop {
         if stop_flag.load(Ordering::Acquire) || command_seq.load(Ordering::Acquire) != expected_seq
@@ -758,7 +791,13 @@ fn decode_local_symphonia(
 
         let packet = match format.next_packet() {
             Ok(p) => p,
-            Err(SymphoniaError::IoError(_)) => return Ok(true),
+            Err(SymphoniaError::IoError(_)) => {
+                return if total_decoded_frames > 0 {
+                    Ok(true)
+                } else {
+                    Err("symphonia reached EOF with 0 decoded audio frames".to_string())
+                };
+            }
             Err(SymphoniaError::ResetRequired) => {
                 decoder.reset();
                 continue;
@@ -852,14 +891,30 @@ fn decode_local_symphonia(
             frac_pos -= frames as f64;
         }
 
-        if !push_frames_with_backpressure(
-            pcm_prod,
-            &frame_out,
-            command_seq,
-            expected_seq,
-            stop_flag,
-        ) {
-            return Ok(false);
+        if !frame_out.is_empty() {
+            total_decoded_frames = total_decoded_frames.saturating_add(frame_out.len() as u64);
+            if !marked_playing {
+                marked_playing = true;
+                let guard = command.0.lock();
+                if !stop_flag.load(Ordering::Acquire) && guard.seq == expected_seq {
+                    status.set_state(if audio_state.is_playing.load(Ordering::Relaxed) {
+                        PlaybackState::Playing
+                    } else {
+                        PlaybackState::Paused
+                    });
+                }
+            }
+            if !push_frames_with_backpressure(
+                pcm_prod,
+                &frame_out,
+                audio_state,
+                command,
+                command_seq,
+                expected_seq,
+                stop_flag,
+            ) {
+                return Ok(false);
+            }
         }
     }
 }
@@ -917,6 +972,9 @@ pub(crate) fn build_audio_ffmpeg_args(
         "-nostdin".to_string(),
         "-loglevel".to_string(),
         "error".to_string(),
+        // Stereo audio decode needs only 1 thread (avoids spawning N_cores decoder pools inside ffmpeg)
+        "-threads".to_string(),
+        "1".to_string(),
     ];
 
     if is_remote_http_source(source) {
@@ -971,6 +1029,98 @@ pub(crate) fn build_audio_ffmpeg_args(
     args
 }
 
+/// Maximum stderr bytes retained from audio `ffmpeg` to prevent unbounded growth while
+/// still draining the entire pipe so `ffmpeg` can never deadlock on a full stderr pipe.
+const MAX_AUDIO_STDERR_BYTES: usize = 4096;
+
+/// Drain `ffmpeg` stderr completely until EOF, retaining at most `max_bytes` of the trailing error text.
+fn read_bounded_stderr<R: Read>(reader: &mut R, max_bytes: usize) -> String {
+    let mut kept = Vec::new();
+    let mut chunk = [0u8; 512];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                let slice = &chunk[..n];
+                if max_bytes == 0 {
+                    continue;
+                }
+                if kept.len() + slice.len() <= max_bytes {
+                    kept.extend_from_slice(slice);
+                } else if slice.len() >= max_bytes {
+                    kept.clear();
+                    kept.extend_from_slice(&slice[slice.len() - max_bytes..]);
+                } else {
+                    let drop_len = (kept.len() + slice.len()) - max_bytes;
+                    kept.drain(..drop_len);
+                    kept.extend_from_slice(slice);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    String::from_utf8_lossy(&kept).into_owned()
+}
+
+fn summarize_ffmpeg_stderr(raw: &str) -> String {
+    let lines: Vec<&str> = raw
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if lines.is_empty() {
+        return "no error details".to_string();
+    }
+    let joined = lines.join(" | ");
+    if joined.len() <= 240 {
+        joined
+    } else {
+        let mut end = 240;
+        while end > 0 && !joined.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}…", &joined[..end])
+    }
+}
+
+/// Validate an uninterrupted `ffmpeg` audio decode completion.
+///
+/// Guarantees that a non-zero exit code (e.g. HTTP 403 Forbidden, network drop, corrupt container)
+/// or a zero-frame stream NEVER reports `Ok(true)` (`PlaybackState::Ended`).
+fn evaluate_ffmpeg_decode_outcome(
+    exit_status: Option<std::process::ExitStatus>,
+    total_decoded_frames: u64,
+    marked_playing: bool,
+    hint_duration_sec: Option<f64>,
+    stderr_raw: &str,
+) -> Result<bool, String> {
+    let summary = summarize_ffmpeg_stderr(stderr_raw);
+    match exit_status {
+        Some(status) if !status.success() => {
+            let exit_desc = status
+                .code()
+                .map(|c| format!("exit {c}"))
+                .unwrap_or_else(|| "terminated by signal".to_string());
+            if hint_duration_sec.is_some_and(|d| d > 8.0) && total_decoded_frames > 0 {
+                return Err(format!(
+                    "Audio stream interrupted mid-playback ({exit_desc}): {summary}"
+                ));
+            }
+            Err(format!(
+                "Audio stream decode failed ({exit_desc}): {summary}"
+            ))
+        }
+        None => Err(format!(
+            "Audio stream decode failed (missing exit status): {summary}"
+        )),
+        Some(_) if !marked_playing || total_decoded_frames == 0 => Err(format!(
+            "Audio stream decode failed (exit 0, 0 decoded frames): {summary}"
+        )),
+        Some(_) => Ok(true),
+    }
+}
+
 fn spawn_audio_ffmpeg(
     source: &str,
     start_sec: f64,
@@ -983,7 +1133,7 @@ fn spawn_audio_ffmpeg(
     cmd.args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
 }
 
@@ -997,6 +1147,7 @@ fn decode_via_ffmpeg(
     pcm_prod: &mut HeapProd<TaggedStereoFrame>,
     audio_state: &AudioSharedState,
     status: &AtomicDecoderStatus,
+    command: &(Mutex<DecodeCommand>, Condvar),
     command_seq: &AtomicU64,
     expected_seq: u64,
     active_child: &Mutex<Option<Child>>,
@@ -1021,29 +1172,89 @@ fn decode_via_ffmpeg(
             return Err("ffmpeg audio stdout pipe unavailable".to_string());
         }
     };
+    let stderr_pipe = child.stderr.take();
     if let Some(mut stale) = active_child.lock().replace(child) {
         let _ = stale.kill();
         let _ = stale.wait();
     }
 
-    // RAII guard ensures active_child is deterministically killed & reaped on ANY exit path
+    let stderr_handle = stderr_pipe.and_then(|mut pipe| {
+        thread::Builder::new()
+            .name("zeflux-audio-err".into())
+            .spawn(move || read_bounded_stderr(&mut pipe, MAX_AUDIO_STDERR_BYTES))
+            .ok()
+    });
+
+    // RAII guard ensures active_child is deterministically killed & reaped AND the bounded
+    // stderr reader thread is joined on ANY exit path (normal EOF, interruption, or error).
     struct SharedChildReaper<'a> {
         slot: &'a Mutex<Option<Child>>,
-        clean_eof: bool,
+        stderr_handle: Option<JoinHandle<String>>,
+    }
+    impl SharedChildReaper<'_> {
+        fn wait_for_exit(
+            mut self,
+            kill_first: bool,
+            stop_flag: &AtomicBool,
+            command_seq: &AtomicU64,
+            expected_seq: u64,
+        ) -> (Option<std::process::ExitStatus>, bool, String) {
+            let mut interrupted_during_wait = false;
+            let exit_status = if let Some(mut c) = self.slot.lock().take() {
+                if kill_first {
+                    let _ = c.kill();
+                    c.wait().ok()
+                } else {
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    loop {
+                        match c.try_wait() {
+                            Ok(Some(st)) => break Some(st),
+                            Ok(None) => {
+                                if stop_flag.load(Ordering::Acquire)
+                                    || command_seq.load(Ordering::Acquire) != expected_seq
+                                {
+                                    interrupted_during_wait = true;
+                                    let _ = c.kill();
+                                    break c.wait().ok();
+                                }
+                                if Instant::now() >= deadline {
+                                    let _ = c.kill();
+                                    break c.wait().ok();
+                                }
+                                thread::sleep(Duration::from_millis(2));
+                            }
+                            Err(_) => {
+                                let _ = c.kill();
+                                break c.wait().ok();
+                            }
+                        }
+                    }
+                }
+            } else {
+                None
+            };
+            let stderr_text = self
+                .stderr_handle
+                .take()
+                .and_then(|h| h.join().ok())
+                .unwrap_or_default();
+            (exit_status, interrupted_during_wait, stderr_text)
+        }
     }
     impl Drop for SharedChildReaper<'_> {
         fn drop(&mut self) {
             if let Some(mut c) = self.slot.lock().take() {
-                if !self.clean_eof {
-                    let _ = c.kill();
-                }
+                let _ = c.kill();
                 let _ = c.wait();
+            }
+            if let Some(h) = self.stderr_handle.take() {
+                let _ = h.join();
             }
         }
     }
-    let mut child_guard = SharedChildReaper {
+    let child_guard = SharedChildReaper {
         slot: active_child,
-        clean_eof: false,
+        stderr_handle,
     };
 
     info!(
@@ -1058,6 +1269,7 @@ fn decode_via_ffmpeg(
     let mut leftover_len = 0usize;
     let mut frames_chunk = Vec::with_capacity(1025);
     let mut marked_playing = false;
+    let mut total_decoded_frames = 0u64;
 
     let completed = loop {
         if stop_flag.load(Ordering::Acquire) || command_seq.load(Ordering::Acquire) != expected_seq
@@ -1073,15 +1285,6 @@ fn decode_via_ffmpeg(
                 return Err(format!("ffmpeg pipe read error: {e}"));
             }
         };
-
-        if !marked_playing {
-            marked_playing = true;
-            status.set_state(if audio_state.is_playing.load(Ordering::Relaxed) {
-                PlaybackState::Playing
-            } else {
-                PlaybackState::Paused
-            });
-        }
 
         frames_chunk.clear();
         let mut offset = 0usize;
@@ -1131,23 +1334,59 @@ fn decode_via_ffmpeg(
             leftover[..leftover_len].copy_from_slice(&byte_buf[offset..n]);
         }
 
-        if !frames_chunk.is_empty()
-            && !push_frames_with_backpressure(
+        if !frames_chunk.is_empty() {
+            total_decoded_frames = total_decoded_frames.saturating_add(frames_chunk.len() as u64);
+            if !marked_playing {
+                marked_playing = true;
+                let guard = command.0.lock();
+                if !stop_flag.load(Ordering::Acquire) && guard.seq == expected_seq {
+                    status.set_state(if audio_state.is_playing.load(Ordering::Relaxed) {
+                        PlaybackState::Playing
+                    } else {
+                        PlaybackState::Paused
+                    });
+                }
+            }
+            if !push_frames_with_backpressure(
                 pcm_prod,
                 &frames_chunk,
+                audio_state,
+                command,
                 command_seq,
                 expected_seq,
                 stop_flag,
-            )
-        {
-            break false;
+            ) {
+                break false;
+            }
         }
     };
 
-    child_guard.clean_eof = completed;
     drop(stdout);
-    drop(child_guard);
-    Ok(completed)
+
+    let interrupted = !completed
+        || stop_flag.load(Ordering::Acquire)
+        || command_seq.load(Ordering::Acquire) != expected_seq;
+    if interrupted {
+        let _ = child_guard.wait_for_exit(true, stop_flag, command_seq, expected_seq);
+        return Ok(false);
+    }
+
+    let (exit_status, interrupted_during_wait, stderr_text) =
+        child_guard.wait_for_exit(false, stop_flag, command_seq, expected_seq);
+    if interrupted_during_wait
+        || stop_flag.load(Ordering::Acquire)
+        || command_seq.load(Ordering::Acquire) != expected_seq
+    {
+        return Ok(false);
+    }
+
+    evaluate_ffmpeg_decode_outcome(
+        exit_status,
+        total_decoded_frames,
+        marked_playing,
+        hint_duration_sec,
+        &stderr_text,
+    )
 }
 
 #[cfg(test)]
@@ -1251,5 +1490,161 @@ mod tests {
 
         st.reset_status(PlaybackState::Stopped, 0.0);
         assert_eq!(st.snapshot(), (PlaybackState::Stopped, 0.0, None));
+    }
+
+    #[cfg(unix)]
+    fn exit_status_with_code(code: i32) -> std::process::ExitStatus {
+        use std::os::unix::process::ExitStatusExt;
+        std::process::ExitStatus::from_raw((code & 0xff) << 8)
+    }
+
+    #[cfg(windows)]
+    fn exit_status_with_code(code: i32) -> std::process::ExitStatus {
+        use std::os::windows::process::ExitStatusExt;
+        std::process::ExitStatus::from_raw(code as u32)
+    }
+
+    #[test]
+    fn bounded_stderr_and_ffmpeg_exit_evaluation_never_mask_errors_as_ended() {
+        // Bounded stderr drains oversized streams completely while capping retained bytes
+        let oversized = format!("{}HTTP error 403 Forbidden\n", "x".repeat(12_000));
+        let mut cursor = std::io::Cursor::new(oversized.as_bytes());
+        let captured = read_bounded_stderr(&mut cursor, MAX_AUDIO_STDERR_BYTES);
+        assert_eq!(captured.len(), MAX_AUDIO_STDERR_BYTES);
+        assert!(captured.ends_with("HTTP error 403 Forbidden\n"));
+
+        // 1. Non-zero exit with 0 decoded frames (e.g. HTTP 403 Forbidden) -> Err (NEVER Ok(true)!)
+        let err_403 = evaluate_ffmpeg_decode_outcome(
+            Some(exit_status_with_code(1)),
+            0,
+            false,
+            Some(210.0),
+            "[https @ 0x1] HTTP error 403 Forbidden\n",
+        )
+        .expect_err("non-zero ffmpeg exit with 0 frames must error");
+        assert!(err_403.contains("exit 1"), "unexpected error: {err_403}");
+        assert!(
+            err_403.contains("403 Forbidden"),
+            "stderr summary missing: {err_403}"
+        );
+
+        // 2. Non-zero exit mid-stream after init segment -> Err (NEVER Ended!)
+        let err_mid = evaluate_ffmpeg_decode_outcome(
+            Some(exit_status_with_code(1)),
+            48_000,
+            true,
+            Some(180.0),
+            "Server returned 403 Forbidden",
+        )
+        .expect_err("non-zero mid-stream ffmpeg drop must error");
+        assert!(
+            err_mid.contains("interrupted mid-playback"),
+            "unexpected mid-stream error: {err_mid}"
+        );
+
+        // 3. Exit 0 with 0 decoded frames -> Err (NEVER Ended!)
+        let err_empty = evaluate_ffmpeg_decode_outcome(
+            Some(exit_status_with_code(0)),
+            0,
+            false,
+            Some(120.0),
+            "",
+        )
+        .expect_err("0 decoded frames must error");
+        assert!(
+            err_empty.contains("0 decoded frames"),
+            "unexpected zero-frame error: {err_empty}"
+        );
+
+        // 4. Missing exit status -> Err
+        assert!(evaluate_ffmpeg_decode_outcome(None, 48_000, true, Some(30.0), "").is_err());
+
+        // 5. Clean exit 0 with decoded frames -> Ok(true)
+        assert_eq!(
+            evaluate_ffmpeg_decode_outcome(
+                Some(exit_status_with_code(0)),
+                96_000,
+                true,
+                Some(2.0),
+                "",
+            ),
+            Ok(true)
+        );
+    }
+
+    #[test]
+    fn failing_ffmpeg_sets_error_never_ended_and_prepare_switch_clears_state() {
+        use ringbuf::traits::Split;
+        use ringbuf::HeapRb;
+
+        let ffmpeg = resolve_ffmpeg_bin();
+        let has_ffmpeg = Command::new(&ffmpeg)
+            .arg("-version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok();
+
+        let audio_state = Arc::new(AudioSharedState::new(true));
+        let (pcm_prod, _pcm_cons) = HeapRb::<TaggedStereoFrame>::new(4096).split();
+        let controller = AudioDecoderController::spawn(pcm_prod, Arc::clone(&audio_state));
+
+        if has_ffmpeg {
+            let missing_path = std::env::temp_dir().join(format!(
+                "zeflux_missing_audio_{}.opus",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_file(&missing_path);
+
+            // RemoteUrl routes directly through `decode_via_ffmpeg` so ffmpeg exits non-zero with 0 stdout bytes
+            controller.load_and_play(
+                AudioSource::RemoteUrl(missing_path.to_string_lossy().into_owned()),
+                0.0,
+                Some(180.0),
+            );
+
+            let deadline = Instant::now() + Duration::from_secs(4);
+            let mut final_status = controller.status();
+            while Instant::now() < deadline && final_status.0 == PlaybackState::Buffering {
+                thread::sleep(Duration::from_millis(15));
+                final_status = controller.status();
+            }
+
+            assert_eq!(
+                final_status.0,
+                PlaybackState::Error,
+                "failing ffmpeg must transition to PlaybackState::Error, NEVER Ended (got {final_status:?})"
+            );
+            assert!(
+                !controller.is_finished(),
+                "failing ffmpeg must never report is_finished() == true"
+            );
+            assert!(
+                final_status
+                    .2
+                    .as_deref()
+                    .is_some_and(|msg| !msg.is_empty()),
+                "error message should capture ffmpeg failure details: {final_status:?}"
+            );
+
+            // `prepare_switch()` synchronously clears Error -> Buffering and wipes error text
+            controller.prepare_switch();
+            let cleared = controller.status();
+            assert_eq!(cleared.0, PlaybackState::Buffering);
+            assert_eq!(cleared.1, 0.0);
+            assert!(cleared.2.is_none());
+            assert!(!controller.is_finished());
+        }
+
+        // `prepare_switch()` also synchronously clears stale Ended so next track never auto-skips
+        controller.status.set_state(PlaybackState::Ended);
+        assert!(controller.is_finished());
+        controller.prepare_switch();
+        let after_ended = controller.status();
+        assert_eq!(after_ended.0, PlaybackState::Buffering);
+        assert!(after_ended.2.is_none());
+        assert!(!controller.is_finished());
+
+        controller.shutdown();
     }
 }

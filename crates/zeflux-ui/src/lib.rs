@@ -8,6 +8,7 @@ pub mod i18n;
 pub mod icons;
 pub mod image_cache;
 pub mod inspector;
+pub mod loading;
 pub mod macos_window;
 pub mod marquee;
 pub mod motion;
@@ -133,6 +134,8 @@ impl Render for ZefluxAppShell {
             .on_action(cx.listener(|shell, _: &DismissModal, window, cx| {
                 if shell.context_menu.is_some() {
                     shell.close_context_menu(cx);
+                } else if shell.active_sort_popover.is_some() {
+                    shell.close_sort_popover(cx);
                 } else if shell.video_hud_menu.is_some() {
                     shell.video_hud_menu = None;
                     cx.notify();
@@ -298,6 +301,22 @@ impl Render for ZefluxAppShell {
             // Compose 52px Custom App Bar + Body (Spring Rail | Main Workspace + Capsule | Spring Inspector)
             root = root
                 .child(app_bar::render_app_bar(self, &palette, cx))
+                .when(self.is_top_progress_active(), |r| {
+                    r.child(
+                        div()
+                            .absolute()
+                            .top(px(51.0))
+                            .left_0()
+                            .right_0()
+                            .h(px(2.0))
+                            .child(loading::render_top_progress_bar(
+                                self.loading_anim_phase,
+                                self.is_reduced_motion(),
+                                &palette,
+                                self.atmosphere_t,
+                            )),
+                    )
+                })
                 .child(
                     div()
                         .flex_1()
@@ -392,29 +411,22 @@ impl Render for ZefluxAppShell {
                 );
         }
 
-        // Subtle animated status notice pill
-        if let Some((ref notice, ts)) = self.status_notice {
-            let t = (ts.elapsed().as_secs_f32() / 0.18).clamp(0.0, 1.0);
-            let ease = motion::ease_out_cubic(t);
-            root = root.child(
-                div()
-                    .absolute()
-                    .top(px(64.0 + 8.0 * (1.0 - ease)))
-                    .right(px(20.0))
-                    .opacity(ease)
-                    .px(px(14.0))
-                    .py(px(6.0))
-                    .rounded_full()
-                    .bg(palette.cta_fill)
-                    .text_color(palette.cta_text)
-                    .text_size(px(12.0))
-                    .child(notice.clone()),
-            );
+        // Refined Frosted Glass Status Toast (brief completion confirmations & real errors only, #414)
+        if let Some(ref notice) = self.status_notice {
+            root = root.child(loading::render_status_toast(
+                notice,
+                &palette,
+                self.atmosphere_t,
+                self.glass_t,
+            ));
         }
 
         // Spring-Animated Modals & Popovers
         if self.account_popover_open {
             root = root.child(account_ui::render_account_popover(self, &palette, cx));
+        }
+        if let Some(sort_pop) = views::render_sort_popover(self, &palette, window, cx) {
+            root = root.child(sort_pop);
         }
         if self.command_palette_open {
             root = root.child(command_palette::render_command_palette(

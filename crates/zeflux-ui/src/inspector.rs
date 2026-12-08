@@ -1,4 +1,7 @@
 use crate::icons::{render_icon, IconKind};
+use crate::loading::{
+    render_comments_skeleton, render_liquid_arc_spinner, render_track_list_skeleton,
+};
 use crate::state::{
     format_queue_subtitle, format_views, ContextMenuOrigin, InspectorTab, ZefluxAppShell,
 };
@@ -842,11 +845,15 @@ fn render_info_tab(
                             .child(s.description_label.to_uppercase()),
                     )
                     .child(if is_loading_details && desc_text.is_empty() {
-                        div()
-                            .text_size(px(11.5))
-                            .text_color(palette.text_muted)
-                            .child(s.loading_details)
-                            .into_any_element()
+                        render_comments_skeleton(
+                            0,
+                            true,
+                            shell.loading_anim_phase,
+                            shell.is_reduced_motion(),
+                            palette,
+                            shell.atmosphere_t,
+                        )
+                        .into_any_element()
                     } else if desc_text.trim().is_empty() {
                         div()
                             .text_size(px(11.5))
@@ -1205,29 +1212,69 @@ fn render_info_tab(
                                         .size_full(),
                                     ),
                                 )
-                                .child(
+                                .child(if comment_text_empty {
                                     div()
                                         .flex_1()
                                         .min_w_0()
-                                        .text_size(px(11.5))
-                                        .line_height(px(16.0))
-                                        .text_color(if comment_text_empty {
-                                            palette.text_muted
-                                        } else {
-                                            palette.text_primary
+                                        .overflow_hidden()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .when(comment_active, |input| {
+                                            input.child(
+                                                div()
+                                                    .w(px(1.5))
+                                                    .h(px(13.0))
+                                                    .mr(px(1.5))
+                                                    .flex_none()
+                                                    .bg(palette.text_primary)
+                                                    .opacity(caret_alpha),
+                                            )
                                         })
-                                        .child(comment_input_display),
-                                )
-                                .when(comment_active, |input| {
-                                    input.child(
-                                        div()
-                                            .w(px(1.5))
-                                            .h(px(13.0))
-                                            .ml(px(1.0))
-                                            .flex_none()
-                                            .bg(palette.text_primary)
-                                            .opacity(caret_alpha),
-                                    )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .text_size(px(11.5))
+                                                .line_height(px(16.0))
+                                                .text_color(palette.text_muted)
+                                                .child(comment_input_display),
+                                        )
+                                        .into_any_element()
+                                } else {
+                                    let comment_overflow_tail =
+                                        comment_input_display.chars().count() > 26;
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .when(comment_overflow_tail, |r| r.justify_end())
+                                        .child(
+                                            div()
+                                                .flex_none()
+                                                .whitespace_nowrap()
+                                                .text_size(px(11.5))
+                                                .line_height(px(16.0))
+                                                .text_color(palette.text_primary)
+                                                .child(comment_input_display),
+                                        )
+                                        .when(comment_active, |input| {
+                                            input.child(
+                                                div()
+                                                    .w(px(1.5))
+                                                    .h(px(13.0))
+                                                    .ml(px(1.0))
+                                                    .flex_none()
+                                                    .bg(palette.text_primary)
+                                                    .opacity(caret_alpha),
+                                            )
+                                        })
+                                        .into_any_element()
                                 }),
                         )
                         .child(
@@ -1309,13 +1356,14 @@ fn render_info_tab(
                 // Comments Loading / Error / Empty / List
                 .when(youtube_id.is_some(), |col| {
                     if shell.comments_loading && comments.is_empty() {
-                        col.child(
-                            div()
-                                .py(px(12.0))
-                                .text_size(px(11.5))
-                                .text_color(palette.text_muted)
-                                .child(s.loading_comments),
-                        )
+                        col.child(render_comments_skeleton(
+                            4,
+                            false,
+                            shell.loading_anim_phase,
+                            shell.is_reduced_motion(),
+                            palette,
+                            shell.atmosphere_t,
+                        ))
                     } else if let Some(ref cerr) = shell.comments_error {
                         col.child(
                             div()
@@ -1356,7 +1404,9 @@ fn render_info_tab(
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(palette.text_secondary)
                                             .flex()
+                                            .flex_row()
                                             .items_center()
+                                            .gap(px(6.0))
                                             .when(!loading_more, |b| {
                                                 b.cursor_pointer()
                                                     .hover(|st| {
@@ -1367,11 +1417,16 @@ fn render_info_tab(
                                                         shell.load_more_comments(cx);
                                                     }))
                                             })
-                                            .child(if loading_more {
-                                                s.loading_more
-                                            } else {
-                                                s.load_more
-                                            }),
+                                            .when(loading_more, |b| {
+                                                b.child(render_liquid_arc_spinner(
+                                                    12.0,
+                                                    1.5,
+                                                    palette.text_secondary,
+                                                    shell.loading_anim_phase,
+                                                    shell.is_reduced_motion(),
+                                                ))
+                                            })
+                                            .child(s.load_more),
                                     ),
                             )
                         })
@@ -2370,13 +2425,15 @@ fn render_queue_tab(
                         .child(s.autoplay_paused_hint)
                         .into_any_element()
                 } else if shell.autoplay_loading && shell.autoplay_suggestions.is_empty() {
-                    div()
-                        .px(px(10.0))
-                        .py(px(10.0))
-                        .text_size(px(11.0))
-                        .text_color(palette.text_muted)
-                        .child(s.autoplay_loading)
-                        .into_any_element()
+                    render_track_list_skeleton(
+                        4,
+                        true,
+                        shell.loading_anim_phase,
+                        shell.is_reduced_motion(),
+                        palette,
+                        shell.atmosphere_t,
+                    )
+                    .into_any_element()
                 } else if shell.autoplay_suggestions.is_empty() {
                     div()
                         .px(px(10.0))
@@ -2552,7 +2609,9 @@ fn render_queue_tab(
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(palette.text_secondary)
                                             .flex()
+                                            .flex_row()
                                             .items_center()
+                                            .gap(px(6.0))
                                             .when(!loading_more, |b| {
                                                 b.cursor_pointer()
                                                     .hover(|st| {
@@ -2563,11 +2622,16 @@ fn render_queue_tab(
                                                         shell.load_more_autoplay_suggestions(cx);
                                                     }))
                                             })
-                                            .child(if loading_more {
-                                                s.loading_more
-                                            } else {
-                                                s.load_more
-                                            }),
+                                            .when(loading_more, |b| {
+                                                b.child(render_liquid_arc_spinner(
+                                                    11.5,
+                                                    1.5,
+                                                    palette.text_secondary,
+                                                    shell.loading_anim_phase,
+                                                    shell.is_reduced_motion(),
+                                                ))
+                                            })
+                                            .child(s.load_more),
                                     ),
                             )
                         })
@@ -3414,6 +3478,7 @@ fn render_eq_tab(
                                     .track_focus(&shell.inline_input_focus)
                                     .flex_1()
                                     .min_w_0()
+                                    .overflow_hidden()
                                     .h(px(30.0))
                                     .px(px(10.0))
                                     .rounded_full()
@@ -3451,28 +3516,64 @@ fn render_eq_tab(
                                             .size_full(),
                                         ),
                                     )
-                                    .child(
+                                    .child(if shell.eq_preset_name_input.is_empty() {
                                         div()
-                                            .text_size(px(11.5))
-                                            .text_color(if shell.eq_preset_name_input.is_empty() {
-                                                palette.text_muted
-                                            } else {
-                                                palette.text_primary
-                                            })
-                                            .child(if shell.eq_preset_name_input.is_empty() {
-                                                "Preset name…".to_string()
-                                            } else {
-                                                shell.eq_preset_name_input.clone()
-                                            }),
-                                    )
-                                    .child(
+                                            .flex_1()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .w(px(1.5))
+                                                    .h(px(12.0))
+                                                    .mr(px(1.5))
+                                                    .flex_none()
+                                                    .bg(palette.text_primary)
+                                                    .opacity(caret_alpha),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .overflow_hidden()
+                                                    .whitespace_nowrap()
+                                                    .text_size(px(11.5))
+                                                    .text_color(palette.text_muted)
+                                                    .child("Preset name…"),
+                                            )
+                                            .into_any_element()
+                                    } else {
+                                        let eq_overflow_tail =
+                                            shell.eq_preset_name_input.chars().count() > 20;
                                         div()
-                                            .w(px(1.5))
-                                            .h(px(12.0))
-                                            .ml(px(1.0))
-                                            .bg(palette.text_primary)
-                                            .opacity(caret_alpha),
-                                    ),
+                                            .flex_1()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .when(eq_overflow_tail, |r| r.justify_end())
+                                            .child(
+                                                div()
+                                                    .flex_none()
+                                                    .whitespace_nowrap()
+                                                    .text_size(px(11.5))
+                                                    .text_color(palette.text_primary)
+                                                    .child(shell.eq_preset_name_input.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w(px(1.5))
+                                                    .h(px(12.0))
+                                                    .ml(px(1.0))
+                                                    .flex_none()
+                                                    .bg(palette.text_primary)
+                                                    .opacity(caret_alpha),
+                                            )
+                                            .into_any_element()
+                                    }),
                             )
                             .child(
                                 div()

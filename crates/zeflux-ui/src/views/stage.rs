@@ -1,4 +1,5 @@
 use crate::icons::{render_icon, IconKind};
+use crate::loading::{render_liquid_arc_spinner, render_stage_loading_backdrop};
 use crate::marquee::{render_marquee, MarqueeConfig};
 use crate::motion::ease_out_cubic;
 use crate::state::{ActiveRoute, VideoHudMenu, VideoHudRippleKind, ZefluxAppShell};
@@ -11,6 +12,7 @@ use gpui::{
 };
 use std::cell::Cell;
 use std::rc::Rc;
+use std::sync::Arc;
 use zeflux_core::{
     model::format_duration, PlaybackMode, VideoQuality, VisualizerMode, ZefluxPalette,
 };
@@ -648,8 +650,11 @@ fn render_cinema_video_stage(
     let s = shell.strings();
     let pal = *palette;
     let video_img = shell.video_frame_slot.clone();
-    let has_live_frame = video_img.is_some();
     let thumb = shell.thumbnail_image(item.thumbnail_url.as_deref());
+    let is_buffering_or_resolving = shell.is_resolving_stream
+        || shell.snapshot.state == zeflux_media::PlaybackState::Buffering;
+    let loading_phase = shell.loading_anim_phase;
+    let reduced_motion = shell.is_reduced_motion();
     let aura_rgb = shell.aura_rgb_smooth;
     let atmo_t = shell.atmosphere_t;
     let beat_pulse = shell.metrics.beat_pulse;
@@ -704,7 +709,6 @@ fn render_cinema_video_stage(
         (kind, scale, alpha)
     });
 
-    let active_surface_img = video_img.or(thumb);
     let pad_x = if is_video_fs {
         0.0
     } else if fill_mode {
@@ -737,9 +741,9 @@ fn render_cinema_video_stage(
         0.0
     };
     let hover_prog = shell.scrubber_hover_progress;
-    let peaks = shell.cached_peaks.clone();
+    let peaks = shell.effective_peaks();
     let chapters = item.chapters.clone();
-    let sponsors = shell.sponsors.clone();
+    let sponsors = Arc::clone(&shell.sponsors);
     let metrics = shell.metrics;
     let volume = shell.snapshot.volume;
     let is_muted = volume <= 0.005;
@@ -813,13 +817,15 @@ fn render_cinema_video_stage(
                         shell.handle_video_surface_click(ev.click_count, window, cx);
                     }),
                 )
-                // 2a. Live Video Frame / Poster Surface (`Fit` uncropped 16:9 OR `Fill` edge-to-edge cover)
-                .child(if let Some(frame_img) = active_surface_img {
+                // 2a. Live Video Frame Surface (`Fit` uncropped 16:9 OR `Fill` edge-to-edge cover)
+                //     OR Softly Dimmed Thumbnail Backdrop + Centered 36px Liquid Arc Ring (#414)
+                .child(if let Some(frame_img) = video_img {
                     let img_sz = frame_img.size(0);
                     let iw = img_sz.width.0 as f32;
                     let ih = img_sz.height.0 as f32;
                     div()
                         .size_full()
+                        .relative()
                         .rounded(if is_os_or_video_fs {
                             px(0.0)
                         } else {
@@ -876,12 +882,39 @@ fn render_cinema_video_stage(
                             )
                             .size_full(),
                         )
+                        // Mid-stream buffering / quality-switch frosted Liquid Arc Ring overlay
+                        .when(is_buffering_or_resolving, |container| {
+                            container.child(
+                                div()
+                                    .absolute()
+                                    .inset_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(
+                                        div()
+                                            .w(px(62.0))
+                                            .h(px(62.0))
+                                            .rounded_full()
+                                            .bg(rgba(0x121116ad))
+                                            .border_1()
+                                            .border_color(rgba(0xffffff29))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(render_liquid_arc_spinner(
+                                                36.0,
+                                                2.6,
+                                                rgba(0xfdfcfcf2).into(),
+                                                loading_phase,
+                                                reduced_motion,
+                                            )),
+                                    ),
+                            )
+                        })
                         .into_any_element()
                 } else {
-                    div()
-                        .text_size(px(13.0))
-                        .text_color(palette.text_muted)
-                        .child(s.loading_video)
+                    render_stage_loading_backdrop(thumb, loading_phase, reduced_motion, palette)
                         .into_any_element()
                 })
                 // 2b. Brief Center Optical Action Ripple (`420ms` fade + scale `0.90 -> 1.08`)
@@ -1991,28 +2024,6 @@ fn render_cinema_video_stage(
                     )
                 }),
         )
-        // Subtle buffering badge while waiting for stream/frame 0
-        .when(!has_live_frame, |stage| {
-            stage.child(
-                div()
-                    .absolute()
-                    .top(px(58.0))
-                    .right(px(28.0))
-                    .px(px(12.0))
-                    .py(px(5.0))
-                    .rounded_full()
-                    .bg(palette.panel)
-                    .border_1()
-                    .border_color(palette.border_hairline)
-                    .text_size(px(11.5))
-                    .text_color(palette.text_primary)
-                    .child(if shell.is_resolving_stream {
-                        s.loading_video
-                    } else {
-                        s.buffering_video
-                    }),
-            )
-        })
         .when_some(shell.playback_error.clone(), |stage, err| {
             stage.child(
                 div()

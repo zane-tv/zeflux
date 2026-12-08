@@ -39,16 +39,16 @@ fn sanitize_rt_sample(x: f32) -> f32 {
     }
 }
 
-/// Default pre-allocated playback PCM SPSC capacity (2.0s @ 48 kHz = 96,000 tagged frames).
-pub const PCM_RING_CAPACITY_FRAMES: usize = (SAMPLE_RATE as usize) * 2;
+/// Default pre-allocated playback PCM SPSC capacity (1.0s @ 48 kHz = 48,000 tagged frames = ~576 KB).
+pub const PCM_RING_CAPACITY_FRAMES: usize = SAMPLE_RATE as usize;
 
-/// Pre-allocated lock-free mono PCM tap buffer for the FFT analysis worker (~64 KB).
-pub const FFT_TAP_CAPACITY_SAMPLES: usize = 16_384;
+/// Pre-allocated lock-free mono PCM tap buffer for the FFT analysis worker (~32 KB).
+pub const FFT_TAP_CAPACITY_SAMPLES: usize = 8_192;
 
-/// Compute a 2.0-second SPSC ringbuffer capacity sized for the actual hardware DAC sample rate.
+/// Compute a 1.0-second SPSC ringbuffer capacity sized for the actual hardware DAC sample rate.
 #[inline]
 pub fn pcm_ring_capacity_for_rate(sample_rate: u32) -> usize {
-    (sample_rate as usize).clamp(44_100, 192_000) * 2
+    (sample_rate as usize).clamp(44_100, 192_000)
 }
 
 /// A single native-rate stereo PCM frame tagged with its playback epoch for race-free lock-free flushing.
@@ -89,6 +89,9 @@ pub struct AudioSharedState {
     pub active_epoch: AtomicU32,
     /// Incremented alongside `active_epoch` so `FftWorker` clears its 2048-sample ringbuffer on switch/seek.
     pub fft_reset_epoch: Arc<AtomicU64>,
+    /// Gates FFT PCM tap pushing on the RT thread and FFT computation on `FftWorker` (default `true`).
+    /// When `false` (off-Stage / unfocused), both RT tap copies and FFT worker CPU drop to `0.0%`.
+    pub fft_active: Arc<AtomicBool>,
 }
 
 impl AudioSharedState {
@@ -107,6 +110,7 @@ impl AudioSharedState {
             playback_speed_bits: AtomicU32::new(1.0_f32.to_bits()),
             active_epoch: AtomicU32::new(1),
             fft_reset_epoch: Arc::new(AtomicU64::new(0)),
+            fft_active: Arc::new(AtomicBool::new(true)),
         }
     }
 
@@ -177,7 +181,12 @@ struct RtRenderKernel {
     fade_start_l: f32,
     fade_start_r: f32,
     micro_fade_rem: u32,
+    /// Consecutive silent idle frames rendered after pause + ambient silence; once >= `IDLE_SILENT_SETTLE_FRAMES`
+    /// (~42ms so IIR biquad tails decay smoothly), the RT callback short-circuits directly to `output.fill(0.0)`.
+    idle_silent_frames: u32,
 }
+
+const IDLE_SILENT_SETTLE_FRAMES: u32 = 2048;
 
 impl RtRenderKernel {
     fn new(
@@ -202,7 +211,13 @@ impl RtRenderKernel {
             fade_start_l: 0.0,
             fade_start_r: 0.0,
             micro_fade_rem: 0,
+            idle_silent_frames: IDLE_SILENT_SETTLE_FRAMES,
         }
+    }
+
+    #[inline]
+    fn is_idle_settled(&self) -> bool {
+        self.idle_silent_frames >= IDLE_SILENT_SETTLE_FRAMES
     }
 
     /// Pop the next frame matching `active_epoch`, discarding any stale frames from older epochs.
@@ -235,6 +250,7 @@ impl RtRenderKernel {
     fn render_one_native_frame(
         &mut self,
         is_playing: bool,
+        fft_active: bool,
         active_epoch: u32,
         target_volume: f32,
         sleep_gain: f32,
@@ -271,8 +287,8 @@ impl RtRenderKernel {
         self.last_post_l = post_l;
         self.last_post_r = post_r;
 
-        // 2. Tap 100% live post-EQ mono signal to FFT BEFORE volume & speaker mute!
-        if is_playing {
+        // 2. Tap 100% live post-EQ mono signal to FFT BEFORE volume & speaker mute (only when FFT is active!)
+        if is_playing && fft_active {
             tap_chunk[*tap_len] = 0.5 * (post_l + post_r);
             *tap_len += 1;
             if *tap_len == tap_chunk.len() {
@@ -333,6 +349,16 @@ impl RtRenderKernel {
         let ambient_active =
             ambient_levels.0 > 0.001 || ambient_levels.1 > 0.001 || ambient_levels.2 > 0.001;
 
+        // Zero-DSP idle fast-path: when paused, all ambient layers are silent, and the 42ms IIR tail
+        // has settled, skip 10-band f64 biquad EQ & limiter completely (~99% lower idle RT CPU).
+        let truly_idle =
+            !is_playing && !ambient_active && self.micro_fade_rem == 0 && self.ambient.is_silent();
+        if truly_idle && self.idle_silent_frames >= IDLE_SILENT_SETTLE_FRAMES {
+            output.fill(0.0);
+            return;
+        }
+
+        let fft_active = self.shared.fft_active.load(Ordering::Relaxed);
         let sleep_gain = if is_playing || ambient_active {
             let g = self.shared.dsp.advance_sleep_timer(out_frames as u64);
             if g <= 0.0
@@ -357,6 +383,7 @@ impl RtRenderKernel {
         for frame_idx in 0..out_frames {
             let (l, r, consumed) = self.render_one_native_frame(
                 is_playing,
+                fft_active,
                 active_epoch,
                 target_volume,
                 sleep_gain,
@@ -388,6 +415,17 @@ impl RtRenderKernel {
             self.shared
                 .played_frames
                 .fetch_add(consumed_frames, Ordering::Relaxed);
+        }
+
+        if truly_idle {
+            self.idle_silent_frames = self.idle_silent_frames.saturating_add(out_frames as u32);
+            if self.idle_silent_frames >= IDLE_SILENT_SETTLE_FRAMES {
+                self.dsp.reset_filter_state();
+                self.last_post_l = 0.0;
+                self.last_post_r = 0.0;
+            }
+        } else {
+            self.idle_silent_frames = 0;
         }
     }
 }
@@ -529,16 +567,21 @@ fn run_software_clock_driver(
     let (tap_prod, tap_cons) = HeapRb::<f32>::new(FFT_TAP_CAPACITY_SAMPLES).split();
     let _ = init_tx.send((SAMPLE_RATE, pcm_prod, tap_cons));
 
-    let mut kernel = RtRenderKernel::new(SAMPLE_RATE, pcm_cons, tap_prod, shared);
+    let mut kernel = RtRenderKernel::new(SAMPLE_RATE, pcm_cons, tap_prod, Arc::clone(&shared));
     let mut buf = [0.0f32; 512]; // 256 stereo frames (~5.33 ms @ 48 kHz)
     let (lock, cvar) = &*stop_signal;
     loop {
+        let wait_dur = if !shared.is_playing.load(Ordering::Relaxed) && kernel.is_idle_settled() {
+            Duration::from_millis(25)
+        } else {
+            Duration::from_micros(5_333)
+        };
         {
             let mut stopped = lock.lock();
             if *stopped {
                 break;
             }
-            cvar.wait_for(&mut stopped, Duration::from_micros(5_333));
+            cvar.wait_for(&mut stopped, wait_dur);
             if *stopped {
                 break;
             }
@@ -824,5 +867,44 @@ mod tests {
                 "DAC output exceeded [-1, 1]: {s}"
             );
         }
+    }
+
+    #[test]
+    fn rt_kernel_skips_fft_tap_when_gated_and_fast_paths_idle_silence() {
+        let shared = Arc::new(AudioSharedState::with_sample_rate(false, SAMPLE_RATE));
+        shared.fft_active.store(false, Ordering::Release);
+        shared.is_playing.store(true, Ordering::Release);
+        let epoch = shared.active_epoch.load(Ordering::Acquire);
+
+        let (mut pcm_prod, pcm_cons) = HeapRb::<TaggedStereoFrame>::new(1024).split();
+        let (tap_prod, mut tap_cons) = HeapRb::<f32>::new(1024).split();
+
+        let frames = vec![
+            TaggedStereoFrame {
+                l: 0.4,
+                r: 0.4,
+                epoch,
+            };
+            512
+        ];
+        assert_eq!(pcm_prod.push_slice(&frames), 512);
+
+        let mut kernel = RtRenderKernel::new(SAMPLE_RATE, pcm_cons, tap_prod, Arc::clone(&shared));
+        let mut out = vec![0.0f32; 1024];
+        kernel.process_output_buffer(&mut out, 2);
+        assert!(!kernel.is_idle_settled());
+
+        // FFT tap must remain empty while fft_active == false
+        let mut tapped = [0.0f32; 64];
+        assert_eq!(tap_cons.pop_slice(&mut tapped), 0);
+
+        // Pause and let 2048 silent frames settle into the zero-DSP idle fast-path
+        shared.is_playing.store(false, Ordering::Release);
+        for _ in 0..6 {
+            out.fill(99.0);
+            kernel.process_output_buffer(&mut out, 2);
+        }
+        assert!(kernel.is_idle_settled());
+        assert!(out.iter().all(|&s| s == 0.0));
     }
 }

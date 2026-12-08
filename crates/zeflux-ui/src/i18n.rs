@@ -325,6 +325,27 @@ pub struct UiStrings {
     pub ytdlp_remove_btn: &'static str,
     pub ytdlp_installed_notice: &'static str,
     pub ytdlp_removed_notice: &'static str,
+
+    // Multi-Screen Hybrid Sorting (#412)
+    pub sort_label: &'static str,
+    pub sort_default: &'static str,
+    pub sort_relevance: &'static str,
+    pub sort_latest: &'static str,
+    pub sort_oldest: &'static str,
+    pub sort_popular: &'static str,
+    pub sort_views: &'static str,
+    pub sort_longest: &'static str,
+    pub sort_shortest: &'static str,
+    pub sort_duration: &'static str,
+    pub sort_title_az: &'static str,
+    pub sort_artist_az: &'static str,
+    pub sort_recent: &'static str,
+    pub sort_most_played: &'static str,
+    pub sort_kind: &'static str,
+    pub sort_name_az: &'static str,
+    pub sort_track_count: &'static str,
+    pub sort_activity: &'static str,
+    pub sort_recently_added: &'static str,
 }
 
 pub const EN: UiStrings = UiStrings {
@@ -638,6 +659,26 @@ pub const EN: UiStrings = UiStrings {
     ytdlp_remove_btn: "Remove",
     ytdlp_installed_notice: "Verified yt-dlp installed cleanly.",
     ytdlp_removed_notice: "Removed app-managed yt-dlp.",
+
+    sort_label: "Sort",
+    sort_default: "Default",
+    sort_relevance: "Relevance",
+    sort_latest: "Latest",
+    sort_oldest: "Oldest",
+    sort_popular: "Popular",
+    sort_views: "Most viewed",
+    sort_longest: "Longest",
+    sort_shortest: "Shortest",
+    sort_duration: "Duration",
+    sort_title_az: "Title A–Z",
+    sort_artist_az: "Artist A–Z",
+    sort_recent: "Recent",
+    sort_most_played: "Most played",
+    sort_kind: "Type",
+    sort_name_az: "Name A–Z",
+    sort_track_count: "Most tracks",
+    sort_activity: "Activity",
+    sort_recently_added: "Recently added",
 };
 
 pub const VI: UiStrings = UiStrings {
@@ -951,6 +992,26 @@ pub const VI: UiStrings = UiStrings {
     ytdlp_remove_btn: "Gỡ bỏ",
     ytdlp_installed_notice: "Đã cài đặt & xác thực SHA-256 cho yt-dlp.",
     ytdlp_removed_notice: "Đã gỡ bỏ yt-dlp trong app.",
+
+    sort_label: "Sắp xếp",
+    sort_default: "Mặc định",
+    sort_relevance: "Liên quan",
+    sort_latest: "Mới nhất",
+    sort_oldest: "Cũ nhất",
+    sort_popular: "Phổ biến",
+    sort_views: "Nhiều lượt xem",
+    sort_longest: "Dài nhất",
+    sort_shortest: "Ngắn nhất",
+    sort_duration: "Thời lượng",
+    sort_title_az: "Tên A–Z",
+    sort_artist_az: "Nghệ sĩ A–Z",
+    sort_recent: "Gần đây",
+    sort_most_played: "Nghe nhiều nhất",
+    sort_kind: "Định dạng",
+    sort_name_az: "Tên A–Z",
+    sort_track_count: "Nhiều bài nhất",
+    sort_activity: "Hoạt động",
+    sort_recently_added: "Mới đăng ký",
 };
 
 #[inline]

@@ -1,14 +1,17 @@
 use crate::icons::{render_icon, IconKind};
-use crate::state::{ContextMenuOrigin, FeedState, ScrollTarget, ZefluxAppShell};
+use crate::loading::{render_card_grid_skeleton, render_liquid_arc_spinner};
+use crate::state::{ContextMenuOrigin, FeedState, ScrollTarget, SortMenuTarget, ZefluxAppShell};
 use crate::text::clean_clamp;
 use crate::tooltip::zeflux_tooltip;
 use crate::views::watch::render_frameless_video_card;
 use crate::views::{
-    grid_16_9_thumb_height, inner_content_w, is_scrolled_past_top_threshold,
-    render_back_to_top_pill, responsive_video_cols, sticky_header_bg,
+    channel_sort_label, grid_16_9_thumb_height, inner_content_w, is_scrolled_past_top_threshold,
+    render_back_to_top_pill, render_sort_pill, responsive_video_cols, sticky_header_bg,
 };
-use gpui::{div, img, prelude::*, px, Context, FontWeight, ObjectFit};
-use zeflux_core::{ChannelSubscription, MediaItem, ZefluxPalette};
+use gpui::{div, img, prelude::*, px, rgba, Context, FontWeight, ObjectFit, SharedString};
+use zeflux_core::{
+    sort_media_indices_by_channel, ChannelSubscription, ChannelVideoSort, MediaItem, ZefluxPalette,
+};
 
 /// Real Editorial Channel Page (`ActiveRoute::Channel(ChannelSubscription)`):
 /// - Clean editorial header (`56×56` circular real channel avatar via `thumbnail_circle`,
@@ -62,6 +65,17 @@ pub fn render_channel_view(
     let view_w = content_width.max(320.0);
     let header_bg = sticky_header_bg(shell.atmosphere_t, shell.glass_t);
     let show_back_to_top = is_scrolled_past_top_threshold(&shell.channel_scroll);
+    let channel_loading = matches!(shell.channel_feed, FeedState::Loading);
+    let active_sort = shell.channel_sort;
+    let active_server_sort = shell.channel_server_sort;
+    let client_sort_active = !active_sort.is_server_sort();
+    let loading_phase = shell.loading_anim_phase;
+    let reduced_motion = shell.is_reduced_motion();
+    let server_chips: [ChannelVideoSort; 3] = [
+        ChannelVideoSort::Latest,
+        ChannelVideoSort::Popular,
+        ChannelVideoSort::Oldest,
+    ];
 
     div()
         .w(px(view_w))
@@ -265,13 +279,117 @@ pub fn render_channel_view(
                                 .on_click(cx.listener(move |shell, _, _, cx| {
                                     shell.refresh_channel_feed(refresh_target.clone(), cx);
                                 }))
-                                .child(render_icon(
-                                    IconKind::Refresh,
-                                    px(14.0),
-                                    palette.text_secondary,
-                                )),
+                                .child(if channel_loading {
+                                    render_liquid_arc_spinner(
+                                        13.0,
+                                        1.6,
+                                        palette.text_secondary,
+                                        loading_phase,
+                                        reduced_motion,
+                                    )
+                                    .into_any_element()
+                                } else {
+                                    render_icon(
+                                        IconKind::Refresh,
+                                        px(14.0),
+                                        palette.text_secondary,
+                                    )
+                                    .into_any_element()
+                                }),
                         ),
                 ),
+        )
+        // 1b. Pinned Channel Hybrid Sort Bar (1-Tap Server Chips: Latest | Popular | Oldest + Client Sort ⇅)
+        .child(
+            div()
+                .w(px(view_w))
+                .max_w_full()
+                .min_w_0()
+                .flex_none()
+                .min_h(px(40.0))
+                .px(px(28.0))
+                .py(px(6.0))
+                .bg(header_bg)
+                .border_b_1()
+                .border_color(palette.border_hairline)
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.0))
+                .children(server_chips.into_iter().enumerate().map(|(idx, chip)| {
+                    let is_exact = active_sort == chip;
+                    let is_base_server = active_server_sort == chip;
+                    div()
+                        .id(SharedString::from(format!("channel-sort-chip-{idx}")))
+                        .flex_none()
+                        .h(px(26.0))
+                        .px(px(11.0))
+                        .rounded_full()
+                        .bg(if is_exact {
+                            palette.cta_fill
+                        } else if is_base_server {
+                            palette.plate
+                        } else {
+                            rgba(0x00000000).into()
+                        })
+                        .border_1()
+                        .border_color(if is_exact {
+                            palette.cta_fill
+                        } else if is_base_server {
+                            palette.border_strong
+                        } else {
+                            palette.border_hairline
+                        })
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(if is_exact {
+                            palette.cta_text
+                        } else if is_base_server {
+                            palette.text_primary
+                        } else {
+                            palette.text_secondary
+                        })
+                        .flex()
+                        .items_center()
+                        .whitespace_nowrap()
+                        .cursor_pointer()
+                        .hover(move |st| {
+                            if is_exact {
+                                st
+                            } else {
+                                st.bg(pal.plate).text_color(pal.text_primary)
+                            }
+                        })
+                        .on_click(cx.listener(move |shell, _, _, cx| {
+                            shell.set_channel_sort(chip, cx);
+                        }))
+                        .child(channel_sort_label(chip, &s))
+                }))
+                .child(
+                    div()
+                        .w(px(1.0))
+                        .h(px(16.0))
+                        .mx(px(4.0))
+                        .flex_none()
+                        .bg(palette.border_hairline),
+                )
+                .child(render_sort_pill(
+                    "channel-client-sort-pill",
+                    if client_sort_active {
+                        channel_sort_label(active_sort, &s)
+                    } else {
+                        s.sort_label
+                    },
+                    client_sort_active,
+                    true,
+                    s.sort_label,
+                    pal,
+                    cx.listener(|shell, ev: &gpui::MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        shell.toggle_sort_popover(SortMenuTarget::ChannelClient, ev.position, cx);
+                    }),
+                )),
         )
         // 2. Scrollable Channel Videos Grid Body
         .child(
@@ -300,23 +418,17 @@ pub fn render_channel_view(
                         .gap(px(24.0))
                         // Responsive 1 → 5 Column Exact 16:9 Channel Videos Grid
                 .child(match &shell.channel_feed {
-                    FeedState::Loading => div()
-                        .w_full()
-                        .min_w_0()
-                        .flex()
-                        .flex_row()
-                        .gap(px(16.0))
-                        .children((0..cols).map(|_| {
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .h(px(thumb_h + 92.0))
-                                .rounded(px(20.0))
-                                .bg(palette.panel)
-                                .border_1()
-                                .border_color(palette.border_hairline)
-                        }))
-                        .into_any_element(),
+                    FeedState::Loading => render_card_grid_skeleton(
+                        inner_w,
+                        cols,
+                        2,
+                        false,
+                        loading_phase,
+                        reduced_motion,
+                        palette,
+                        shell.atmosphere_t,
+                    )
+                    .into_any_element(),
                     FeedState::Error(err) => {
                         let err_msg = err.clone();
                         let retry_target = channel.clone();
@@ -369,8 +481,13 @@ pub fn render_channel_view(
                         .child(s.no_channel_videos)
                         .into_any_element(),
                     FeedState::Loaded(items) => {
+                        let sorted_items: Vec<MediaItem> =
+                            sort_media_indices_by_channel(items, shell.channel_sort)
+                                .into_iter()
+                                .map(|idx| items[idx].clone())
+                                .collect();
                         let rows: Vec<Vec<MediaItem>> =
-                            items.chunks(cols).map(|c| c.to_vec()).collect();
+                            sorted_items.chunks(cols).map(|c| c.to_vec()).collect();
                         div()
                             .w_full()
                             .min_w_0()
@@ -423,7 +540,9 @@ pub fn render_channel_view(
                                                     .text_size(px(12.5))
                                                     .text_color(palette.text_secondary)
                                                     .flex()
+                                                    .flex_row()
                                                     .items_center()
+                                                    .gap(px(7.0))
                                                     .when(!loading, |b| {
                                                         b.cursor_pointer()
                                                             .hover(|st| st.bg(palette.plate))
@@ -433,11 +552,16 @@ pub fn render_channel_view(
                                                                 },
                                                             ))
                                                     })
-                                                    .child(if loading {
-                                                        s.loading_more
-                                                    } else {
-                                                        s.load_more
-                                                    }),
+                                                    .when(loading, |b| {
+                                                        b.child(render_liquid_arc_spinner(
+                                                            13.0,
+                                                            1.6,
+                                                            palette.text_secondary,
+                                                            loading_phase,
+                                                            reduced_motion,
+                                                        ))
+                                                    })
+                                                    .child(s.load_more),
                                             ),
                                     )
                                 },

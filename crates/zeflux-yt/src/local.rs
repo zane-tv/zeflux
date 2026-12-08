@@ -441,7 +441,7 @@ pub async fn scan_directory(dir: impl AsRef<Path>, recursive: bool) -> Result<Ve
     collect_media_paths(root, recursive, &mut paths)?;
     paths.sort();
 
-    let sem = Arc::new(Semaphore::new(8));
+    let sem = Arc::new(Semaphore::new(4));
     let mut handles = Vec::with_capacity(paths.len());
 
     for path in paths {

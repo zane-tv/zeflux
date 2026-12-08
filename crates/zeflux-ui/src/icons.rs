@@ -64,6 +64,7 @@ pub enum IconKind {
     ArrowUp,
     ShieldCheck,
     Shuffle,
+    Sort,
 }
 
 /// Render a vector icon at exact `icon_size` pixels in `color`.
@@ -984,6 +985,23 @@ pub fn paint_icon(window: &mut Window, bounds: Bounds<Pixels>, kind: IconKind, c
             b.move_to(pt(0.73, 0.19));
             b.line_to(pt(0.84, 0.30));
             b.line_to(pt(0.73, 0.41));
+            paint_stroke(window, b);
+        }
+        IconKind::Sort => {
+            // Crisp dual vertical arrows `⇅` (Multi-Screen Hybrid Sorting, #412)
+            let mut b = PathBuilder::stroke(sw);
+            // Up arrow (left)
+            b.move_to(pt(0.32, 0.78));
+            b.line_to(pt(0.32, 0.22));
+            b.move_to(pt(0.18, 0.36));
+            b.line_to(pt(0.32, 0.20));
+            b.line_to(pt(0.46, 0.36));
+            // Down arrow (right)
+            b.move_to(pt(0.68, 0.22));
+            b.line_to(pt(0.68, 0.78));
+            b.move_to(pt(0.54, 0.64));
+            b.line_to(pt(0.68, 0.80));
+            b.line_to(pt(0.82, 0.64));
             paint_stroke(window, b);
         }
     }

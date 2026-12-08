@@ -4,13 +4,20 @@ pub mod listen;
 pub mod stage;
 pub mod watch;
 
+use crate::i18n::UiStrings;
 use crate::icons::{render_icon, IconKind};
+use crate::state::{SortMenuTarget, ZefluxAppShell};
 use crate::tooltip::zeflux_tooltip;
 use gpui::{
-    div, point, prelude::*, px, rgba, App, BoxShadow, ClickEvent, Hsla, MouseButton, Rgba,
-    ScrollHandle, Window,
+    canvas, div, point, prelude::*, px, rgba, App, BoxShadow, ClickEvent, Context, FontWeight,
+    Hsla, MouseButton, MouseDownEvent, Rgba, ScrollHandle, SharedString, Window,
 };
-use zeflux_core::{theme::lerp_hsla_via_rgba, ZefluxPalette};
+use zeflux_core::{
+    theme::lerp_hsla_via_rgba, ChannelVideoSort, DownloadsSort, FeedSort, HistorySort,
+    LocalLibrarySort, PlaylistListSort, PlaylistTrackSort, SearchSort, SubscriptionSort,
+    ZefluxPalette,
+};
+use zeflux_gpu::paint_glass_panel_rim;
 
 /// Scroll offset threshold (in logical pixels) before showing the floating Back-to-Top (`↑`) pill.
 pub const BACK_TO_TOP_THRESHOLD_PX: f32 = 320.0;
@@ -168,6 +175,454 @@ pub fn grid_16_9_thumb_height(content_w: f32, cols: usize, gap: f32) -> f32 {
     let cols_f = cols.max(1) as f32;
     let card_w = ((content_w - gap * (cols_f - 1.0)) / cols_f).max(160.0);
     (card_w * 9.0 / 16.0).round()
+}
+
+// =============================================================================
+// Shared Multi-Screen Hybrid Sorting UI Helpers & Root-Level Glass Popover (#412)
+// =============================================================================
+
+pub fn feed_sort_label(sort: FeedSort, s: &UiStrings) -> &'static str {
+    match sort {
+        FeedSort::Default => s.sort_default,
+        FeedSort::ViewsDesc => s.sort_views,
+        FeedSort::DurationDesc => s.sort_longest,
+        FeedSort::DurationAsc => s.sort_shortest,
+        FeedSort::TitleAsc => s.sort_title_az,
+    }
+}
+
+pub fn channel_sort_label(sort: ChannelVideoSort, s: &UiStrings) -> &'static str {
+    match sort {
+        ChannelVideoSort::Latest => s.sort_latest,
+        ChannelVideoSort::Popular => s.sort_popular,
+        ChannelVideoSort::Oldest => s.sort_oldest,
+        ChannelVideoSort::DurationDesc => s.sort_longest,
+        ChannelVideoSort::DurationAsc => s.sort_shortest,
+        ChannelVideoSort::TitleAsc => s.sort_title_az,
+    }
+}
+
+pub fn search_sort_label(sort: SearchSort, s: &UiStrings) -> &'static str {
+    match sort {
+        SearchSort::Relevance => s.sort_relevance,
+        SearchSort::UploadDate => s.sort_newest,
+        SearchSort::ViewCount => s.sort_views,
+        SearchSort::DurationDesc => s.sort_longest,
+        SearchSort::DurationAsc => s.sort_shortest,
+    }
+}
+
+pub fn history_sort_label(sort: HistorySort, s: &UiStrings) -> &'static str {
+    match sort {
+        HistorySort::Recent => s.sort_recent,
+        HistorySort::MostPlayed => s.sort_most_played,
+        HistorySort::DurationDesc => s.sort_longest,
+        HistorySort::TitleAsc => s.sort_title_az,
+    }
+}
+
+pub fn downloads_sort_label(sort: DownloadsSort, s: &UiStrings) -> &'static str {
+    match sort {
+        DownloadsSort::Newest => s.sort_newest,
+        DownloadsSort::TitleAsc => s.sort_title_az,
+        DownloadsSort::Kind => s.sort_kind,
+    }
+}
+
+pub fn playlist_list_sort_label(sort: PlaylistListSort, s: &UiStrings) -> &'static str {
+    match sort {
+        PlaylistListSort::Default => s.sort_default,
+        PlaylistListSort::NameAsc => s.sort_name_az,
+        PlaylistListSort::TrackCountDesc => s.sort_track_count,
+    }
+}
+
+pub fn playlist_track_sort_label(sort: PlaylistTrackSort, s: &UiStrings) -> &'static str {
+    match sort {
+        PlaylistTrackSort::Default => s.sort_default,
+        PlaylistTrackSort::TitleAsc => s.sort_title_az,
+        PlaylistTrackSort::ArtistAsc => s.sort_artist_az,
+        PlaylistTrackSort::DurationDesc => s.sort_longest,
+        PlaylistTrackSort::DurationAsc => s.sort_shortest,
+        PlaylistTrackSort::ViewsDesc => s.sort_views,
+    }
+}
+
+pub fn subscription_sort_label(sort: SubscriptionSort, s: &UiStrings) -> &'static str {
+    match sort {
+        SubscriptionSort::Activity => s.sort_activity,
+        SubscriptionSort::NameAsc => s.sort_name_az,
+        SubscriptionSort::RecentlyAdded => s.sort_recently_added,
+    }
+}
+
+pub fn local_library_sort_label(sort: LocalLibrarySort, s: &UiStrings) -> &'static str {
+    match sort {
+        LocalLibrarySort::TitleAsc => s.sort_title_az,
+        LocalLibrarySort::ArtistAsc => s.sort_artist_az,
+        LocalLibrarySort::DurationDesc => s.sort_longest,
+        LocalLibrarySort::DurationAsc => s.sort_shortest,
+    }
+}
+
+/// Compact non-wrapping Sort Pill (`⇅ <label> ▾`) anchored inside sticky headers and toolbars (#412).
+#[allow(clippy::too_many_arguments)]
+pub fn render_sort_pill(
+    id: &'static str,
+    label: &'static str,
+    highlighted: bool,
+    compact: bool,
+    tooltip_label: &'static str,
+    palette: ZefluxPalette,
+    on_mouse_down: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let h = if compact { 26.0 } else { 30.0 };
+    let px_pad = if label.is_empty() {
+        7.0
+    } else if compact {
+        9.0
+    } else {
+        11.0
+    };
+    let text_color = if highlighted {
+        palette.text_primary
+    } else {
+        palette.text_secondary
+    };
+
+    div()
+        .id(id)
+        .flex_none()
+        .h(px(h))
+        .px(px(px_pad))
+        .rounded_full()
+        .bg(if highlighted {
+            palette.plate
+        } else {
+            rgba(0x00000000).into()
+        })
+        .border_1()
+        .border_color(if highlighted {
+            palette.border_strong
+        } else {
+            palette.border_hairline
+        })
+        .text_size(px(if compact { 11.0 } else { 12.0 }))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(text_color)
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(5.0))
+        .whitespace_nowrap()
+        .cursor_pointer()
+        .hover(move |st| st.bg(palette.plate).border_color(palette.border_strong))
+        .tooltip(move |_, cx| zeflux_tooltip(tooltip_label, None, palette, cx))
+        .on_mouse_down(MouseButton::Left, on_mouse_down)
+        .child(render_icon(
+            IconKind::Sort,
+            px(if compact { 11.5 } else { 12.5 }),
+            text_color,
+        ))
+        .when(!label.is_empty(), |pill| pill.child(label))
+        .child(render_icon(
+            IconKind::ChevronDown,
+            px(if compact { 9.5 } else { 10.5 }),
+            palette.text_muted,
+        ))
+}
+
+/// Root-level Frosted Glass Sort Popover (mounted in `lib.rs` above all `overflow_hidden` headers) (#412).
+pub fn render_sort_popover(
+    shell: &ZefluxAppShell,
+    palette: &ZefluxPalette,
+    window: &Window,
+    cx: &mut Context<ZefluxAppShell>,
+) -> Option<impl IntoElement> {
+    let (target, anchor) = shell.active_sort_popover?;
+    let s = shell.strings();
+    let pal = *palette;
+    let glass_t = shell.glass_t;
+    let lighting_aura = shell.active_lighting_aura_rgb();
+    let beat_pulse = shell.metrics.beat_pulse;
+    let pop_bg = palette.capsule_glass_surface(shell.atmosphere_t, shell.glass_t);
+    let shadow_color: Hsla = if shell.atmosphere_t > 0.5 || shell.glass_t > 0.5 {
+        rgba(0x0000006e).into()
+    } else {
+        rgba(0x00000024).into()
+    };
+
+    #[derive(Clone, Copy)]
+    enum SortChoice {
+        Watch(FeedSort),
+        Listen(FeedSort),
+        Channel(ChannelVideoSort),
+        History(HistorySort),
+        Downloads(DownloadsSort),
+        PlaylistList(PlaylistListSort),
+        PlaylistTracks(PlaylistTrackSort),
+        Subscriptions(SubscriptionSort),
+        WatchLater(FeedSort),
+        LikedMusic(FeedSort),
+        Local(LocalLibrarySort),
+    }
+
+    let options: Vec<(&'static str, bool, SortChoice)> = match target {
+        SortMenuTarget::Watch => FeedSort::ALL
+            .into_iter()
+            .map(|opt| (feed_sort_label(opt, &s), shell.watch_sort == opt, SortChoice::Watch(opt)))
+            .collect(),
+        SortMenuTarget::Listen => FeedSort::ALL
+            .into_iter()
+            .map(|opt| {
+                (
+                    feed_sort_label(opt, &s),
+                    shell.listen_sort == opt,
+                    SortChoice::Listen(opt),
+                )
+            })
+            .collect(),
+        SortMenuTarget::ChannelClient => {
+            let server_active = shell.channel_server_sort;
+            let client_opts = [
+                server_active,
+                ChannelVideoSort::DurationDesc,
+                ChannelVideoSort::DurationAsc,
+                ChannelVideoSort::TitleAsc,
+            ];
+            client_opts
+                .into_iter()
+                .map(|opt| {
+                    let lbl = if opt.is_server_sort() {
+                        s.sort_default
+                    } else {
+                        channel_sort_label(opt, &s)
+                    };
+                    let selected = if opt.is_server_sort() {
+                        shell.channel_sort.is_server_sort()
+                    } else {
+                        shell.channel_sort == opt
+                    };
+                    (lbl, selected, SortChoice::Channel(opt))
+                })
+                .collect()
+        }
+        SortMenuTarget::LibraryHistory => HistorySort::ALL
+            .into_iter()
+            .map(|opt| {
+                (
+                    history_sort_label(opt, &s),
+                    shell.library_sorts.history == opt,
+                    SortChoice::History(opt),
+                )
+            })
+            .collect(),
+        SortMenuTarget::LibraryDownloads => DownloadsSort::ALL
+            .into_iter()
+            .map(|opt| {
+                (
+                    downloads_sort_label(opt, &s),
+                    shell.library_sorts.downloads == opt,
+                    SortChoice::Downloads(opt),
+                )
+            })
+            .collect(),
+        SortMenuTarget::LibraryPlaylistList => PlaylistListSort::ALL
+            .into_iter()
+            .map(|opt| {
+                (
+                    playlist_list_sort_label(opt, &s),
+                    shell.library_sorts.playlist_list == opt,
+                    SortChoice::PlaylistList(opt),
+                )
+            })
+            .collect(),
+        SortMenuTarget::LibraryPlaylistTracks => PlaylistTrackSort::ALL
+            .into_iter()
+            .map(|opt| {
+                (
+                    playlist_track_sort_label(opt, &s),
+                    shell.library_sorts.playlist_tracks == opt,
+                    SortChoice::PlaylistTracks(opt),
+                )
+            })
+            .collect(),
+        SortMenuTarget::LibrarySubscriptions => SubscriptionSort::ALL
+            .into_iter()
+            .map(|opt| {
+                (
+                    subscription_sort_label(opt, &s),
+                    shell.library_sorts.subscriptions == opt,
+                    SortChoice::Subscriptions(opt),
+                )
+            })
+            .collect(),
+        SortMenuTarget::LibraryWatchLater => FeedSort::ALL
+            .into_iter()
+            .map(|opt| {
+                (
+                    feed_sort_label(opt, &s),
+                    shell.library_sorts.watch_later == opt,
+                    SortChoice::WatchLater(opt),
+                )
+            })
+            .collect(),
+        SortMenuTarget::LibraryLikedMusic => FeedSort::ALL
+            .into_iter()
+            .map(|opt| {
+                (
+                    feed_sort_label(opt, &s),
+                    shell.library_sorts.liked_music == opt,
+                    SortChoice::LikedMusic(opt),
+                )
+            })
+            .collect(),
+        SortMenuTarget::LibraryLocal => LocalLibrarySort::ALL
+            .into_iter()
+            .map(|opt| {
+                (
+                    local_library_sort_label(opt, &s),
+                    shell.library_sorts.local == opt,
+                    SortChoice::Local(opt),
+                )
+            })
+            .collect(),
+    };
+
+    let vp = window.viewport_size();
+    let vp_w = f32::from(vp.width).max(360.0);
+    let vp_h = f32::from(vp.height).max(280.0);
+    let pop_w = 196.0_f32;
+    let est_h = (options.len() as f32) * 32.0 + 38.0;
+    let left = (f32::from(anchor.x) - pop_w * 0.72).clamp(14.0, (vp_w - pop_w - 14.0).max(14.0));
+    let top = (f32::from(anchor.y) + 14.0).clamp(58.0, (vp_h - est_h - 14.0).max(58.0));
+
+    Some(
+        div()
+            .id("sort-popover-backdrop")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|shell, _, _, cx| {
+                    shell.close_sort_popover(cx);
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|shell, _, _, cx| {
+                    shell.close_sort_popover(cx);
+                }),
+            )
+            .child(
+                div()
+                    .id("sort-popover-card")
+                    .absolute()
+                    .left(px(left))
+                    .top(px(top))
+                    .w(px(pop_w))
+                    .p(px(6.0))
+                    .rounded(px(14.0))
+                    .bg(pop_bg)
+                    .border_1()
+                    .border_color(palette.border_strong)
+                    .shadow(vec![BoxShadow {
+                        color: shadow_color,
+                        offset: point(px(0.0), px(12.0)),
+                        blur_radius: px(28.0),
+                        spread_radius: px(0.0),
+                    }])
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .when(glass_t > 0.01, |card| {
+                        card.child(
+                            div().absolute().inset_0().child(
+                                canvas(
+                                    |_, _, _| {},
+                                    move |bounds, _, window, _| {
+                                        paint_glass_panel_rim(
+                                            window,
+                                            bounds,
+                                            px(14.0),
+                                            lighting_aura,
+                                            glass_t,
+                                            beat_pulse,
+                                        );
+                                    },
+                                )
+                                .size_full(),
+                            ),
+                        )
+                    })
+                    .child(
+                        div()
+                            .px(px(10.0))
+                            .pt(px(3.0))
+                            .pb(px(4.0))
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(palette.text_tertiary)
+                            .child(s.sort_label.to_uppercase()),
+                    )
+                    .children(options.into_iter().enumerate().map(|(idx, (label, is_sel, choice))| {
+                        div()
+                            .id(SharedString::from(format!("sort-opt-{idx}")))
+                            .h(px(30.0))
+                            .px(px(10.0))
+                            .rounded(px(9.0))
+                            .bg(if is_sel {
+                                pal.plate
+                            } else {
+                                rgba(0x00000000).into()
+                            })
+                            .text_size(px(12.5))
+                            .font_weight(if is_sel {
+                                FontWeight::MEDIUM
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(if is_sel {
+                                pal.text_primary
+                            } else {
+                                pal.text_secondary
+                            })
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .cursor_pointer()
+                            .hover(move |st| st.bg(pal.plate).text_color(pal.text_primary))
+                            .on_click(cx.listener(move |shell, _, _, cx| match choice {
+                                SortChoice::Watch(v) => shell.set_watch_sort(v, cx),
+                                SortChoice::Listen(v) => shell.set_listen_sort(v, cx),
+                                SortChoice::Channel(v) => shell.set_channel_sort(v, cx),
+                                SortChoice::History(v) => shell.set_history_sort(v, cx),
+                                SortChoice::Downloads(v) => shell.set_downloads_sort(v, cx),
+                                SortChoice::PlaylistList(v) => shell.set_playlist_list_sort(v, cx),
+                                SortChoice::PlaylistTracks(v) => {
+                                    shell.set_playlist_tracks_sort(v, cx)
+                                }
+                                SortChoice::Subscriptions(v) => {
+                                    shell.set_subscriptions_sort(v, cx)
+                                }
+                                SortChoice::WatchLater(v) => shell.set_watch_later_sort(v, cx),
+                                SortChoice::LikedMusic(v) => shell.set_liked_music_sort(v, cx),
+                                SortChoice::Local(v) => shell.set_local_library_sort(v, cx),
+                            }))
+                            .child(label)
+                            .when(is_sel, |row| {
+                                row.child(render_icon(IconKind::Check, px(12.0), pal.text_primary))
+                            })
+                    })),
+            ),
+    )
 }
 
 #[cfg(test)]

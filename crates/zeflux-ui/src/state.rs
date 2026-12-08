@@ -3,6 +3,7 @@ use crate::icons::IconKind;
 use crate::image_cache::{
     ThumbnailCache, CARD_THUMB_MAX_H, CARD_THUMB_MAX_W, HERO_THUMB_MAX_H, HERO_THUMB_MAX_W,
 };
+use crate::loading::{NoticeKind, StatusNotice};
 use crate::macos_window;
 use crate::motion::{ease_out_cubic, SpringRgb, SpringValue, SPRING_INERTIA, SPRING_LIQUID};
 use crate::pip::PipWindow;
@@ -19,13 +20,16 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::runtime::Runtime;
 use zeflux_core::{
-    AccountProfile, AmbientSettings, AppLanguage, AppSettings, Atmosphere, AudioMetrics,
-    BrowserKind, ChannelSubscription, Chapter, CommentSort, CustomEqPreset, DownloadKind,
-    DownloadRecord, DspSettings, EcoRenderPolicy, EqPreset, HistoryEntry, KeychainStore, LyricLine,
-    MediaItem, PagedComments, PlaybackMode, Playlist, SponsorCategory, SponsorSegment,
-    StreamFormat, UpdateInstallMode, UpdateProgress, UpdateRelease, UserPreferences, VideoComment,
-    VideoDetails, VideoQuality, VisualizerMode, ZefluxPalette, ZefluxStore, cubic_bezier_optics,
-    resolve_palette, OPTICS_ATMOSPHERE_MS, SPRING_MORPH, SPRING_SNAPPY,
+    sort_media_indices_by_search, AccountProfile, AmbientSettings, AppLanguage, AppSettings,
+    Atmosphere, AudioMetrics, BrowserKind, ChannelSubscription, ChannelVideoSort, Chapter,
+    CommentSort, CustomEqPreset, DownloadKind, DownloadRecord, DownloadsSort, DspSettings,
+    EcoRenderPolicy, EqPreset, FeedSort, HistoryEntry, HistorySort, KeychainStore,
+    LibrarySortPrefs, LocalLibrarySort, LyricLine, MediaItem, PagedComments, PlaybackMode,
+    Playlist, PlaylistListSort, PlaylistTrackSort, SearchSort, SponsorCategory, SponsorSegment,
+    StreamFormat, SubscriptionSort, UpdateInstallMode, UpdateProgress, UpdateRelease,
+    UserPreferences, VideoComment, VideoDetails, VideoQuality, VisualizerMode, ZefluxPalette,
+    ZefluxStore, cubic_bezier_optics, resolve_palette, OPTICS_ATMOSPHERE_MS, SPRING_MORPH,
+    SPRING_SNAPPY,
 };
 use zeflux_gpu::{
     replace_render_image_slot, scene_seed_from_id, LazyShaderEngine, ShaderRenderRequest,
@@ -250,6 +254,23 @@ pub const MAX_CHANNEL_PAGE_CACHE: usize = 12;
 pub const MAX_AUTOPLAY_CACHE: usize = 16;
 pub const MAX_AUTOPLAY_RECENT_IDS: usize = 40;
 const AUTOPLAY_ENABLED_PREF_KEY: &str = "autoplay_enabled";
+pub const LIBRARY_SORT_PREFS_KEY: &str = "library_sort_prefs";
+
+/// Identifies which view/pane triggered the root-level frosted glass Sort Popover (#412).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SortMenuTarget {
+    Watch,
+    Listen,
+    ChannelClient,
+    LibraryHistory,
+    LibraryDownloads,
+    LibraryPlaylistList,
+    LibraryPlaylistTracks,
+    LibrarySubscriptions,
+    LibraryWatchLater,
+    LibraryLikedMusic,
+    LibraryLocal,
+}
 
 /// Cached video details + paginated Top/Newest comments for a single YouTube `video_id`.
 #[derive(Clone, Debug, Default)]
@@ -614,19 +635,42 @@ pub struct ZefluxAppShell {
     pub eco_policy: EcoRenderPolicy,
     pub snapshot: PlayerSnapshot,
     pub metrics: AudioMetrics,
-    pub cached_peaks: Vec<f32>,
+    pub cached_peaks: Arc<[f32]>,
     pub lyrics: Vec<LyricLine>,
     pub lyrics_offset_sec: f64,
     pub lyrics_scroll_spring: SpringValue,
     pub last_auto_scrolled_lyric: Option<usize>,
-    pub sponsors: Vec<SponsorSegment>,
+    pub sponsors: Arc<[SponsorSegment]>,
     pub sponsorblock_enabled: bool,
     pub skipped_sponsor_uuids: HashSet<String>,
     pub sponsor_toast: Option<SponsorToast>,
     pub is_resolving_stream: bool,
     pub playback_error: Option<String>,
     pub playing_offline_file: bool,
-    pub status_notice: Option<(String, Instant)>,
+    /// One-shot YouTube stream cache retry tracker on decode error (#391).
+    pub stream_error_retry_video_id: Option<String>,
+    /// Timestamp when the active track entered continuous `Playing` state (#391).
+    pub track_play_started_at: Option<Instant>,
+    /// Consecutive premature short-end counter (`>= 2` halts auto-advance circuit breaker, #391).
+    pub consecutive_short_ends: u8,
+    pub status_notice: Option<StatusNotice>,
+
+    // Multi-Screen Hybrid Sorting state & persisted Library preferences (#412)
+    pub library_sorts: LibrarySortPrefs,
+    pub watch_sort: FeedSort,
+    pub listen_sort: FeedSort,
+    pub channel_sort: ChannelVideoSort,
+    pub channel_server_sort: ChannelVideoSort,
+    pub search_sort: SearchSort,
+    pub search_server_sort: SearchSort,
+    pub active_sort_popover: Option<(SortMenuTarget, Point<Pixels>)>,
+
+    // Apple / Linear Editorial Loading System state (#414)
+    pub radio_loading: bool,
+    pub quality_switching: bool,
+    pub syncing_library: bool,
+    pub channel_sort_loading: bool,
+    pub loading_anim_phase: f32,
 
     // Zero-leak GPUI RenderImage slots
     pub video_frame_slot: Option<Arc<RenderImage>>,
@@ -773,6 +817,11 @@ pub struct ZefluxAppShell {
     pub pre_mute_volume: f32,
     pub window_is_active: bool,
     pub tick_running: bool,
+    pub last_rendered_pos_sec: f64,
+    pub last_caret_bucket: u64,
+    pub unfocused_since: Option<Instant>,
+    pub wgpu_away_since: Option<Instant>,
+    pub idle_caches_trimmed: bool,
 }
 
 impl ZefluxAppShell {
@@ -787,6 +836,12 @@ impl ZefluxAppShell {
             .ok()
             .flatten()
             .unwrap_or(true);
+        let library_sorts = services
+            .store
+            .get_pref_raw::<LibrarySortPrefs>(LIBRARY_SORT_PREFS_KEY)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
         services.auth.set_incognito(settings.incognito_mode);
         let accounts = services.auth.list_accounts().unwrap_or_default();
         let active_account = services.auth.active_account();
@@ -930,19 +985,35 @@ impl ZefluxAppShell {
             eco_policy: prefs.eco_policy,
             snapshot,
             metrics,
-            cached_peaks: Vec::new(),
+            cached_peaks: Arc::from([]),
             lyrics: Vec::new(),
             lyrics_offset_sec: 0.0,
             lyrics_scroll_spring: SpringValue::new(0.0, SPRING_MORPH),
             last_auto_scrolled_lyric: None,
-            sponsors: Vec::new(),
+            sponsors: Arc::from([]),
             sponsorblock_enabled: prefs.sponsorblock_enabled,
             skipped_sponsor_uuids: HashSet::new(),
             sponsor_toast: None,
             is_resolving_stream: false,
             playback_error: None,
             playing_offline_file: false,
+            stream_error_retry_video_id: None,
+            track_play_started_at: None,
+            consecutive_short_ends: 0,
             status_notice: None,
+            library_sorts,
+            watch_sort: FeedSort::Default,
+            listen_sort: FeedSort::Default,
+            channel_sort: ChannelVideoSort::Latest,
+            channel_server_sort: ChannelVideoSort::Latest,
+            search_sort: SearchSort::Relevance,
+            search_server_sort: SearchSort::Relevance,
+            active_sort_popover: None,
+            radio_loading: false,
+            quality_switching: false,
+            syncing_library: false,
+            channel_sort_loading: false,
+            loading_anim_phase: 0.0,
             video_frame_slot: None,
             video_frame_gen: 0,
             clear_video_slot_pending: false,
@@ -1071,7 +1142,15 @@ impl ZefluxAppShell {
             pre_mute_volume: prefs.volume.max(0.5),
             window_is_active: true,
             tick_running: false,
+            last_rendered_pos_sec: -1.0,
+            last_caret_bucket: 0,
+            unfocused_since: None,
+            wgpu_away_since: None,
+            idle_caches_trimmed: false,
         };
+
+        // Immediately park FFT worker & hidden video gate on Watch Home startup (0% idle FFT CPU, #398, #404)
+        shell.sync_media_resource_gates();
 
         // Zero-CPU event-driven listener with 16ms frame coalescing: absorbs bursts of 20+
         // thumbnails decoding together into 1–2 GPUI repaints instead of 20 full layout passes (#159, #348).
@@ -1393,6 +1472,29 @@ impl ZefluxAppShell {
         cx.notify();
     }
 
+    /// Build a deterministic cache key separating each channel's server-ordered pages
+    /// (`Latest`, `Popular`, `Oldest`) so revisiting a tab is instant (#412).
+    pub fn channel_cache_key(
+        channel_id: &str,
+        channel_name: &str,
+        server_sort: ChannelVideoSort,
+    ) -> String {
+        let base = if !channel_id.is_empty() {
+            channel_id.to_string()
+        } else {
+            channel_name.to_lowercase()
+        };
+        if base.is_empty() {
+            return String::new();
+        }
+        let tag = match server_sort {
+            ChannelVideoSort::Popular => "popular",
+            ChannelVideoSort::Oldest => "oldest",
+            _ => "latest",
+        };
+        format!("{base}:{tag}")
+    }
+
     /// Open a dedicated Editorial Channel Page (`ActiveRoute::Channel`) and fetch its live videos.
     pub fn open_channel(&mut self, mut channel: ChannelSubscription, cx: &mut Context<Self>) {
         channel.avatar_url = Self::normalize_https_url(channel.avatar_url.as_deref());
@@ -1407,13 +1509,16 @@ impl ZefluxAppShell {
         {
             existing.unread = false;
         }
+        self.channel_sort = ChannelVideoSort::Latest;
+        self.channel_server_sort = ChannelVideoSort::Latest;
+        self.channel_sort_loading = false;
         self.channel_scroll.set_offset(point(px(0.0), px(0.0)));
         self.navigate(ActiveRoute::Channel(channel.clone()), cx);
-        let cache_key = if !channel.channel_id.is_empty() {
-            channel.channel_id.clone()
-        } else {
-            channel.name.to_lowercase()
-        };
+        let cache_key = Self::channel_cache_key(
+            &channel.channel_id,
+            &channel.name,
+            ChannelVideoSort::Latest,
+        );
         if let Some(cached) = self.channel_page_cache.get(&cache_key).cloned() {
             self.channel_feed = FeedState::Loaded(cached.items);
             self.channel_continuation = cached.continuation;
@@ -1452,10 +1557,15 @@ impl ZefluxAppShell {
         self.open_channel(sub, cx);
     }
 
-    /// Fetch the first page of videos for `channel` via `yt.fetch_channel_videos_paged(...)`.
+    /// Fetch the first page of videos for `channel` via `yt.fetch_channel_videos_paged_with_sort(...)`.
     pub fn refresh_channel_feed(&mut self, channel: ChannelSubscription, cx: &mut Context<Self>) {
         self.channel_fetch_seq = self.channel_fetch_seq.wrapping_add(1);
         let seq = self.channel_fetch_seq;
+        let server_sort = if self.channel_server_sort.is_server_sort() {
+            self.channel_server_sort
+        } else {
+            ChannelVideoSort::Latest
+        };
         self.channel_feed = FeedState::Loading;
         self.channel_continuation = None;
         self.channel_loading_more = false;
@@ -1464,14 +1574,12 @@ impl ZefluxAppShell {
         let yt = self.services.yt.clone();
         let cid = channel.channel_id.clone();
         let cname = channel.name.clone();
-        let cache_key = if !cid.is_empty() {
-            cid.clone()
-        } else {
-            cname.to_lowercase()
-        };
+        let cache_key = Self::channel_cache_key(&cid, &cname, server_sort);
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.services.runtime.spawn(async move {
-            let res = yt.fetch_channel_videos_paged(&cid, &cname, None).await;
+            let res = yt
+                .fetch_channel_videos_paged_with_sort(&cid, &cname, server_sort, None)
+                .await;
             let _ = tx.send(res);
         });
 
@@ -1481,6 +1589,7 @@ impl ZefluxAppShell {
                     if shell.channel_fetch_seq != seq {
                         return;
                     }
+                    shell.channel_sort_loading = false;
                     match result {
                         Ok(page) => {
                             let items = page.items;
@@ -1544,13 +1653,20 @@ impl ZefluxAppShell {
         let seq = self.channel_fetch_seq;
         let cid = ch.channel_id.clone();
         let cname = ch.name.clone();
+        let server_sort = if self.channel_server_sort.is_server_sort() {
+            self.channel_server_sort
+        } else {
+            ChannelVideoSort::Latest
+        };
         self.channel_loading_more = true;
         cx.notify();
 
         let yt = self.services.yt.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.services.runtime.spawn(async move {
-            let res = yt.fetch_channel_videos_paged(&cid, &cname, Some(&token)).await;
+            let res = yt
+                .fetch_channel_videos_paged_with_sort(&cid, &cname, server_sort, Some(&token))
+                .await;
             let _ = tx.send(res);
         });
 
@@ -1589,7 +1705,172 @@ impl ZefluxAppShell {
         .detach();
     }
 
-    /// Resolve a reliable thumbnail URL for any `MediaItem`, falling back cleanly to YouTube's
+    // -------------------------------------------------------------------------
+    // Multi-Screen Hybrid Sorting Popover, Setters & SQLite Persistence (#412)
+    // -------------------------------------------------------------------------
+
+    pub fn toggle_sort_popover(
+        &mut self,
+        target: SortMenuTarget,
+        anchor: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        self.context_menu = None;
+        self.account_popover_open = false;
+        if self.active_sort_popover.is_some_and(|(t, _)| t == target) {
+            self.active_sort_popover = None;
+        } else {
+            self.active_sort_popover = Some((target, anchor));
+        }
+        cx.notify();
+    }
+
+    pub fn close_sort_popover(&mut self, cx: &mut Context<Self>) {
+        if self.active_sort_popover.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub fn save_library_sorts(&self) {
+        let _ = self
+            .services
+            .store
+            .set_pref_raw(LIBRARY_SORT_PREFS_KEY, &self.library_sorts);
+    }
+
+    pub fn set_watch_sort(&mut self, sort: FeedSort, cx: &mut Context<Self>) {
+        self.watch_sort = sort;
+        self.active_sort_popover = None;
+        self.watch_scroll.set_offset(point(px(0.0), px(0.0)));
+        cx.notify();
+    }
+
+    pub fn set_listen_sort(&mut self, sort: FeedSort, cx: &mut Context<Self>) {
+        self.listen_sort = sort;
+        self.active_sort_popover = None;
+        self.listen_scroll.set_offset(point(px(0.0), px(0.0)));
+        cx.notify();
+    }
+
+    pub fn set_channel_sort(&mut self, sort: ChannelVideoSort, cx: &mut Context<Self>) {
+        self.active_sort_popover = None;
+        if sort.is_server_sort() {
+            self.channel_sort = sort;
+            if self.channel_server_sort == sort && matches!(self.channel_feed, FeedState::Loaded(_))
+            {
+                self.channel_scroll.set_offset(point(px(0.0), px(0.0)));
+                cx.notify();
+                return;
+            }
+            self.channel_server_sort = sort;
+            self.channel_scroll.set_offset(point(px(0.0), px(0.0)));
+            let ActiveRoute::Channel(ch) = self.route.clone() else {
+                cx.notify();
+                return;
+            };
+            let cache_key = Self::channel_cache_key(&ch.channel_id, &ch.name, sort);
+            if let Some(cached) = self.channel_page_cache.get(&cache_key).cloned() {
+                self.channel_feed = FeedState::Loaded(cached.items);
+                self.channel_continuation = cached.continuation;
+                self.channel_loading_more = false;
+                self.channel_sort_loading = false;
+                cx.notify();
+                return;
+            }
+            self.channel_sort_loading = true;
+            self.refresh_channel_feed(ch, cx);
+        } else {
+            self.channel_sort = sort;
+            self.channel_scroll.set_offset(point(px(0.0), px(0.0)));
+            cx.notify();
+        }
+    }
+
+    pub fn set_search_sort(&mut self, sort: SearchSort, cx: &mut Context<Self>) {
+        self.search_sort = sort;
+        self.cmd_selected = 0;
+        self.cmd_scroll.set_offset(point(px(0.0), px(0.0)));
+        let target_server = if sort.is_server_sort() {
+            sort
+        } else {
+            SearchSort::Relevance
+        };
+        let query = self.cmd_query.trim();
+        let has_live_query = query.len() >= 2 && parse_youtube_url(query).is_none();
+        if has_live_query
+            && (target_server != self.search_server_sort || self.cmd_search_results.is_empty())
+        {
+            self.trigger_command_search(cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub fn set_history_sort(&mut self, sort: HistorySort, cx: &mut Context<Self>) {
+        self.library_sorts.history = sort;
+        self.save_library_sorts();
+        self.active_sort_popover = None;
+        self.library_scroll.set_offset(point(px(0.0), px(0.0)));
+        cx.notify();
+    }
+
+    pub fn set_downloads_sort(&mut self, sort: DownloadsSort, cx: &mut Context<Self>) {
+        self.library_sorts.downloads = sort;
+        self.save_library_sorts();
+        self.active_sort_popover = None;
+        self.library_scroll.set_offset(point(px(0.0), px(0.0)));
+        cx.notify();
+    }
+
+    pub fn set_playlist_list_sort(&mut self, sort: PlaylistListSort, cx: &mut Context<Self>) {
+        self.library_sorts.playlist_list = sort;
+        self.save_library_sorts();
+        self.active_sort_popover = None;
+        self.playlist_sidebar_scroll
+            .set_offset(point(px(0.0), px(0.0)));
+        cx.notify();
+    }
+
+    pub fn set_playlist_tracks_sort(&mut self, sort: PlaylistTrackSort, cx: &mut Context<Self>) {
+        self.library_sorts.playlist_tracks = sort;
+        self.save_library_sorts();
+        self.active_sort_popover = None;
+        self.playlist_tracks_scroll
+            .set_offset(point(px(0.0), px(0.0)));
+        cx.notify();
+    }
+
+    pub fn set_subscriptions_sort(&mut self, sort: SubscriptionSort, cx: &mut Context<Self>) {
+        self.library_sorts.subscriptions = sort;
+        self.save_library_sorts();
+        self.active_sort_popover = None;
+        self.library_scroll.set_offset(point(px(0.0), px(0.0)));
+        cx.notify();
+    }
+
+    pub fn set_watch_later_sort(&mut self, sort: FeedSort, cx: &mut Context<Self>) {
+        self.library_sorts.watch_later = sort;
+        self.save_library_sorts();
+        self.active_sort_popover = None;
+        self.library_scroll.set_offset(point(px(0.0), px(0.0)));
+        cx.notify();
+    }
+
+    pub fn set_liked_music_sort(&mut self, sort: FeedSort, cx: &mut Context<Self>) {
+        self.library_sorts.liked_music = sort;
+        self.save_library_sorts();
+        self.active_sort_popover = None;
+        self.library_scroll.set_offset(point(px(0.0), px(0.0)));
+        cx.notify();
+    }
+
+    pub fn set_local_library_sort(&mut self, sort: LocalLibrarySort, cx: &mut Context<Self>) {
+        self.library_sorts.local = sort;
+        self.save_library_sorts();
+        self.active_sort_popover = None;
+        self.library_scroll.set_offset(point(px(0.0), px(0.0)));
+        cx.notify();
+    }
     /// guaranteed `mqdefault.jpg` (`320×180` exact 16:9) if an older SQLite row had a blank URL.
     pub fn effective_thumbnail_url(item: &MediaItem) -> Option<String> {
         if let Some(ref url) = item.thumbnail_url {
@@ -1658,8 +1939,31 @@ impl ZefluxAppShell {
         self.settings.marquee_enabled
             && !hovered
             && self.window_is_active
+            && self.route == ActiveRoute::Stage
             && self.eco_policy != EcoRenderPolicy::Suspended0Fps
             && self.current_item.is_some()
+    }
+
+    /// Gate real-time FFT (`0.0%` CPU when off-Stage/idle) and hidden VideoToolbox `ffmpeg`
+    /// decoding (`~240 MiB` RSS + `~29%` CPU reclaimed 2s after leaving Stage without PiP) (#398, #404, #405).
+    pub fn sync_media_resource_gates(&self) {
+        let audio_live = self.snapshot.is_playing || self.snapshot.mic_active;
+        let on_stage_audio_viz = self.window_is_active
+            && self.route == ActiveRoute::Stage
+            && self.playback_mode == PlaybackMode::AudioStudio
+            && self.visualizer_mode != VisualizerMode::Lyrics;
+        let pip_audio_viz =
+            self.pip_window.is_some() && self.playback_mode == PlaybackMode::AudioStudio;
+        let fft_needed =
+            (audio_live && (on_stage_audio_viz || pip_audio_viz)) || self.snapshot.mic_active;
+        if self.services.media.is_fft_active() != fft_needed {
+            self.services.media.set_fft_active(fft_needed);
+        }
+
+        let video_visible = self.route == ActiveRoute::Stage || self.pip_window.is_some();
+        if self.services.media.is_video_surface_visible() != video_visible {
+            self.services.media.set_video_surface_visible(video_visible);
+        }
     }
 
     /// Elapsed seconds on the active track's marquee timeline.
@@ -1765,9 +2069,103 @@ impl ZefluxAppShell {
         }
     }
 
-    pub fn set_notice(&mut self, msg: impl Into<String>, cx: &mut Context<Self>) {
-        self.status_notice = Some((msg.into(), Instant::now()));
+    /// Whether reduced motion / power-saving mode is active (`Eco30Fps` or `Suspended0Fps`) (#414).
+    #[inline]
+    pub fn is_reduced_motion(&self) -> bool {
+        matches!(
+            self.eco_policy,
+            EcoRenderPolicy::Eco30Fps | EcoRenderPolicy::Suspended0Fps
+        )
+    }
+
+    /// Whether the `2px` top-edge luminous progress bar should sweep right now (#414).
+    pub fn is_top_progress_active(&self) -> bool {
+        self.radio_loading
+            || self.quality_switching
+            || self.syncing_library
+            || self.playlist_import_busy
+            || self.playlist_resync_busy
+            || self.channel_sort_loading
+            || matches!(self.update_state, UpdateUiState::Checking)
+            || self.is_resolving_stream
+            || self.active_watch_loading_more()
+            || self.listen_loading_more
+            || self.inbox_loading_more
+            || self.channel_loading_more
+            || self.cmd_loading_more
+            || self.autoplay_loading_more
+            || self.comments_loading_more
+            || self.remote_playlist_preview_loading
+            || self.remote_playlist_loading_more
+    }
+
+    /// True ONLY while an animated loading indicator (2px top comet, shimmer skeleton, or Liquid Arc
+    /// spinner) is genuinely visible on screen — drops to `false` -> `0 Hz / 0% CPU` the instant
+    /// loading completes (#414).
+    pub fn has_visible_loading_animation(&self) -> bool {
+        self.is_top_progress_active()
+            || (self.current_item.is_some()
+                && (self.is_resolving_stream || self.snapshot.state == PlaybackState::Buffering))
+            || (self.route == ActiveRoute::Watch
+                && ((self.watch_filter != 4
+                    && matches!(self.active_watch_feed(), FeedState::Loading))
+                    || (self.watch_filter == 4 && self.inbox_loading)))
+            || (self.route == ActiveRoute::Listen && matches!(self.listen_feed, FeedState::Loading))
+            || (matches!(self.route, ActiveRoute::Channel(_))
+                && matches!(self.channel_feed, FeedState::Loading))
+            || (self.command_palette_open && self.cmd_searching)
+            || (self.inspector_open
+                && ((self.inspector_tab == InspectorTab::Info
+                    && (self.comments_loading || self.video_info_loading_for.is_some()))
+                    || (self.inspector_tab == InspectorTab::Queue && self.autoplay_loading)))
+    }
+
+    pub fn set_notice_kind(
+        &mut self,
+        kind: NoticeKind,
+        msg: impl Into<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.status_notice = Some(StatusNotice::new(kind, msg));
         cx.notify();
+    }
+
+    pub fn set_notice(&mut self, msg: impl Into<String>, cx: &mut Context<Self>) {
+        let text = msg.into();
+        let lower = text.to_lowercase();
+        let kind = if lower.contains("failed")
+            || lower.contains("error")
+            || lower.contains("unable")
+            || lower.contains("invalid")
+            || lower.contains("không hợp lệ")
+            || lower.contains("lỗi")
+            || lower.contains("paused after")
+        {
+            NoticeKind::Error
+        } else if lower.contains("copied")
+            || lower.contains("saved")
+            || lower.contains("added")
+            || lower.contains("queued")
+            || lower.contains("signed in")
+            || lower.contains("subscribed")
+            || lower.contains("created")
+            || lower.contains("posted")
+            || lower.contains("cleared")
+            || lower.contains("installed")
+            || lower.contains("up to date")
+            || lower.contains("đã sao chép")
+            || lower.contains("đã lưu")
+            || lower.contains("đã thêm")
+            || lower.contains("đã đăng")
+            || lower.contains("liked")
+            || lower.contains("quality ·")
+            || lower.contains("chất lượng ·")
+        {
+            NoticeKind::Success
+        } else {
+            NoticeKind::Info
+        };
+        self.set_notice_kind(kind, text, cx);
     }
 
     pub fn save_preferences(&self) {
@@ -1812,6 +2210,7 @@ impl ZefluxAppShell {
     pub fn navigate(&mut self, target: ActiveRoute, cx: &mut Context<Self>) {
         self.context_menu = None;
         self.account_popover_open = false;
+        self.active_sort_popover = None;
         self.video_hud_menu = None;
         if self.route != target {
             self.history_back.push(self.route.clone());
@@ -1825,6 +2224,11 @@ impl ZefluxAppShell {
         if target == ActiveRoute::Watch {
             self.prefetch_pinned_thumbnails(cx);
         }
+        if target == ActiveRoute::Stage {
+            self.services.thumbnails.trim_idle_caches(28, 64, 3, 2);
+            self.services.store.shrink_memory();
+        }
+        self.sync_media_resource_gates();
         if target == ActiveRoute::Library {
             self.reload_library_data();
             self.prefetch_subscription_avatars(cx);
@@ -1855,6 +2259,7 @@ impl ZefluxAppShell {
 
     pub fn navigate_back(&mut self, cx: &mut Context<Self>) {
         if let Some(prev) = self.history_back.pop() {
+            self.active_sort_popover = None;
             self.history_forward.push(self.route.clone());
             let reload_ch = match &prev {
                 ActiveRoute::Channel(ch) => Some(ch.clone()),
@@ -1868,6 +2273,7 @@ impl ZefluxAppShell {
             if let Some(ch) = reload_ch {
                 self.refresh_channel_feed(ch, cx);
             }
+            self.sync_media_resource_gates();
             self.sync_atmosphere_target(cx);
             cx.notify();
         }
@@ -1875,6 +2281,7 @@ impl ZefluxAppShell {
 
     pub fn navigate_forward(&mut self, cx: &mut Context<Self>) {
         if let Some(next) = self.history_forward.pop() {
+            self.active_sort_popover = None;
             self.history_back.push(self.route.clone());
             let reload_ch = match &next {
                 ActiveRoute::Channel(ch) => Some(ch.clone()),
@@ -1888,6 +2295,7 @@ impl ZefluxAppShell {
             if let Some(ch) = reload_ch {
                 self.refresh_channel_feed(ch, cx);
             }
+            self.sync_media_resource_gates();
             self.sync_atmosphere_target(cx);
             cx.notify();
         }
@@ -1958,6 +2366,7 @@ impl ZefluxAppShell {
         self.update_modal_open = false;
         self.sign_in_modal_open = false;
         self.account_popover_open = false;
+        self.active_sort_popover = None;
         self.command_palette_open = false;
         self.modal_spring.snap(0.0);
         self.modal_spring.set_target(1.0);
@@ -1973,6 +2382,7 @@ impl ZefluxAppShell {
         self.about_open = false;
         self.sign_in_modal_open = false;
         self.account_popover_open = false;
+        self.active_sort_popover = None;
         self.command_palette_open = false;
         self.modal_spring.snap(0.0);
         self.modal_spring.set_target(1.0);
@@ -2200,6 +2610,7 @@ impl ZefluxAppShell {
         self.update_modal_open = false;
         self.sign_in_modal_open = false;
         self.account_popover_open = false;
+        self.active_sort_popover = None;
         self.command_palette_open = false;
         self.modal_spring.snap(0.0);
         self.modal_spring.set_target(1.0);
@@ -2321,6 +2732,7 @@ impl ZefluxAppShell {
         self.sign_in_modal_open = true;
         self.sign_in_error = None;
         self.account_popover_open = false;
+        self.active_sort_popover = None;
         self.settings_open = false;
         self.update_modal_open = false;
         self.about_open = false;
@@ -2331,6 +2743,7 @@ impl ZefluxAppShell {
     }
 
     pub fn toggle_account_popover(&mut self, cx: &mut Context<Self>) {
+        self.active_sort_popover = None;
         self.account_popover_open = !self.account_popover_open;
         if self.account_popover_open {
             self.accounts = self.services.auth.list_accounts().unwrap_or_default();
@@ -2882,6 +3295,8 @@ impl ZefluxAppShell {
         if self.active_account.is_none() || self.incognito_mode {
             return;
         }
+        self.syncing_library = true;
+        cx.notify();
         let yt = self.services.yt.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.services.runtime.spawn(async move {
@@ -2897,8 +3312,10 @@ impl ZefluxAppShell {
             ));
         });
         cx.spawn(async move |this, cx| {
-            if let Ok((wl, lm, pls)) = rx.await {
-                let _ = this.update(cx, |shell, cx| {
+            let res = rx.await;
+            let _ = this.update(cx, |shell, cx| {
+                shell.syncing_library = false;
+                if let Ok((wl, lm, pls)) = res {
                     let thumb_urls: Vec<String> = wl
                         .iter()
                         .chain(lm.iter())
@@ -2911,9 +3328,9 @@ impl ZefluxAppShell {
                     for u in thumb_urls {
                         shell.ensure_thumbnail(&u, cx);
                     }
-                    cx.notify();
-                });
-            }
+                }
+                cx.notify();
+            });
         })
         .detach();
     }
@@ -2926,7 +3343,8 @@ impl ZefluxAppShell {
         if needs_play {
             self.play_item(item.clone(), PlaybackMode::AudioStudio, true, cx);
         }
-        self.set_notice("Starting Radio mix…", cx);
+        self.radio_loading = true;
+        cx.notify();
         let yt = self.services.yt.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.services.runtime.spawn(async move {
@@ -2934,8 +3352,10 @@ impl ZefluxAppShell {
             let _ = tx.send(res);
         });
         cx.spawn(async move |this, cx| {
-            if let Ok(Ok(tracks)) = rx.await {
-                let _ = this.update(cx, |shell, cx| {
+            let res = rx.await;
+            let _ = this.update(cx, |shell, cx| {
+                shell.radio_loading = false;
+                if let Ok(Ok(tracks)) = res {
                     let mut added = 0usize;
                     let mut thumbs = Vec::new();
                     for track in tracks {
@@ -2953,10 +3373,15 @@ impl ZefluxAppShell {
                         shell.ensure_thumbnail(&u, cx);
                     }
                     if added > 0 {
-                        shell.set_notice(format!("Radio queued {added} tracks"), cx);
+                        shell.set_notice_kind(
+                            NoticeKind::Success,
+                            format!("Radio queued {added} tracks"),
+                            cx,
+                        );
                     }
-                });
-            }
+                }
+                cx.notify();
+            });
         })
         .detach();
     }
@@ -3571,9 +3996,22 @@ impl ZefluxAppShell {
         open_stage: bool,
         cx: &mut Context<Self>,
     ) {
+        self.consecutive_short_ends = 0;
+        self.stream_error_retry_video_id = None;
+        self.start_play_item(item, preferred_mode, open_stage, cx);
+    }
+
+    fn start_play_item(
+        &mut self,
+        item: MediaItem,
+        preferred_mode: PlaybackMode,
+        open_stage: bool,
+        cx: &mut Context<Self>,
+    ) {
         // 1. Immediate zero-stale switch: bump monotonic generation & flush previous audio/video
         self.play_generation = self.play_generation.wrapping_add(1);
         let my_gen = self.play_generation;
+        self.track_play_started_at = None;
 
         self.services.media.prepare_switch();
         self.clear_video_slot_pending = true;
@@ -3622,21 +4060,23 @@ impl ZefluxAppShell {
         self.lyrics_offset_sec = 0.0;
         self.lyrics_scroll_spring.snap(0.0);
         self.last_auto_scrolled_lyric = None;
-        self.sponsors.clear();
+        self.sponsors = Arc::from([]);
         self.skipped_sponsor_uuids.clear();
         self.sponsor_toast = None;
         self.saved_peaks_for_id = None;
         self.paused_since = None;
+        self.idle_caches_trimmed = false;
+        self.last_rendered_pos_sec = -1.0;
         self.track_marquee_epoch = Instant::now();
         self.snapshot = self.services.media.snapshot();
         self.snapshot.position_sec = 0.0;
 
-        // Load cached waveform peaks immediately if present in SQLite
+        // Load cached waveform peaks immediately if present in SQLite, else pre-seed once into Arc<[f32]> (#398)
         if let Ok(Some(peaks)) = self.services.store.load_waveform_peaks(&item.id) {
-            self.cached_peaks = peaks.clone();
+            self.cached_peaks = Arc::from(peaks.clone());
             self.services.media.set_waveform_peaks(peaks);
         } else {
-            self.cached_peaks.clear();
+            self.cached_peaks = Arc::from(synthesize_fallback_peaks(&item.id));
         }
 
         // Record history in SQLite
@@ -3685,6 +4125,8 @@ impl ZefluxAppShell {
             self.services
                 .media
                 .play_local_file_with_mode(local_path, preferred_mode);
+            self.snapshot = self.services.media.snapshot();
+            self.ensure_tick_loop(cx);
             self.fetch_lyrics_async(item, my_gen, cx);
             self.sync_shared_bridge();
             cx.notify();
@@ -3704,6 +4146,8 @@ impl ZefluxAppShell {
                 self.services
                     .media
                     .play_local_file_with_mode(&path, effective_mode);
+                self.snapshot = self.services.media.snapshot();
+                self.ensure_tick_loop(cx);
                 self.set_notice("Playing offline copy", cx);
                 self.fetch_lyrics_async(item.clone(), my_gen, cx);
                 if let Some(vid) = item.source.youtube_id() {
@@ -3789,6 +4233,8 @@ impl ZefluxAppShell {
                                     dur,
                                     effective_mode,
                                 );
+                                shell.snapshot = shell.services.media.snapshot();
+                                shell.ensure_tick_loop(cx);
                             } else {
                                 shell.playback_error =
                                     Some("No playable stream available".to_string());
@@ -3826,7 +4272,7 @@ impl ZefluxAppShell {
             if let Ok(segs) = rx.await {
                 let _ = this.update(cx, |shell, cx| {
                     if shell.play_generation == my_gen {
-                        shell.sponsors = segs;
+                        shell.sponsors = Arc::from(segs);
                         shell.sync_shared_bridge();
                         cx.notify();
                     }
@@ -4076,6 +4522,7 @@ impl ZefluxAppShell {
         cx: &mut Context<Self>,
     ) {
         self.account_popover_open = false;
+        self.active_sort_popover = None;
         self.context_menu = Some(ContextMenuState {
             item,
             position,
@@ -5368,6 +5815,7 @@ impl ZefluxAppShell {
         }
         self.visualizer_mode = mode;
         self.stage_viz_spring.set_target(Self::viz_slot(mode));
+        self.sync_media_resource_gates();
         self.save_preferences();
         self.sync_shared_bridge();
         self.ensure_tick_loop(cx);
@@ -5653,7 +6101,8 @@ impl ZefluxAppShell {
             .map(|q| q.label().to_string())
             .unwrap_or_else(|| self.strings().quality_auto.to_string());
         self.is_resolving_stream = true;
-        self.set_notice(format!("{} · {label}…", self.strings().quality_label), cx);
+        self.quality_switching = true;
+        cx.notify();
 
         let yt = self.services.yt.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -5666,12 +6115,15 @@ impl ZefluxAppShell {
         });
 
         cx.spawn(async move |this, cx| {
-            if let Ok(res) = rx.await {
-                let _ = this.update(cx, |shell, cx| {
-                    if shell.play_generation != my_gen {
-                        return;
-                    }
-                    shell.is_resolving_stream = false;
+            let rx_res = rx.await;
+            let _ = this.update(cx, |shell, cx| {
+                if shell.play_generation != my_gen {
+                    shell.quality_switching = false;
+                    return;
+                }
+                shell.is_resolving_stream = false;
+                shell.quality_switching = false;
+                if let Ok(res) = rx_res {
                     match res {
                         Ok(resolved) => {
                             let mut updated = resolved.item.clone();
@@ -5713,7 +6165,8 @@ impl ZefluxAppShell {
                                 }
                                 shell.snapshot = shell.services.media.snapshot();
                                 shell.playback_speed = shell.snapshot.playback_speed;
-                                shell.set_notice(
+                                shell.set_notice_kind(
+                                    NoticeKind::Success,
                                     format!("{} · {label}", shell.strings().quality_label),
                                     cx,
                                 );
@@ -5721,12 +6174,16 @@ impl ZefluxAppShell {
                             }
                         }
                         Err(err) => {
-                            shell.set_notice(format!("Quality error: {err}"), cx);
+                            shell.set_notice_kind(
+                                NoticeKind::Error,
+                                format!("Quality error: {err}"),
+                                cx,
+                            );
                         }
                     }
-                    cx.notify();
-                });
-            }
+                }
+                cx.notify();
+            });
         })
         .detach();
     }
@@ -5800,28 +6257,9 @@ impl ZefluxAppShell {
         }
     }
 
-    pub fn effective_peaks(&self) -> Vec<f32> {
-        let live = self.services.media.waveform_peaks();
-        if !live.is_empty() {
-            return live;
-        }
-        if !self.cached_peaks.is_empty() {
-            return self.cached_peaks.clone();
-        }
-        if let Some(ref item) = self.current_item {
-            let seed = scene_seed_from_id(&item.id);
-            return (0..96)
-                .map(|i| {
-                    let x = i as f32 / 96.0;
-                    let env = (x * std::f32::consts::PI).sin().powf(0.45);
-                    let w1 = (x * 19.0 + seed * 12.0).sin() * 0.28;
-                    let w2 = (x * 43.0 + seed * 27.0).cos() * 0.18;
-                    let w3 = (x * 89.0 + seed * 7.0).sin() * 0.11;
-                    (0.24 + (0.48 + w1 + w2 + w3) * env).clamp(0.10, 0.96)
-                })
-                .collect();
-        }
-        Vec::new()
+    /// Zero-allocation per-frame waveform peak handle (`Arc<[f32]>` clone = 1 atomic inc, #398).
+    pub fn effective_peaks(&self) -> Arc<[f32]> {
+        Arc::clone(&self.cached_peaks)
     }
 
     pub fn active_lyric_index(&self) -> Option<usize> {
@@ -6882,6 +7320,7 @@ impl ZefluxAppShell {
             let _ = handle.update(cx, |_, window, _| {
                 window.remove_window();
             });
+            self.sync_media_resource_gates();
             cx.notify();
             return;
         }
@@ -6907,6 +7346,7 @@ impl ZefluxAppShell {
             cx.new(|cx| PipWindow::new(services, window, cx))
         }) {
             self.pip_window = Some(handle);
+            self.sync_media_resource_gates();
         }
         cx.notify();
     }
@@ -6924,8 +7364,8 @@ impl ZefluxAppShell {
             .as_ref()
             .map(|i| i.chapters.clone())
             .unwrap_or_default();
-        b.sponsors = self.sponsors.clone();
-        b.peaks = self.effective_peaks();
+        b.sponsors = self.sponsors.to_vec();
+        b.peaks = self.effective_peaks().to_vec();
     }
 
     // -------------------------------------------------------------------------
@@ -6940,6 +7380,7 @@ impl ZefluxAppShell {
     ) {
         self.command_palette_open = true;
         self.about_open = false;
+        self.active_sort_popover = None;
         self.download_menu_item = None;
         self.playlist_picker_item = None;
         self.eq_preset_input_open = false;
@@ -6954,7 +7395,12 @@ impl ZefluxAppShell {
         self.cmd_palette_spring.set_target(1.0);
         if let Some(q) = prefill {
             self.cmd_query = q;
+            self.search_sort = SearchSort::Relevance;
+            self.search_server_sort = SearchSort::Relevance;
             self.trigger_command_search(cx);
+        } else if self.cmd_query.trim().is_empty() {
+            self.search_sort = SearchSort::Relevance;
+            self.search_server_sort = SearchSort::Relevance;
         }
         window.focus(&self.search_focus);
         cx.notify();
@@ -7001,16 +7447,26 @@ impl ZefluxAppShell {
             self.cmd_loading_more = false;
             self.cmd_continuation = None;
             self.cmd_search_results.clear();
+            if query.is_empty() {
+                self.search_sort = SearchSort::Relevance;
+                self.search_server_sort = SearchSort::Relevance;
+            }
             cx.notify();
             return;
         }
 
+        let target_server_sort = if self.search_sort.is_server_sort() {
+            self.search_sort
+        } else {
+            SearchSort::Relevance
+        };
         self.cmd_searching = true;
         self.cmd_loading_more = false;
         self.cmd_continuation = None;
         let music_only = self.cmd_music_only;
         let yt = self.services.yt.clone();
         let rt = Arc::clone(&self.services.runtime);
+        cx.notify();
 
         cx.spawn(async move |this, cx| {
             cx.background_executor()
@@ -7026,7 +7482,9 @@ impl ZefluxAppShell {
 
             let (tx, rx) = tokio::sync::oneshot::channel();
             rt.spawn(async move {
-                let res = yt.search_paged(&query, music_only, None).await;
+                let res = yt
+                    .search_paged_with_sort(&query, music_only, target_server_sort, None)
+                    .await;
                 let _ = tx.send(res);
             });
 
@@ -7043,6 +7501,7 @@ impl ZefluxAppShell {
                             .filter_map(|i| i.thumbnail_url.clone())
                             .take(12)
                             .collect();
+                        shell.search_server_sort = target_server_sort;
                         shell.cmd_search_results = page.items;
                         shell.cmd_continuation = page.continuation;
                         for u in urls {
@@ -7068,12 +7527,16 @@ impl ZefluxAppShell {
             return;
         }
         self.cmd_loading_more = true;
+        cx.notify();
         let seq = self.cmd_search_seq;
         let music_only = self.cmd_music_only;
+        let server_sort = self.search_server_sort;
         let yt = self.services.yt.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.services.runtime.spawn(async move {
-            let res = yt.search_paged(&query, music_only, Some(&token)).await;
+            let res = yt
+                .search_paged_with_sort(&query, music_only, server_sort, Some(&token))
+                .await;
             let _ = tx.send(res);
         });
         cx.spawn(async move |this, cx| {
@@ -7121,6 +7584,7 @@ impl ZefluxAppShell {
         }
         self.sign_in_modal_open = false;
         self.account_popover_open = false;
+        self.active_sort_popover = None;
         self.context_menu = None;
         self.video_hud_menu = None;
         self.download_menu_item = None;
@@ -7243,16 +7707,16 @@ impl ZefluxAppShell {
             return;
         }
 
-        // Cmd+A select all
-        if ks.modifiers.platform && key == "a" {
+        // Cmd/Ctrl+A select all
+        if (ks.modifiers.platform || ks.modifiers.control) && key == "a" {
             self.input_select_all = true;
             cx.stop_propagation();
             cx.notify();
             return;
         }
 
-        // Cmd+V paste (supports pasting YouTube URLs directly!)
-        if ks.modifiers.platform && key == "v" {
+        // Cmd/Ctrl+V paste (supports pasting YouTube URLs directly on macOS/Windows/Linux!)
+        if (ks.modifiers.platform || ks.modifiers.control) && key == "v" {
             if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
                 let cleaned = text.replace(['\r', '\n'], " ");
                 let trimmed = cleaned.trim();
@@ -7282,8 +7746,8 @@ impl ZefluxAppShell {
             return;
         }
 
-        // Cmd+Backspace clear entire input
-        if ks.modifiers.platform && key == "backspace" {
+        // Cmd/Ctrl+Backspace clear entire input
+        if (ks.modifiers.platform || ks.modifiers.control) && key == "backspace" {
             let is_search = if let Some((buf, _, is_cmd)) = self.active_input_mut() {
                 buf.clear();
                 is_cmd
@@ -7408,8 +7872,13 @@ impl ZefluxAppShell {
         }
 
         if !self.cmd_search_results.is_empty() {
-            let idx = self.cmd_selected.min(self.cmd_search_results.len() - 1);
-            if let Some(item) = self.cmd_search_results.get(idx).cloned() {
+            let order = sort_media_indices_by_search(&self.cmd_search_results, self.search_sort);
+            let idx = self.cmd_selected.min(order.len() - 1);
+            if let Some(item) = order
+                .get(idx)
+                .and_then(|&orig_idx| self.cmd_search_results.get(orig_idx))
+                .cloned()
+            {
                 let mode = if item.is_music || self.cmd_music_only {
                     PlaybackMode::AudioStudio
                 } else {
@@ -7457,6 +7926,9 @@ impl ZefluxAppShell {
     /// marquee/orb animation. When `false`, the timer exits completely (`0` wakeups, `0%` GPU).
     pub fn needs_live_tick(&self) -> bool {
         self.has_active_ui_animations()
+            || (self.has_visible_loading_animation()
+                && self.window_is_active
+                && !self.is_reduced_motion())
             || self
                 .context_menu
                 .as_ref()
@@ -7469,16 +7941,13 @@ impl ZefluxAppShell {
             || self.sponsor_toast.is_some()
             || self.status_notice.is_some()
             || self.pip_window.is_some()
-            || (self.route == ActiveRoute::Stage
-                && self.playback_mode == PlaybackMode::CinemaVideo
-                && self.current_item.is_some()
-                && self.snapshot.state == PlaybackState::Buffering)
+            || (self.current_item.is_some() && self.snapshot.state == PlaybackState::Buffering)
             || (self.settings.marquee_enabled
                 && self.window_is_active
+                && self.route == ActiveRoute::Stage
                 && self.eco_policy != EcoRenderPolicy::Suspended0Fps
-                && (self.snapshot.is_playing
-                    || self.stage_title_hovered
-                    || self.capsule_title_hovered)
+                && self.snapshot.is_playing
+                && !self.stage_title_hovered
                 && self
                     .current_item
                     .as_ref()
@@ -7640,7 +8109,6 @@ impl ZefluxAppShell {
             || self.lyrics_scroll_spring.is_animating()
             || self.route_enter_start.is_some()
             || self.vinyl_angular_vel.is_animating()
-            || self.vinyl_angular_vel.value > 0.002
             || self.cinema_hud_spring.is_animating()
             || (self.cinema_hud_spring.value - self.target_cinema_hud_opacity()).abs() > 0.005
             || self.video_hud_opacity.is_animating()
@@ -7649,32 +8117,57 @@ impl ZefluxAppShell {
     }
 
     fn desired_tick_interval_ms(&self) -> u64 {
-        let on_stage_active = self.route == ActiveRoute::Stage
+        let audio_live = self.snapshot.is_playing || self.snapshot.mic_active;
+        let on_stage_wgpu_shader = self.route == ActiveRoute::Stage
+            && self.playback_mode == PlaybackMode::AudioStudio
+            && self.visualizer_mode.uses_wgpu_shader()
+            && audio_live;
+        let on_stage_pulse = self.route == ActiveRoute::Stage
+            && self.playback_mode == PlaybackMode::AudioStudio
+            && self.visualizer_mode == VisualizerMode::Pulse
+            && audio_live;
+        let on_stage_video = self.route == ActiveRoute::Stage
+            && self.playback_mode == PlaybackMode::CinemaVideo
             && (self.snapshot.is_playing
-                || self.snapshot.mic_active
-                || (self.playback_mode == PlaybackMode::CinemaVideo
-                    && self.current_item.is_some()
+                || (self.current_item.is_some()
                     && self.snapshot.state == PlaybackState::Buffering));
+        let pip_live = self.pip_window.is_some() && audio_live;
+        let on_stage_active = on_stage_wgpu_shader || on_stage_pulse || on_stage_video || pip_live;
         let marquee_active = self.settings.marquee_enabled
+            && self.route == ActiveRoute::Stage
             && self.eco_policy != EcoRenderPolicy::Suspended0Fps
-            && (self.snapshot.is_playing
-                || self.stage_title_hovered
-                || self.capsule_title_hovered)
+            && self.snapshot.is_playing
+            && !self.stage_title_hovered
             && self
                 .current_item
                 .as_ref()
                 .is_some_and(|i| i.title.chars().count() > 26);
 
-        compute_adaptive_tick_interval_ms(
+        let loading_anim_active = self.has_visible_loading_animation()
+            && self.window_is_active
+            && !self.is_reduced_motion();
+        let interval = compute_adaptive_tick_interval_ms(
             self.has_active_ui_animations(),
-            self.window_is_active,
+            self.window_is_active || pip_live,
             on_stage_active,
-            self.snapshot.is_playing || self.snapshot.mic_active,
+            audio_live,
             marquee_active,
             self.is_text_input_active(),
             self.active_downloads_count() > 0 || self.is_resolving_stream,
             self.eco_policy,
-        )
+        );
+        // Editorial Loading Animations run smoothly at 60Hz (16ms) strictly while visible,
+        // and Zero-Shader Pulse & Cinema Video cap cleanly at 60Hz (16ms) (#405, #414).
+        if loading_anim_active && !on_stage_wgpu_shader && !self.has_active_ui_animations() {
+            16
+        } else if (on_stage_pulse || on_stage_video)
+            && !on_stage_wgpu_shader
+            && !self.has_active_ui_animations()
+        {
+            interval.max(16)
+        } else {
+            interval
+        }
     }
 
     fn on_tick(&mut self, cx: &mut Context<Self>) {
@@ -7789,27 +8282,52 @@ impl ZefluxAppShell {
             dirty = true;
         }
 
-        // Living Listen Audio Spheres shimmer, focused blinking caret & active Marquee glide
-        if (self.route == ActiveRoute::Listen && self.window_is_active)
-            || self.is_text_input_active()
-            || (self.settings.marquee_enabled
-                && self.window_is_active
-                && self.eco_policy != EcoRenderPolicy::Suspended0Fps
-                && self
-                    .current_item
-                    .as_ref()
-                    .is_some_and(|i| i.title.chars().count() > 26))
+        // Editorial Loading Animations (`60 Hz` strictly while visible & active; `0 Hz` idle) (#414)
+        if self.has_visible_loading_animation()
+            && self.window_is_active
+            && !self.is_reduced_motion()
+        {
+            self.loading_anim_phase = (self.loading_anim_phase + dt * 0.78).rem_euclid(1.0);
+            dirty = true;
+        }
+
+        // Focused blinking caret flips every 500ms; Stage marquee ticks only on Stage (#398)
+        if self.is_text_input_active() {
+            let bucket = (self.shader_start.elapsed().as_millis() / 500) as u64;
+            if bucket != self.last_caret_bucket {
+                self.last_caret_bucket = bucket;
+                dirty = true;
+            }
+        }
+        if self.settings.marquee_enabled
+            && self.window_is_active
+            && self.route == ActiveRoute::Stage
+            && self.snapshot.is_playing
+            && !self.stage_title_hovered
+            && self.eco_policy != EcoRenderPolicy::Suspended0Fps
+            && self
+                .current_item
+                .as_ref()
+                .is_some_and(|i| i.title.chars().count() > 26)
         {
             dirty = true;
         }
 
         // 3. Refresh player snapshot, live FFT metrics & Cinema Video frame availability
-        let prev_pos = self.snapshot.position_sec;
         let prev_playing = self.snapshot.is_playing;
         let prev_state = self.snapshot.state;
         self.snapshot = self.services.media.snapshot();
         self.playback_speed = self.snapshot.playback_speed;
+        self.sync_media_resource_gates();
         self.metrics = self.services.media.latest_metrics();
+
+        let on_stage_viz = self.window_is_active
+            && self.route == ActiveRoute::Stage
+            && self.playback_mode == PlaybackMode::AudioStudio
+            && self.visualizer_mode != VisualizerMode::Lyrics
+            && (self.snapshot.is_playing || self.snapshot.mic_active);
+        let pip_live = self.pip_window.is_some()
+            && (self.snapshot.is_playing || self.snapshot.mic_active);
 
         // Smooth Ambient Cinema Aura EMA (video aura in Cinema Video, subtle harmonic tint per track otherwise)
         let target_aura =
@@ -7835,7 +8353,10 @@ impl ZefluxAppShell {
         for (smooth, target) in self.aura_rgb_smooth.iter_mut().zip(target_aura.iter()) {
             *smooth += (*target - *smooth) * aura_alpha;
         }
-        if self.route == ActiveRoute::Stage && self.playback_mode == PlaybackMode::CinemaVideo {
+        if self.window_is_active
+            && self.route == ActiveRoute::Stage
+            && self.playback_mode == PlaybackMode::CinemaVideo
+        {
             if let Some(frame) = self.services.media.latest_video_frame() {
                 if frame.generation != self.video_frame_gen {
                     dirty = true;
@@ -7843,20 +8364,25 @@ impl ZefluxAppShell {
             }
         }
 
-        // Smooth spinning Vinyl Disc inertial spring (~14s/rev playing, smooth coast to 0 on pause)
+        // Smooth spinning Vinyl Disc inertial spring (~14s/rev playing, smooth coast to 0 on pause).
+        // Steady-state rotation forces full repaints strictly on Stage Visualizer / PiP; off-Stage
+        // browse refreshes cleanly with the throttled 4Hz transport cadence (#398, #405).
         let target_omega = if self.snapshot.is_playing {
             std::f32::consts::TAU / 14.0
         } else {
             0.0
         };
         self.vinyl_angular_vel.set_target(target_omega);
-        if self.vinyl_angular_vel.step(dt) {
+        let vinyl_spring_moving = self.vinyl_angular_vel.step(dt);
+        if vinyl_spring_moving {
             dirty = true;
         }
         if self.vinyl_angular_vel.value > 0.001 {
             self.vinyl_angle_rad = (self.vinyl_angle_rad + self.vinyl_angular_vel.value * dt)
                 .rem_euclid(std::f32::consts::TAU);
-            dirty = true;
+            if on_stage_viz || pip_live {
+                dirty = true;
+            }
         }
 
         // Cinema Auto-Fade Whisper Mode (120Hz critically-damped spring between 1.0 <-> 0.24)
@@ -7881,14 +8407,29 @@ impl ZefluxAppShell {
 
         if self.snapshot.is_playing || self.snapshot.mic_active {
             self.paused_since = None;
-            dirty = true;
+            if on_stage_viz || pip_live {
+                dirty = true;
+            }
         } else if prev_playing && !self.snapshot.is_playing {
             self.paused_since = Some(Instant::now());
             dirty = true;
         }
 
-        if (self.snapshot.position_sec - prev_pos).abs() > 0.05
-            || self.snapshot.state != prev_state
+        // Track continuous playback duration so genuine plays clear retry/circuit-breaker state (#391)
+        if self.snapshot.state == PlaybackState::Playing && self.snapshot.is_playing {
+            let started = *self.track_play_started_at.get_or_insert_with(Instant::now);
+            if started.elapsed() >= Duration::from_secs(3) {
+                self.consecutive_short_ends = 0;
+                self.stream_error_retry_video_id = None;
+            }
+        }
+
+        // Strict dirty gating (#398, #405): unfocused windows repaint ONLY on state transitions;
+        // active off-Stage browse routes repaint only when visible timestamp/scrubber advances >= 250ms.
+        if self.snapshot.state != prev_state
+            || self.snapshot.is_playing != prev_playing
+            || (self.window_is_active
+                && (self.snapshot.position_sec - self.last_rendered_pos_sec).abs() >= 0.25)
         {
             dirty = true;
         }
@@ -7927,47 +8468,119 @@ impl ZefluxAppShell {
                 dirty = true;
             }
         }
-        if let Some((_, ts)) = self.status_notice {
-            if ts.elapsed() >= Duration::from_secs(3) {
+        if let Some(ref notice) = self.status_notice {
+            if notice.created_at.elapsed() >= Duration::from_secs(3) {
                 self.status_notice = None;
                 dirty = true;
             }
         }
 
-        // 5. Loop active track cleanly OR auto-advance queue / Smart Autoplay when track ends (#248)
-        let just_ended = prev_state != PlaybackState::Ended
-            && (self.snapshot.state == PlaybackState::Ended || self.services.media.is_finished());
-        if just_ended {
-            if self.loop_current_track {
-                self.seek_to(0.0, cx);
-                self.services.media.play();
-                self.paused_since = None;
-                self.snapshot = self.services.media.snapshot();
+        // 4b. Surface media decode errors cleanly + 1-shot YouTube stream cache invalidation retry (#391).
+        //     NEVER auto-advance to play_next on decode error!
+        if !self.is_resolving_stream
+            && prev_state != PlaybackState::Error
+            && self.snapshot.state == PlaybackState::Error
+        {
+            let retry_target = self.current_item.as_ref().and_then(|item| {
+                let vid = item.source.youtube_id()?.to_string();
+                if self.stream_error_retry_video_id.as_deref() != Some(vid.as_str()) {
+                    Some((item.clone(), vid))
+                } else {
+                    None
+                }
+            });
+            if let Some((item, vid)) = retry_target {
+                tracing::warn!(
+                    video_id = %vid,
+                    err = ?self.snapshot.error,
+                    "Media decode errored; invalidating cached stream and retrying once"
+                );
+                self.stream_error_retry_video_id = Some(vid.clone());
+                self.services.yt.invalidate_cached_stream(&vid);
+                let mode = self.playback_mode;
+                let open_stage = self.route == ActiveRoute::Stage;
+                self.start_play_item(item, mode, open_stage, cx);
                 dirty = true;
             } else {
-                let has_next_in_queue = self
-                    .queue_index
-                    .is_some_and(|i| i + 1 < self.queue.len());
-                if has_next_in_queue {
-                    self.play_next(cx);
+                let err_msg = self
+                    .snapshot
+                    .error
+                    .clone()
+                    .filter(|m| !m.trim().is_empty())
+                    .unwrap_or_else(|| "Unable to play this stream.".to_string());
+                tracing::warn!(err = %err_msg, "Media playback stopped with error");
+                self.playback_error = Some(err_msg.clone());
+                self.set_notice(err_msg, cx);
+                dirty = true;
+            }
+        }
+
+        // 5. Loop active track cleanly OR auto-advance queue / Smart Autoplay ONLY on a genuine
+        //    Playing -> Ended transition with short-end circuit breaker (#248, #391).
+        let elapsed_playing_sec = self
+            .track_play_started_at
+            .map(|t| t.elapsed().as_secs_f64());
+        match evaluate_auto_advance_on_end(
+            self.is_resolving_stream,
+            prev_state,
+            self.snapshot.state,
+            self.playback_error.is_some(),
+            self.effective_duration_sec(),
+            elapsed_playing_sec,
+            &mut self.consecutive_short_ends,
+        ) {
+            AutoAdvanceDecision::Ignore => {}
+            AutoAdvanceDecision::HaltShortEndCircuitBreaker => {
+                let msg =
+                    "Playback paused after repeated premature stream endings. Try playing again."
+                        .to_string();
+                tracing::warn!(
+                    consecutive_short_ends = self.consecutive_short_ends,
+                    "{msg}"
+                );
+                self.playback_error = Some(msg.clone());
+                self.set_notice(msg, cx);
+                dirty = true;
+            }
+            AutoAdvanceDecision::Advance => {
+                if self.loop_current_track {
+                    self.track_play_started_at = None;
+                    self.seek_to(0.0, cx);
+                    self.services.media.play();
+                    self.paused_since = None;
+                    self.snapshot = self.services.media.snapshot();
                     dirty = true;
-                } else if self.try_autoplay_handoff(cx) {
-                    dirty = true;
-                } else if self.queue.len() > 1 {
-                    self.play_next(cx);
-                    dirty = true;
+                } else {
+                    let saved_short_ends = self.consecutive_short_ends;
+                    let has_next_in_queue = self
+                        .queue_index
+                        .is_some_and(|i| i + 1 < self.queue.len());
+                    if has_next_in_queue {
+                        self.play_next(cx);
+                        self.consecutive_short_ends = saved_short_ends;
+                        dirty = true;
+                    } else if self.try_autoplay_handoff(cx) {
+                        self.consecutive_short_ends = saved_short_ends;
+                        dirty = true;
+                    } else if self.queue.len() > 1 {
+                        self.play_next(cx);
+                        self.consecutive_short_ends = saved_short_ends;
+                        dirty = true;
+                    }
                 }
             }
         }
 
         // 6. Persist waveform peaks & resume timestamp to SQLite periodically
         if let Some(ref item) = self.current_item {
-            let live_peaks = self.services.media.waveform_peaks();
-            if !live_peaks.is_empty() && self.saved_peaks_for_id.as_deref() != Some(&item.id) {
-                self.cached_peaks = live_peaks.clone();
-                let _ = self.services.store.save_waveform_peaks(&item.id, &live_peaks);
-                self.saved_peaks_for_id = Some(item.id.clone());
-                dirty = true;
+            if self.saved_peaks_for_id.as_deref() != Some(&item.id) {
+                let live_peaks = self.services.media.waveform_peaks();
+                if !live_peaks.is_empty() {
+                    self.cached_peaks = Arc::from(live_peaks.clone());
+                    let _ = self.services.store.save_waveform_peaks(&item.id, &live_peaks);
+                    self.saved_peaks_for_id = Some(item.id.clone());
+                    dirty = true;
+                }
             }
             if self.snapshot.is_playing
                 && self.last_history_persist.elapsed() >= Duration::from_secs(5)
@@ -8040,15 +8653,42 @@ impl ZefluxAppShell {
             dirty = true;
         }
 
-        // 9. Release offscreen GPU shader buffers if idle/away from Audio Studio Stage OR on Zero-Shader Pulse
-        let needs_wgpu_stage = self.route == ActiveRoute::Stage
+        // 9. Release offscreen GPU shader targets immediately when away from wgpu shaders,
+        //    and tear down the full wgpu Device/Queue after 15s away or when unfocused (#402, #405)
+        let needs_wgpu_stage = (self.window_is_active || self.pip_window.is_some())
+            && self.route == ActiveRoute::Stage
             && self.playback_mode == PlaybackMode::AudioStudio
             && self.visualizer_mode.uses_wgpu_shader();
-        if !needs_wgpu_stage {
+        if needs_wgpu_stage {
+            self.wgpu_away_since = None;
+        } else {
             self.services.shader_engine.release_targets();
+            let away_since = *self.wgpu_away_since.get_or_insert_with(Instant::now);
+            if !self.window_is_active || away_since.elapsed() >= Duration::from_secs(15) {
+                self.services.shader_engine.release_device();
+            }
+        }
+
+        // 10. Wire all 4 idle memory trim hooks after 20s unfocused or paused (#400, #402, #403, #405)
+        let idle_long_enough = self
+            .unfocused_since
+            .is_some_and(|t| t.elapsed() >= Duration::from_secs(20))
+            || self
+                .paused_since
+                .is_some_and(|t| t.elapsed() >= Duration::from_secs(20));
+        if idle_long_enough && !self.idle_caches_trimmed {
+            self.idle_caches_trimmed = true;
+            self.services.thumbnails.trim_idle_caches(20, 48, 2, 0);
+            self.services.yt.trim_idle_caches();
+            self.services.store.shrink_memory();
+            if !needs_wgpu_stage {
+                self.services.shader_engine.release_device();
+            }
+            dirty = true;
         }
 
         if dirty {
+            self.last_rendered_pos_sec = self.snapshot.position_sec;
             cx.notify();
         }
     }
@@ -8057,8 +8697,16 @@ impl ZefluxAppShell {
     /// dropping evicted thumbnail tiles and previous video/shader/crossfade tiles via `window.drop_image`
     /// for strictly bounded Metal VRAM (`0 MB` wgpu VRAM on Watch/Listen startup & Zero-Shader Pulse!).
     pub fn update_stage_surfaces(&mut self, window: &mut Window) {
-        // 1. Track window focus, synchronize Video-Only Fullscreen with OS fullscreen, & sync Hero aura (#217)
+        // 1. Track window focus, gate FFT/video resources, sync Video Fullscreen & Hero aura (#217, #405)
+        let was_active = self.window_is_active;
         self.window_is_active = window.is_window_active();
+        if was_active && !self.window_is_active {
+            self.unfocused_since = Some(Instant::now());
+        } else if !was_active && self.window_is_active {
+            self.unfocused_since = None;
+            self.idle_caches_trimmed = false;
+        }
+        self.sync_media_resource_gates();
         if self.pending_exit_os_fullscreen {
             self.pending_exit_os_fullscreen = false;
             if window.is_fullscreen() {
@@ -8566,12 +9214,28 @@ pub fn resolve_next_prefetch_video_id(
     None
 }
 
-/// Adaptive UI tick cadence (#348):
-/// - `8ms` (`120Hz`) whenever springs/ripples/route transitions are active OR on active Stage visualizer/video
+/// Pre-compute deterministic 96-bar aesthetic waveform fallback once per track switch (0 per-frame trig, #398).
+fn synthesize_fallback_peaks(item_id: &str) -> Vec<f32> {
+    let seed = scene_seed_from_id(item_id);
+    (0..96)
+        .map(|i| {
+            let x = i as f32 / 96.0;
+            let env = (x * std::f32::consts::PI).sin().powf(0.45);
+            let w1 = (x * 19.0 + seed * 12.0).sin() * 0.28;
+            let w2 = (x * 43.0 + seed * 27.0).cos() * 0.18;
+            let w3 = (x * 89.0 + seed * 7.0).sin() * 0.11;
+            (0.24 + (0.48 + w1 + w2 + w3) * env).clamp(0.10, 0.96)
+        })
+        .collect()
+}
+
+/// Adaptive UI tick cadence (#348, #398, #405):
+/// - `8ms` (`120Hz`) whenever springs/ripples/route transitions are active OR on active Stage WGSL shader
 ///   (respecting `EcoRenderPolicy` down to `16ms`/`33ms`).
-/// - `42ms` (`~24Hz`) when playing audio in the background on static browse routes (`Watch`/`Listen`/`Library`/`Channel`)
-///   with all springs settled (cuts browse-while-playing CPU 3–5×!).
-/// - `66ms` (`15Hz`) when playing in an unfocused window; `0 Hz` / parked via `needs_live_tick()` when paused & settled.
+/// - `250ms` (`4Hz`) when playing audio off-Stage on browse routes (`Watch`/`Listen`/`Library`/`Channel`)
+///   with all springs settled (cuts off-Stage audio CPU from `33.3%` by ~8–10×!).
+/// - `500ms` (`2Hz`) when playing audio in an unfocused/background window (`~0%` UI CPU while `cpal` plays);
+///   `0 Hz` / parked via `needs_live_tick()` when paused & settled.
 #[allow(clippy::too_many_arguments)]
 pub fn compute_adaptive_tick_interval_ms(
     has_active_animations: bool,
@@ -8591,16 +9255,19 @@ pub fn compute_adaptive_tick_interval_ms(
         };
     }
     if !window_is_active {
-        return if is_audio_playing { 66 } else { 250 };
+        return if is_audio_playing { 500 } else { 250 };
     }
     if on_stage_active {
         return eco_policy.frame_interval_ms().unwrap_or(33).max(8);
     }
-    if is_audio_playing || marquee_active {
+    if marquee_active {
         return 42;
     }
+    if is_audio_playing {
+        return 250;
+    }
     if text_input_active {
-        return 100;
+        return 120;
     }
     if background_jobs_active {
         return 120;
@@ -8634,6 +9301,47 @@ pub fn resolve_watch_page_items(
     } else {
         previous.filter(|v| !v.is_empty())
     }
+}
+
+/// Outcome of the `just_ended` auto-advance guard and short-end circuit breaker (#391).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AutoAdvanceDecision {
+    /// Not a genuine `Playing -> Ended` transition (or resolving/errored): do not advance.
+    Ignore,
+    /// Safe to loop active track or advance to the next queued / Autoplay item.
+    Advance,
+    /// `>= 2` consecutive suspiciously short ends (`< 2.0s` on `> 3.0s` tracks): halt skipping.
+    HaltShortEndCircuitBreaker,
+}
+
+/// Bulletproof guard preventing continuous rapid track skipping on failed or truncated streams (#391).
+pub fn evaluate_auto_advance_on_end(
+    is_resolving_stream: bool,
+    prev_state: PlaybackState,
+    cur_state: PlaybackState,
+    has_playback_error: bool,
+    effective_duration_sec: f64,
+    elapsed_playing_sec: Option<f64>,
+    consecutive_short_ends: &mut u8,
+) -> AutoAdvanceDecision {
+    if is_resolving_stream
+        || has_playback_error
+        || prev_state != PlaybackState::Playing
+        || cur_state != PlaybackState::Ended
+    {
+        return AutoAdvanceDecision::Ignore;
+    }
+    let is_suspicious_short_end = effective_duration_sec > 3.0
+        && elapsed_playing_sec.is_none_or(|elapsed| elapsed < 2.0);
+    if is_suspicious_short_end {
+        *consecutive_short_ends = consecutive_short_ends.saturating_add(1);
+        if *consecutive_short_ends >= 2 {
+            return AutoAdvanceDecision::HaltShortEndCircuitBreaker;
+        }
+    } else {
+        *consecutive_short_ends = 0;
+    }
+    AutoAdvanceDecision::Advance
 }
 
 /// Non-blocking startup dependency check returning missing required tools (`ffmpeg` only) (#225, #285, #374).
@@ -9115,7 +9823,21 @@ mod tests {
             ),
             8
         );
-        // Settled browse route while audio plays in background -> ~24Hz (42ms)
+        // Settled browse route while audio plays in background -> 4Hz (250ms) (#398, #405)
+        assert_eq!(
+            compute_adaptive_tick_interval_ms(
+                false,
+                true,
+                false,
+                true,
+                false,
+                false,
+                false,
+                EcoRenderPolicy::Full120Fps,
+            ),
+            250
+        );
+        // Active Stage marquee without full visualizer -> ~24Hz (42ms)
         assert_eq!(
             compute_adaptive_tick_interval_ms(
                 false,
@@ -9129,7 +9851,7 @@ mod tests {
             ),
             42
         );
-        // Unfocused window while playing -> 15Hz (66ms)
+        // Unfocused window while playing -> 2Hz (500ms) (#398, #405)
         assert_eq!(
             compute_adaptive_tick_interval_ms(
                 false,
@@ -9141,7 +9863,7 @@ mod tests {
                 false,
                 EcoRenderPolicy::Full120Fps,
             ),
-            66
+            500
         );
     }
 
@@ -9168,5 +9890,172 @@ mod tests {
             resolve_next_prefetch_video_id(&q, Some(1), false, &auto, Some("que00000002")),
             None
         );
+    }
+
+    #[test]
+    fn auto_advance_guard_blocks_non_playing_and_trips_short_end_circuit_breaker() {
+        let mut short_ends = 0u8;
+
+        // 1. Stopped / Buffering / Paused / Error / Ended -> Ended MUST be ignored (never skip!)
+        for bad_prev in [
+            PlaybackState::Stopped,
+            PlaybackState::Buffering,
+            PlaybackState::Paused,
+            PlaybackState::Error,
+            PlaybackState::Ended,
+        ] {
+            assert_eq!(
+                evaluate_auto_advance_on_end(
+                    false,
+                    bad_prev,
+                    PlaybackState::Ended,
+                    false,
+                    180.0,
+                    Some(0.2),
+                    &mut short_ends,
+                ),
+                AutoAdvanceDecision::Ignore
+            );
+        }
+        assert_eq!(short_ends, 0);
+
+        // 2. Playing -> Error or active resolution or existing playback_error MUST be ignored
+        assert_eq!(
+            evaluate_auto_advance_on_end(
+                false,
+                PlaybackState::Playing,
+                PlaybackState::Error,
+                false,
+                180.0,
+                Some(5.0),
+                &mut short_ends,
+            ),
+            AutoAdvanceDecision::Ignore
+        );
+        assert_eq!(
+            evaluate_auto_advance_on_end(
+                true,
+                PlaybackState::Playing,
+                PlaybackState::Ended,
+                false,
+                180.0,
+                Some(5.0),
+                &mut short_ends,
+            ),
+            AutoAdvanceDecision::Ignore
+        );
+        assert_eq!(
+            evaluate_auto_advance_on_end(
+                false,
+                PlaybackState::Playing,
+                PlaybackState::Ended,
+                true,
+                180.0,
+                Some(5.0),
+                &mut short_ends,
+            ),
+            AutoAdvanceDecision::Ignore
+        );
+
+        // 3. Normal full track (> 3s duration, >= 2s played) advances cleanly and keeps counter at 0
+        assert_eq!(
+            evaluate_auto_advance_on_end(
+                false,
+                PlaybackState::Playing,
+                PlaybackState::Ended,
+                false,
+                210.0,
+                Some(209.5),
+                &mut short_ends,
+            ),
+            AutoAdvanceDecision::Advance
+        );
+        assert_eq!(short_ends, 0);
+
+        // 4. Genuine short clip (<= 3s duration) advances cleanly without tripping circuit breaker
+        assert_eq!(
+            evaluate_auto_advance_on_end(
+                false,
+                PlaybackState::Playing,
+                PlaybackState::Ended,
+                false,
+                2.0,
+                Some(1.5),
+                &mut short_ends,
+            ),
+            AutoAdvanceDecision::Advance
+        );
+        assert_eq!(short_ends, 0);
+
+        // 5. Short-end circuit breaker: 1st premature <2s end on >3s track increments to 1,
+        //    2nd consecutive premature end trips HaltShortEndCircuitBreaker!
+        assert_eq!(
+            evaluate_auto_advance_on_end(
+                false,
+                PlaybackState::Playing,
+                PlaybackState::Ended,
+                false,
+                180.0,
+                Some(0.4),
+                &mut short_ends,
+            ),
+            AutoAdvanceDecision::Advance
+        );
+        assert_eq!(short_ends, 1);
+        assert_eq!(
+            evaluate_auto_advance_on_end(
+                false,
+                PlaybackState::Playing,
+                PlaybackState::Ended,
+                false,
+                200.0,
+                Some(0.3),
+                &mut short_ends,
+            ),
+            AutoAdvanceDecision::HaltShortEndCircuitBreaker
+        );
+        assert_eq!(short_ends, 2);
+    }
+
+    #[test]
+    fn channel_cache_key_separates_server_sort_tabs() {
+        let latest = ZefluxAppShell::channel_cache_key("UC123", "Alpha", ChannelVideoSort::Latest);
+        let popular =
+            ZefluxAppShell::channel_cache_key("UC123", "Alpha", ChannelVideoSort::Popular);
+        let oldest = ZefluxAppShell::channel_cache_key("UC123", "Alpha", ChannelVideoSort::Oldest);
+        assert_ne!(latest, popular);
+        assert_ne!(latest, oldest);
+        assert_ne!(popular, oldest);
+        assert_eq!(latest, "UC123:latest");
+        assert_eq!(popular, "UC123:popular");
+        assert_eq!(oldest, "UC123:oldest");
+        // Empty channel_id falls back cleanly to lowercase channel name
+        assert_eq!(
+            ZefluxAppShell::channel_cache_key("", "LoFi Girl", ChannelVideoSort::Popular),
+            "lofi girl:popular"
+        );
+    }
+
+    #[test]
+    fn library_sort_prefs_roundtrip_via_sqlite_store() {
+        let store = ZefluxStore::open_in_memory().expect("in-memory store");
+        let prefs = LibrarySortPrefs {
+            history: HistorySort::MostPlayed,
+            downloads: DownloadsSort::Kind,
+            playlist_list: PlaylistListSort::TrackCountDesc,
+            playlist_tracks: PlaylistTrackSort::DurationDesc,
+            subscriptions: SubscriptionSort::NameAsc,
+            watch_later: FeedSort::ViewsDesc,
+            liked_music: FeedSort::TitleAsc,
+            local: LocalLibrarySort::ArtistAsc,
+        };
+        store
+            .set_pref_raw(LIBRARY_SORT_PREFS_KEY, &prefs)
+            .expect("save prefs");
+        let loaded: LibrarySortPrefs = store
+            .get_pref_raw(LIBRARY_SORT_PREFS_KEY)
+            .expect("load prefs")
+            .expect("prefs present");
+        assert_eq!(loaded, prefs);
     }
 }

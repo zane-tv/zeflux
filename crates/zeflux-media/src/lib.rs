@@ -27,8 +27,8 @@ use crate::fft::{FftAnalyzer, FftWorker};
 use crate::mic::MicInputTap;
 use crate::player::{is_video_file_extension, AudioDecoderController, AudioSource};
 use crate::video::VideoController;
-use crate::waveform::{compute_waveform_for_file, DEFAULT_WAVEFORM_BARS};
-use parking_lot::RwLock;
+use crate::waveform::{compute_waveform_for_file_cancellable, DEFAULT_WAVEFORM_BARS};
+use parking_lot::{Mutex, RwLock};
 use ringbuf::traits::Split;
 use ringbuf::HeapRb;
 use serde::{Deserialize, Serialize};
@@ -207,6 +207,7 @@ pub struct MediaEngine {
     waveform_peaks: Arc<RwLock<Vec<f32>>>,
     waveform_non_empty: Arc<AtomicBool>,
     waveform_cancel: RwLock<Arc<AtomicBool>>,
+    waveform_scan_gate: Arc<Mutex<()>>,
 }
 
 /// Compile-time guarantee that `MediaEngine` is genuinely `Send + Sync` (safe across Tokio & GPUI threads).
@@ -235,6 +236,7 @@ impl MediaEngine {
             Arc::clone(&shared_audio.is_playing),
             Arc::clone(&mic_active),
             Arc::clone(&shared_audio.fft_reset_epoch),
+            Arc::clone(&shared_audio.fft_active),
         );
 
         let decoder = AudioDecoderController::spawn(pcm_prod, Arc::clone(&shared_audio));
@@ -256,6 +258,7 @@ impl MediaEngine {
             waveform_peaks: Arc::new(RwLock::new(Vec::new())),
             waveform_non_empty: Arc::new(AtomicBool::new(false)),
             waveform_cancel: RwLock::new(Arc::new(AtomicBool::new(false))),
+            waveform_scan_gate: Arc::new(Mutex::new(())),
         })
     }
 
@@ -367,11 +370,13 @@ impl MediaEngine {
     /// Resume playback.
     pub fn play(&self) {
         self.decoder.set_playing(true);
+        self.video.notify_playback_state_changed();
     }
 
     /// Pause playback (video stays parked cleanly on current frame; FFT transitions to gentle idle breathing).
     pub fn pause(&self) {
         self.decoder.set_playing(false);
+        self.video.notify_playback_state_changed();
     }
 
     /// Toggle play/pause and return the resulting `is_playing` state.
@@ -379,6 +384,7 @@ impl MediaEngine {
         let currently_playing = self.audio.shared().is_playing.load(Ordering::Acquire);
         let next = !currently_playing;
         self.decoder.set_playing(next);
+        self.video.notify_playback_state_changed();
         next
     }
 
@@ -514,6 +520,35 @@ impl MediaEngine {
         self.mic.toggle()
     }
 
+    /// Gate real-time FFT computation and RT PCM tap copies (`false` parks `zeflux-fft-worker`
+    /// on a `Condvar` at true `0.0%` CPU — ideal when off-Stage or window unfocused/occluded).
+    /// Defaults to `true` on startup so standalone/test callers receive live metrics immediately.
+    pub fn set_fft_active(&self, active: bool) {
+        self.fft.set_active(active);
+    }
+
+    /// Returns whether real-time FFT analysis is currently active.
+    pub fn is_fft_active(&self) -> bool {
+        self.fft.is_active()
+    }
+
+    /// Notify whether a video surface (Stage CinemaVideo or PiP window) is currently visible.
+    ///
+    /// When `false` (user navigated off-Stage to Watch/Listen/Library without PiP or hid window),
+    /// pauses video frame reads immediately (`0%` video CPU) and tears down the video `ffmpeg`
+    /// subprocess after a 2s grace window (~200–240 MiB RSS + ~29% CPU reclaimed) while audio
+    /// continues uninterrupted and `snapshot().mode` remains `CinemaVideo`. When `true`, resumes
+    /// seamlessly synced to the live audio clock.
+    pub fn set_video_surface_visible(&self, visible: bool) {
+        let current_sec = self.audio.shared().position_sec();
+        self.video.set_surface_visible(visible, current_sec);
+    }
+
+    /// Returns whether the video display surface is currently marked visible.
+    pub fn is_video_surface_visible(&self) -> bool {
+        self.video.is_surface_visible()
+    }
+
     /// Mute/unmute final speaker output while keeping DSP + live FFT analysis 100% active.
     pub fn set_speaker_mute(&self, muted: bool) {
         self.audio.set_speaker_mute(muted);
@@ -533,6 +568,7 @@ impl MediaEngine {
         // If sleep timer expired on RT thread, mirror Pause into decoder status cleanly
         if shared.dsp.take_sleep_expired() {
             self.decoder.set_playing(false);
+            self.video.notify_playback_state_changed();
             self.meta.write().ambient.sleep_timer_mins = None;
         }
 
@@ -612,18 +648,28 @@ impl MediaEngine {
 
         let dest = Arc::clone(&self.waveform_peaks);
         let non_empty_flag = Arc::clone(&self.waveform_non_empty);
+        let gate = Arc::clone(&self.waveform_scan_gate);
         let _ = thread::Builder::new()
             .name("zeflux-waveform-scan".into())
-            .spawn(move || match compute_waveform_for_file(&path, DEFAULT_WAVEFORM_BARS) {
-                Ok(peaks) if !cancel.load(Ordering::Acquire) => {
-                    let has_data = !peaks.is_empty();
-                    let mut guard = dest.write();
-                    *guard = peaks;
-                    non_empty_flag.store(has_data, Ordering::Release);
+            .spawn(move || {
+                if cancel.load(Ordering::Acquire) {
+                    return;
                 }
-                Ok(_) => {}
-                Err(err) => {
-                    debug!(path = %path.display(), error = %err, "background waveform scan skipped");
+                // Serialize background scans so rapid track skips never stack concurrent ffmpeg/symphonia scans
+                let _guard = gate.lock();
+                if cancel.load(Ordering::Acquire) {
+                    return;
+                }
+                match compute_waveform_for_file_cancellable(&path, DEFAULT_WAVEFORM_BARS, &cancel) {
+                    Ok(peaks) if !cancel.load(Ordering::Acquire) && !peaks.is_empty() => {
+                        let mut guard = dest.write();
+                        *guard = peaks;
+                        non_empty_flag.store(true, Ordering::Release);
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        debug!(path = %path.display(), error = %err, "background waveform scan skipped");
+                    }
                 }
             });
     }
@@ -1326,6 +1372,22 @@ mod tests {
 
         engine.stop();
         assert_eq!(engine.snapshot().state, PlaybackState::Stopped);
+
+        // Verify FFT & video surface visibility gating park & wake cleanly without blocking shutdown
+        assert!(engine.is_fft_active());
+        engine.set_fft_active(false);
+        assert!(!engine.is_fft_active());
+        thread::sleep(Duration::from_millis(25));
+        assert_eq!(engine.latest_metrics().rms, 0.0);
+        engine.set_fft_active(true);
+        assert!(engine.is_fft_active());
+
+        assert!(engine.is_video_surface_visible());
+        engine.set_video_surface_visible(false);
+        assert!(!engine.is_video_surface_visible());
+        engine.set_video_surface_visible(true);
+        assert!(engine.is_video_surface_visible());
+
         engine.shutdown();
     }
 }

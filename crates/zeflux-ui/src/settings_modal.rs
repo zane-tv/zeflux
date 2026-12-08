@@ -1,4 +1,5 @@
 use crate::i18n::format_bytes;
+use crate::loading::render_liquid_arc_spinner;
 use crate::state::{SettingsTab, UpdateUiState, ZefluxAppShell};
 use crate::tooltip::zeflux_tooltip;
 use crate::text::clean_clamp;
@@ -607,18 +608,25 @@ fn render_updates_section(
                         .text_size(px(11.5))
                         .font_weight(FontWeight::MEDIUM)
                         .flex()
+                        .flex_row()
                         .items_center()
+                        .gap(px(6.0))
                         .whitespace_nowrap()
                         .when(!is_checking, |b| {
                             b.cursor_pointer().on_click(cx.listener(|shell, _, _, cx| {
                                 shell.check_for_updates(true, cx);
                             }))
                         })
-                        .child(if is_checking {
-                            s.checking_updates
-                        } else {
-                            s.check_for_updates
-                        }),
+                        .when(is_checking, |b| {
+                            b.child(render_liquid_arc_spinner(
+                                13.0,
+                                1.6,
+                                palette.text_muted,
+                                shell.loading_anim_phase,
+                                shell.is_reduced_motion(),
+                            ))
+                        })
+                        .child(s.check_for_updates),
                 ),
         )
         // Hairline

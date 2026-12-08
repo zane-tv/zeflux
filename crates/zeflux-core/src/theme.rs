@@ -1,5 +1,10 @@
 use crate::model::Atmosphere;
 use gpui::{rgb, rgba, Hsla, Rgba};
+use std::sync::OnceLock;
+
+static PALETTE_EDITORIAL_LIGHT: OnceLock<ZefluxPalette> = OnceLock::new();
+static PALETTE_OBSIDIAN_CINEMA: OnceLock<ZefluxPalette> = OnceLock::new();
+static PALETTE_DARK_GLASS: OnceLock<ZefluxPalette> = OnceLock::new();
 
 /// Duration in milliseconds of the Editorial Light <-> Obsidian Cinema optical morph.
 pub const OPTICS_ATMOSPHERE_MS: u64 = 520;
@@ -82,7 +87,7 @@ pub struct ZefluxPalette {
 impl ZefluxPalette {
     /// Editorial Light (`atmosphere_t = 0.0`): archival eggshell paper & pure black ink.
     pub fn editorial_light() -> Self {
-        Self {
+        *PALETTE_EDITORIAL_LIGHT.get_or_init(|| Self {
             canvas: rgb(0xfdfcfc).into(),
             panel: rgb(0xf5f3f1).into(),
             plate: rgb(0xebe8e4).into(),
@@ -101,12 +106,12 @@ impl ZefluxPalette {
             spark_rose: rgb(0xff3d8b).into(),
             semantic_sponsor: rgb(0x12a574).into(),
             semantic_live: rgb(0xe53935).into(),
-        }
+        })
     }
 
     /// Obsidian Cinema (`atmosphere_t = 1.0`): warm film-black stage & crisp chalk typography.
     pub fn obsidian_cinema() -> Self {
-        Self {
+        *PALETTE_OBSIDIAN_CINEMA.get_or_init(|| Self {
             canvas: rgb(0x0b0a09).into(),
             panel: rgb(0x141311).into(),
             plate: rgb(0x1e1c19).into(),
@@ -125,13 +130,13 @@ impl ZefluxPalette {
             spark_rose: rgb(0xff3d8b).into(),
             semantic_sponsor: rgb(0x12a574).into(),
             semantic_live: rgb(0xe53935).into(),
-        }
+        })
     }
 
     /// Dark Glass (`atmosphere_t = 1.0, glass_t = 1.0`): balanced smoked architectural glass
     /// calibrated over native macOS window vibrancy (`WindowBackgroundAppearance::Blurred`).
     pub fn dark_glass() -> Self {
-        Self {
+        *PALETTE_DARK_GLASS.get_or_init(|| Self {
             canvas: rgb_alpha(0x0c0b0f, 0.62),
             panel: rgb_alpha(0x121116, 0.76),
             plate: rgb_alpha(0x222028, 0.68),
@@ -150,7 +155,7 @@ impl ZefluxPalette {
             spark_rose: rgb(0xff3d8b).into(),
             semantic_sponsor: rgb(0x12a574).into(),
             semantic_live: rgb(0xe53935).into(),
-        }
+        })
     }
 
     /// Exact palette for a discrete `Atmosphere` state.
@@ -171,39 +176,63 @@ impl ZefluxPalette {
     /// Translucent tint for the 52px custom frameless desktop App Bar.
     pub fn appbar_translucent(&self, atmosphere_t: f32) -> Hsla {
         let t = clamp_unit(atmosphere_t);
-        let light: Hsla = rgba(0xfdfcfce0).into();
-        let cinema: Hsla = rgba(0x0b0a09c8).into();
-        lerp_hsla_via_rgba(light, cinema, t)
+        if t <= 0.0 {
+            return rgba(0xfdfcfce0).into();
+        }
+        if t >= 1.0 {
+            return rgba(0x0b0a09c8).into();
+        }
+        lerp_hsla_via_rgba(rgba(0xfdfcfce0).into(), rgba(0x0b0a09c8).into(), t)
     }
 
     /// Tri-Atmosphere translucent tint for the 52px App Bar, blending smoothly into Smoked Dark Glass.
     pub fn appbar_glass_translucent(&self, atmosphere_t: f32, glass_t: f32) -> Hsla {
+        let g = clamp_unit(glass_t);
+        if g >= 1.0 {
+            return rgb_alpha(0x121116, 0.72);
+        }
         let base = self.appbar_translucent(atmosphere_t);
-        let glass = rgb_alpha(0x121116, 0.72);
-        lerp_hsla_via_rgba(base, glass, clamp_unit(glass_t))
+        if g <= 0.0 {
+            return base;
+        }
+        lerp_hsla_via_rgba(base, rgb_alpha(0x121116, 0.72), g)
     }
 
     /// Translucent frosted pill background for the 68px Floating Playback Capsule.
     pub fn capsule_surface(&self, atmosphere_t: f32) -> Hsla {
         let t = clamp_unit(atmosphere_t);
-        let light: Hsla = rgba(0xfdfcfceb).into();
-        let cinema: Hsla = rgba(0x1e1c19cc).into();
-        lerp_hsla_via_rgba(light, cinema, t)
+        if t <= 0.0 {
+            return rgba(0xfdfcfceb).into();
+        }
+        if t >= 1.0 {
+            return rgba(0x1e1c19cc).into();
+        }
+        lerp_hsla_via_rgba(rgba(0xfdfcfceb).into(), rgba(0x1e1c19cc).into(), t)
     }
 
     /// Tri-Atmosphere capsule surface tint, blending smoothly into Smoked Dark Glass.
     pub fn capsule_glass_surface(&self, atmosphere_t: f32, glass_t: f32) -> Hsla {
+        let g = clamp_unit(glass_t);
+        if g >= 1.0 {
+            return rgb_alpha(0x18161e, 0.80);
+        }
         let base = self.capsule_surface(atmosphere_t);
-        let glass = rgb_alpha(0x18161e, 0.80);
-        lerp_hsla_via_rgba(base, glass, clamp_unit(glass_t))
+        if g <= 0.0 {
+            return base;
+        }
+        lerp_hsla_via_rgba(base, rgb_alpha(0x18161e, 0.80), g)
     }
 
     /// Subtle specular top edge highlight for dark cinema glass surfaces.
     pub fn specular_edge(&self, atmosphere_t: f32) -> Hsla {
         let t = clamp_unit(atmosphere_t);
-        let light: Hsla = rgba(0x0000000f).into();
-        let cinema: Hsla = rgba(0xfffaf417).into();
-        lerp_hsla_via_rgba(light, cinema, t)
+        if t <= 0.0 {
+            return rgba(0x0000000f).into();
+        }
+        if t >= 1.0 {
+            return rgba(0xfffaf417).into();
+        }
+        lerp_hsla_via_rgba(rgba(0x0000000f).into(), rgba(0xfffaf417).into(), t)
     }
 }
 
@@ -230,6 +259,13 @@ pub fn lerp_hsla_via_rgba(a: Hsla, b: Hsla, t: f32) -> Hsla {
 
 /// Continuous palette interpolation along `t` (`0.0 = Editorial Light`, `1.0 = Obsidian Cinema`).
 pub fn lerp_palette(t: f32) -> ZefluxPalette {
+    let t = clamp_unit(t);
+    if t <= 0.0 {
+        return ZefluxPalette::editorial_light();
+    }
+    if t >= 1.0 {
+        return ZefluxPalette::obsidian_cinema();
+    }
     let light = ZefluxPalette::editorial_light();
     let cinema = ZefluxPalette::obsidian_cinema();
     lerp_palette_between(&light, &cinema, t)
@@ -239,12 +275,13 @@ pub fn lerp_palette(t: f32) -> ZefluxPalette {
 /// interpolates `EditorialLight <-> ObsidianCinema` via `atmosphere_t`, then smoothly blends
 /// toward balanced smoked `DarkGlass` via `glass_t`.
 pub fn resolve_palette(atmosphere_t: f32, glass_t: f32) -> ZefluxPalette {
-    let base = lerp_palette(atmosphere_t);
     let g = clamp_unit(glass_t);
+    if g >= 1.0 {
+        return ZefluxPalette::dark_glass();
+    }
+    let base = lerp_palette(atmosphere_t);
     if g <= 0.0 {
         base
-    } else if g >= 1.0 {
-        ZefluxPalette::dark_glass()
     } else {
         let glass = ZefluxPalette::dark_glass();
         lerp_palette_between(&base, &glass, g)

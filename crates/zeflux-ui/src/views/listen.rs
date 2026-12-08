@@ -1,16 +1,20 @@
 use crate::icons::{render_icon, IconKind};
-use crate::state::{ContextMenuOrigin, FeedState, ScrollTarget, ZefluxAppShell};
+use crate::loading::{render_liquid_arc_spinner, render_listen_skeleton};
+use crate::state::{ContextMenuOrigin, FeedState, ScrollTarget, SortMenuTarget, ZefluxAppShell};
 use crate::text::clean_clamp;
 use crate::tooltip::zeflux_tooltip;
 use crate::views::{
-    inner_content_w, is_scrolled_past_top_threshold, render_back_to_top_pill,
-    responsive_list_cols, responsive_sphere_cols, sticky_header_bg,
+    feed_sort_label, inner_content_w, is_scrolled_past_top_threshold, render_back_to_top_pill,
+    render_sort_pill, responsive_list_cols, responsive_sphere_cols, sticky_header_bg,
 };
 use gpui::{
     canvas, div, img, prelude::*, px, rgb, rgba, Context, FontWeight, Hsla, MouseButton, ObjectFit,
     SharedString,
 };
-use zeflux_core::{model::format_duration, MediaItem, PlaybackMode, ZefluxPalette};
+use zeflux_core::{
+    model::format_duration, sort_media_indices_by_feed, FeedSort, MediaItem, PlaybackMode,
+    ZefluxPalette,
+};
 use zeflux_gpu::paint_mini_orb_with_phase;
 
 /// Editorial Light Listen Home backed 100% by real `zeflux-yt` YouTube Music feed,
@@ -37,6 +41,10 @@ pub fn render_listen_view(
     let view_w = content_width.max(320.0);
     let header_bg = sticky_header_bg(shell.atmosphere_t, shell.glass_t);
     let show_back_to_top = is_scrolled_past_top_threshold(&shell.listen_scroll);
+    let listen_loading = matches!(shell.listen_feed, FeedState::Loading);
+    let listen_sort = shell.listen_sort;
+    let loading_phase = shell.loading_anim_phase;
+    let reduced_motion = shell.is_reduced_motion();
 
     div()
         .w(px(view_w))
@@ -85,27 +93,59 @@ pub fn render_listen_view(
                 )
                 .child(
                     div()
-                        .id("listen-refresh-btn")
                         .flex_none()
-                        .w(px(30.0))
-                        .h(px(30.0))
-                        .rounded_full()
-                        .border_1()
-                        .border_color(palette.border_hairline)
                         .flex()
+                        .flex_row()
                         .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .hover(|st| st.bg(palette.plate))
-                        .tooltip(move |_, cx| zeflux_tooltip(s.refresh, None, pal, cx))
-                        .on_click(cx.listener(|shell, _, _, cx| {
-                            shell.refresh_listen_feed(cx);
-                        }))
-                        .child(render_icon(
-                            IconKind::Refresh,
-                            px(14.0),
-                            palette.text_secondary,
-                        )),
+                        .gap(px(8.0))
+                        .child(render_sort_pill(
+                            "listen-sort-pill",
+                            feed_sort_label(listen_sort, &s),
+                            listen_sort != FeedSort::Default,
+                            false,
+                            s.sort_label,
+                            pal,
+                            cx.listener(|shell, ev: &gpui::MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                shell.toggle_sort_popover(SortMenuTarget::Listen, ev.position, cx);
+                            }),
+                        ))
+                        .child(
+                            div()
+                                .id("listen-refresh-btn")
+                                .flex_none()
+                                .w(px(30.0))
+                                .h(px(30.0))
+                                .rounded_full()
+                                .border_1()
+                                .border_color(palette.border_hairline)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover(|st| st.bg(palette.plate))
+                                .tooltip(move |_, cx| zeflux_tooltip(s.refresh, None, pal, cx))
+                                .on_click(cx.listener(|shell, _, _, cx| {
+                                    shell.refresh_listen_feed(cx);
+                                }))
+                                .child(if listen_loading {
+                                    render_liquid_arc_spinner(
+                                        13.0,
+                                        1.6,
+                                        palette.text_secondary,
+                                        loading_phase,
+                                        reduced_motion,
+                                    )
+                                    .into_any_element()
+                                } else {
+                                    render_icon(
+                                        IconKind::Refresh,
+                                        px(14.0),
+                                        palette.text_secondary,
+                                    )
+                                    .into_any_element()
+                                }),
+                        ),
                 ),
         )
         // 2. Scrollable Listen Body
@@ -134,40 +174,14 @@ pub fn render_listen_view(
                         .flex_col()
                         .gap(px(28.0))
                 .child(match &shell.listen_feed {
-                    FeedState::Loading => div()
-                        .w_full()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .gap(px(20.0))
-                        .child(
-                            div()
-                                .w_full()
-                                .min_w_0()
-                                .flex()
-                                .flex_row()
-                                .gap(px(14.0))
-                                .children((0..4).map(|_| {
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .h(px(206.0))
-                                        .rounded(px(20.0))
-                                        .bg(palette.panel)
-                                        .border_1()
-                                        .border_color(palette.border_hairline)
-                                })),
-                        )
-                        .children((0..5).map(|_| {
-                            div()
-                                .w_full()
-                                .h(px(56.0))
-                                .rounded(px(14.0))
-                                .bg(palette.panel)
-                                .border_1()
-                                .border_color(palette.border_hairline)
-                        }))
-                        .into_any_element(),
+                    FeedState::Loading => render_listen_skeleton(
+                        sphere_cols,
+                        loading_phase,
+                        reduced_motion,
+                        palette,
+                        shell.atmosphere_t,
+                    )
+                    .into_any_element(),
                     FeedState::Error(err) => {
                         let err_msg = err.clone();
                         div()
@@ -221,8 +235,13 @@ pub fn render_listen_view(
                         let pick_count = sphere_cols.max(4).min(items.len());
                         let quick_picks: Vec<MediaItem> =
                             items.iter().take(pick_count).cloned().collect();
-                        let releases: Vec<MediaItem> =
+                        let releases_raw: Vec<MediaItem> =
                             items.iter().skip(pick_count).cloned().collect();
+                        let releases: Vec<MediaItem> =
+                            sort_media_indices_by_feed(&releases_raw, shell.listen_sort)
+                                .into_iter()
+                                .map(|idx| releases_raw[idx].clone())
+                                .collect();
                         let pal_copy = *palette;
 
                         let sphere_rows: Vec<Vec<(usize, MediaItem)>> = quick_picks
@@ -517,7 +536,9 @@ pub fn render_listen_view(
                                                     .text_size(px(12.5))
                                                     .text_color(palette.text_secondary)
                                                     .flex()
+                                                    .flex_row()
                                                     .items_center()
+                                                    .gap(px(7.0))
                                                     .when(!loading, |b| {
                                                         b.cursor_pointer()
                                                             .hover(|st| st.bg(palette.plate))
@@ -527,11 +548,16 @@ pub fn render_listen_view(
                                                                 },
                                                             ))
                                                     })
-                                                    .child(if loading {
-                                                        s.loading_more
-                                                    } else {
-                                                        s.load_more
-                                                    }),
+                                                    .when(loading, |b| {
+                                                        b.child(render_liquid_arc_spinner(
+                                                            13.0,
+                                                            1.6,
+                                                            palette.text_secondary,
+                                                            loading_phase,
+                                                            reduced_motion,
+                                                        ))
+                                                    })
+                                                    .child(s.load_more),
                                             ),
                                     )
                                 },
