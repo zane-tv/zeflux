@@ -25,11 +25,11 @@ use zeflux_core::{
     CommentSort, CustomEqPreset, DownloadKind, DownloadRecord, DownloadsSort, DspSettings,
     EcoRenderPolicy, EqPreset, FeedSort, HistoryEntry, HistorySort, KeychainStore,
     LibrarySortPrefs, LocalLibrarySort, LyricLine, MediaItem, PagedComments, PlaybackMode,
-    Playlist, PlaylistListSort, PlaylistTrackSort, SearchSort, SponsorCategory, SponsorSegment,
-    StreamFormat, SubscriptionSort, UpdateInstallMode, UpdateProgress, UpdateRelease,
-    UserPreferences, VideoComment, VideoDetails, VideoQuality, VisualizerMode, ZefluxPalette,
-    ZefluxStore, cubic_bezier_optics, resolve_palette, OPTICS_ATMOSPHERE_MS, SPRING_MORPH,
-    SPRING_SNAPPY,
+    PlaybackOrderPrefs, Playlist, PlaylistListSort, PlaylistTrackSort, RepeatMode, SearchSort,
+    SponsorCategory, SponsorSegment, StreamFormat, SubscriptionSort, UpdateInstallMode,
+    UpdateProgress, UpdateRelease, UserPreferences, VideoComment, VideoDetails, VideoQuality,
+    VisualizerMode, ZefluxPalette, ZefluxStore, cubic_bezier_optics, resolve_palette,
+    OPTICS_ATMOSPHERE_MS, SPRING_MORPH, SPRING_SNAPPY,
 };
 use zeflux_gpu::{
     replace_render_image_slot, scene_seed_from_id, LazyShaderEngine, ShaderRenderRequest,
@@ -255,6 +255,7 @@ pub const MAX_AUTOPLAY_CACHE: usize = 16;
 pub const MAX_AUTOPLAY_RECENT_IDS: usize = 40;
 const AUTOPLAY_ENABLED_PREF_KEY: &str = "autoplay_enabled";
 pub const LIBRARY_SORT_PREFS_KEY: &str = "library_sort_prefs";
+pub const PLAYBACK_ORDER_PREFS_KEY: &str = "playback_order_prefs";
 
 /// Identifies which view/pane triggered the root-level frosted glass Sort Popover (#412).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -760,7 +761,9 @@ pub struct ZefluxAppShell {
     pub pending_exit_os_fullscreen: bool,
     pub video_captions_enabled: bool,
     pub video_fill_mode: bool,
-    pub loop_current_track: bool,
+    pub repeat_mode: RepeatMode,
+    pub shuffle_enabled: bool,
+    pub unshuffled_queue: Option<Vec<MediaItem>>,
     pub video_quality_override: Option<VideoQuality>,
     pub playback_speed: f32,
     pub last_video_click: Option<(Instant, bool)>,
@@ -839,6 +842,12 @@ impl ZefluxAppShell {
         let library_sorts = services
             .store
             .get_pref_raw::<LibrarySortPrefs>(LIBRARY_SORT_PREFS_KEY)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let playback_order = services
+            .store
+            .get_pref_raw::<PlaybackOrderPrefs>(PLAYBACK_ORDER_PREFS_KEY)
             .ok()
             .flatten()
             .unwrap_or_default();
@@ -1093,7 +1102,9 @@ impl ZefluxAppShell {
             pending_exit_os_fullscreen: false,
             video_captions_enabled: false,
             video_fill_mode: false,
-            loop_current_track: false,
+            repeat_mode: playback_order.repeat,
+            shuffle_enabled: playback_order.shuffle,
+            unshuffled_queue: None,
             video_quality_override: None,
             playback_speed: 1.0,
             last_video_click: None,
@@ -1569,6 +1580,7 @@ impl ZefluxAppShell {
         self.channel_feed = FeedState::Loading;
         self.channel_continuation = None;
         self.channel_loading_more = false;
+        self.ensure_tick_loop(cx);
         cx.notify();
 
         let yt = self.services.yt.clone();
@@ -1659,6 +1671,7 @@ impl ZefluxAppShell {
             ChannelVideoSort::Latest
         };
         self.channel_loading_more = true;
+        self.ensure_tick_loop(cx);
         cx.notify();
 
         let yt = self.services.yt.clone();
@@ -2069,12 +2082,23 @@ impl ZefluxAppShell {
         }
     }
 
-    /// Whether reduced motion / power-saving mode is active (`Eco30Fps` or `Suspended0Fps`) (#414).
+    /// Whether reduced motion / completely suspended animations are active (`Suspended0Fps`) (#414, #427).
     #[inline]
     pub fn is_reduced_motion(&self) -> bool {
-        matches!(
-            self.eco_policy,
-            EcoRenderPolicy::Eco30Fps | EcoRenderPolicy::Suspended0Fps
+        self.eco_policy == EcoRenderPolicy::Suspended0Fps
+    }
+
+    /// True while Cinema Video Stage is actively waiting for stream resolution, buffering, OR the
+    /// very first decoded video frame (`video_frame_slot.is_none()` even after audio begins playing) (#427).
+    pub fn is_stage_video_loading(&self) -> bool {
+        compute_stage_video_loading(
+            self.route == ActiveRoute::Stage,
+            self.playback_mode,
+            self.current_item.is_some(),
+            self.playback_error.is_some(),
+            self.is_resolving_stream,
+            self.snapshot.state,
+            self.video_frame_slot.is_some(),
         )
     }
 
@@ -2101,9 +2125,10 @@ impl ZefluxAppShell {
 
     /// True ONLY while an animated loading indicator (2px top comet, shimmer skeleton, or Liquid Arc
     /// spinner) is genuinely visible on screen — drops to `false` -> `0 Hz / 0% CPU` the instant
-    /// loading completes (#414).
+    /// loading completes (#414, #427).
     pub fn has_visible_loading_animation(&self) -> bool {
         self.is_top_progress_active()
+            || self.is_stage_video_loading()
             || (self.current_item.is_some()
                 && (self.is_resolving_stream || self.snapshot.state == PlaybackState::Buffering))
             || (self.route == ActiveRoute::Watch
@@ -2402,6 +2427,7 @@ impl ZefluxAppShell {
         let gen = self.update_check_generation;
         if manual {
             self.update_state = UpdateUiState::Checking;
+            self.ensure_tick_loop(cx);
             cx.notify();
         }
 
@@ -3178,6 +3204,7 @@ impl ZefluxAppShell {
         self.inbox_loading = true;
         self.inbox_loading_more = false;
         self.inbox_continuation = None;
+        self.ensure_tick_loop(cx);
         cx.notify();
         let yt = self.services.yt.clone();
         let filter_shorts = self.settings.filter_shorts;
@@ -3227,6 +3254,7 @@ impl ZefluxAppShell {
             return;
         };
         self.inbox_loading_more = true;
+        self.ensure_tick_loop(cx);
         cx.notify();
         let yt = self.services.yt.clone();
         let filter_shorts = self.settings.filter_shorts;
@@ -3296,6 +3324,7 @@ impl ZefluxAppShell {
             return;
         }
         self.syncing_library = true;
+        self.ensure_tick_loop(cx);
         cx.notify();
         let yt = self.services.yt.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -3344,6 +3373,7 @@ impl ZefluxAppShell {
             self.play_item(item.clone(), PlaybackMode::AudioStudio, true, cx);
         }
         self.radio_loading = true;
+        self.ensure_tick_loop(cx);
         cx.notify();
         let yt = self.services.yt.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -3558,6 +3588,7 @@ impl ZefluxAppShell {
         self.set_watch_slot_state(filter_idx, FeedState::Loading);
         self.set_watch_slot_continuation(filter_idx, None);
         self.set_watch_slot_loading_more(filter_idx, false);
+        self.ensure_tick_loop(cx);
         cx.notify();
 
         let yt = self.services.yt.clone();
@@ -3666,6 +3697,7 @@ impl ZefluxAppShell {
         };
         let gen = self.watch_filter_generations[filter_idx];
         self.set_watch_slot_loading_more(filter_idx, true);
+        self.ensure_tick_loop(cx);
         cx.notify();
 
         let yt = self.services.yt.clone();
@@ -3732,6 +3764,7 @@ impl ZefluxAppShell {
         self.listen_feed = FeedState::Loading;
         self.listen_continuation = None;
         self.listen_loading_more = false;
+        self.ensure_tick_loop(cx);
         cx.notify();
 
         let yt = self.services.yt.clone();
@@ -3783,6 +3816,7 @@ impl ZefluxAppShell {
             return;
         };
         self.listen_loading_more = true;
+        self.ensure_tick_loop(cx);
         cx.notify();
 
         let yt = self.services.yt.clone();
@@ -4021,12 +4055,17 @@ impl ZefluxAppShell {
             self.ensure_thumbnail(thumb, cx);
         }
 
-        // Maintain queue cleanly
+        // Maintain queue cleanly (keeping canonical `unshuffled_queue` in sync when Shuffle is ON)
         if let Some(pos) = self.queue.iter().position(|q| q.id == item.id) {
             self.queue_index = Some(pos);
         } else {
             self.queue.push(item.clone());
             self.queue_index = Some(self.queue.len() - 1);
+            if let Some(ref mut orig) = self.unshuffled_queue {
+                if !orig.iter().any(|q| q.id == item.id) {
+                    orig.push(item.clone());
+                }
+            }
         }
 
         self.current_item = Some(item.clone());
@@ -4049,7 +4088,7 @@ impl ZefluxAppShell {
         self.last_video_pointer_activity = Instant::now();
         self.video_quality_override = None;
         self.last_pointer_activity = Instant::now();
-        self.video_hud_opacity.set_target(1.0);
+        self.video_hud_opacity.snap(0.0);
         self.stage_mode_spring.set_target(match preferred_mode {
             PlaybackMode::CinemaVideo => 0.0,
             PlaybackMode::AudioStudio => 1.0,
@@ -4165,6 +4204,7 @@ impl ZefluxAppShell {
         };
 
         self.is_resolving_stream = true;
+        self.ensure_tick_loop(cx);
         self.sync_shared_bridge();
         cx.notify();
 
@@ -4227,6 +4267,9 @@ impl ZefluxAppShell {
                             let _ = shell.services.store.record_history(&updated, 0.0);
 
                             if let Some(a_url) = audio_url {
+                                let video_fps =
+                                    resolved.video_stream.as_ref().and_then(|s| s.fps);
+                                shell.services.media.set_video_fps_hint(video_fps);
                                 shell.services.media.play_media_with_duration(
                                     a_url,
                                     video_url,
@@ -4442,6 +4485,11 @@ impl ZefluxAppShell {
             self.ensure_thumbnail(u, cx);
         }
         if !self.queue.iter().any(|q| q.id == item.id) {
+            if let Some(ref mut orig) = self.unshuffled_queue {
+                if !orig.iter().any(|q| q.id == item.id) {
+                    orig.push(item.clone());
+                }
+            }
             self.queue.push(item);
             self.set_notice("Added to queue", cx);
             if self.current_item.is_some() {
@@ -4473,6 +4521,16 @@ impl ZefluxAppShell {
             .queue_index
             .map(|i| (i + 1).min(self.queue.len()))
             .unwrap_or(0);
+        if let Some(ref mut orig) = self.unshuffled_queue {
+            orig.retain(|q| q.id != item.id);
+            let orig_insert = self
+                .current_item
+                .as_ref()
+                .and_then(|cur| orig.iter().position(|q| q.id == cur.id))
+                .map(|i| (i + 1).min(orig.len()))
+                .unwrap_or(orig.len());
+            orig.insert(orig_insert, item.clone());
+        }
         self.queue.insert(insert_at, item);
         if self.current_item.is_some() {
             self.prefetch_next_track();
@@ -4764,6 +4822,7 @@ impl ZefluxAppShell {
         let seq = self.video_info_seq;
         self.video_info_loading_for = Some(vid.clone());
         self.video_info_error = None;
+        self.ensure_tick_loop(cx);
         cx.notify();
 
         let yt = self.services.yt.clone();
@@ -4877,6 +4936,7 @@ impl ZefluxAppShell {
         self.comments_error = None;
         self.comments_seq = self.comments_seq.wrapping_add(1);
         let seq = self.comments_seq;
+        self.ensure_tick_loop(cx);
         cx.notify();
 
         let yt = self.services.yt.clone();
@@ -5331,9 +5391,20 @@ impl ZefluxAppShell {
         cx.notify();
     }
 
+    pub fn clear_queue(&mut self, cx: &mut Context<Self>) {
+        self.queue.clear();
+        self.queue_index = None;
+        self.unshuffled_queue = None;
+        self.last_prefetched_video_id = None;
+        cx.notify();
+    }
+
     pub fn remove_from_queue(&mut self, idx: usize, cx: &mut Context<Self>) {
         if idx < self.queue.len() {
-            self.queue.remove(idx);
+            let removed = self.queue.remove(idx);
+            if let Some(ref mut orig) = self.unshuffled_queue {
+                orig.retain(|q| q.id != removed.id);
+            }
             if let Some(cur) = self.queue_index {
                 if cur == idx {
                     self.queue_index = None;
@@ -5341,11 +5412,102 @@ impl ZefluxAppShell {
                     self.queue_index = Some(cur - 1);
                 }
             }
+            if self.current_item.is_some() {
+                self.prefetch_next_track();
+            }
             cx.notify();
         }
     }
 
+    fn fresh_shuffle_seed() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0x9e37_79b9_7f4a_7c15)
+    }
+
+    pub fn save_playback_order_prefs(&self) {
+        let prefs = PlaybackOrderPrefs {
+            repeat: self.repeat_mode,
+            shuffle: self.shuffle_enabled,
+        };
+        let _ = self
+            .services
+            .store
+            .set_pref_raw(PLAYBACK_ORDER_PREFS_KEY, &prefs);
+    }
+
+    /// Cycle `RepeatMode`: `Off -> All -> One -> Off`, persist to SQLite, and refresh prefetch (#434).
+    pub fn cycle_repeat_mode(&mut self, cx: &mut Context<Self>) {
+        self.repeat_mode = self.repeat_mode.next();
+        self.video_hud_menu = None;
+        self.save_playback_order_prefs();
+        self.last_prefetched_video_id = None;
+        if self.current_item.is_some() {
+            self.prefetch_next_track();
+        }
+        self.note_pointer_activity(cx);
+        cx.notify();
+    }
+
+    /// Non-destructive Shuffle toggle (`S`):
+    /// - Turning ON snapshots canonical queue into `unshuffled_queue`, pins the currently playing track
+    ///   at index `0`, and Fisher-Yates shuffles the remaining tracks behind it.
+    /// - Turning OFF restores `unshuffled_queue` seamlessly and re-locates the active track without
+    ///   interrupting playback (#434).
+    pub fn toggle_shuffle(&mut self, cx: &mut Context<Self>) {
+        if !self.shuffle_enabled {
+            self.shuffle_enabled = true;
+            if !self.queue.is_empty() {
+                let cur_id = self.current_item.as_ref().map(|i| i.id.clone());
+                let seed = Self::fresh_shuffle_seed();
+                let original = shuffle_queue_preserving_current(
+                    &mut self.queue,
+                    &mut self.queue_index,
+                    cur_id.as_deref(),
+                    seed,
+                );
+                self.unshuffled_queue = Some(original);
+            }
+        } else {
+            self.shuffle_enabled = false;
+            if let Some(original) = self.unshuffled_queue.take() {
+                let cur_id = self.current_item.as_ref().map(|i| i.id.clone());
+                restore_unshuffled_queue(
+                    &mut self.queue,
+                    &mut self.queue_index,
+                    original,
+                    cur_id.as_deref(),
+                );
+            }
+        }
+        self.save_playback_order_prefs();
+        self.last_prefetched_video_id = None;
+        if self.current_item.is_some() {
+            self.prefetch_next_track();
+        }
+        cx.notify();
+    }
+
+    /// Wrap to index `0` for `RepeatMode::All`, re-shuffling with a non-repeating head when Shuffle is ON.
+    fn wrap_repeat_all_and_play(&mut self, cx: &mut Context<Self>) {
+        if self.queue.is_empty() {
+            return;
+        }
+        if self.shuffle_enabled && self.queue.len() > 1 {
+            let finished_id = self.current_item.as_ref().map(|i| i.id.clone());
+            let seed = Self::fresh_shuffle_seed();
+            reshuffle_queue_for_repeat_wrap(&mut self.queue, finished_id.as_deref(), seed);
+        }
+        if let Some(item) = self.queue.first().cloned() {
+            self.queue_index = Some(0);
+            let mode = self.playback_mode;
+            self.play_item(item, mode, self.route == ActiveRoute::Stage, cx);
+        }
+    }
+
     pub fn play_next(&mut self, cx: &mut Context<Self>) {
+        // Manual Next ALWAYS advances even when RepeatMode::One is active (#434).
         if let Some(next_idx) = self
             .queue_index
             .filter(|&i| i + 1 < self.queue.len())
@@ -5358,18 +5520,13 @@ impl ZefluxAppShell {
                 return;
             }
         }
-        // Seamless Autoplay handoff at end of queue (#248)
-        if self.try_autoplay_handoff(cx) {
+        // RepeatMode::All wraps cleanly to index 0 (OVERRIDING Autoplay; re-shuffles if Shuffle ON)
+        if self.repeat_mode == RepeatMode::All && !self.queue.is_empty() {
+            self.wrap_repeat_all_and_play(cx);
             return;
         }
-        if self.queue.is_empty() {
-            return;
-        }
-        if let Some(item) = self.queue.first().cloned() {
-            self.queue_index = Some(0);
-            let mode = self.playback_mode;
-            self.play_item(item, mode, self.route == ActiveRoute::Stage, cx);
-        }
+        // RepeatMode::Off / One at end of queue -> Autoplay handoff if enabled, else stop cleanly
+        let _ = self.try_autoplay_handoff(cx);
     }
 
     // -------------------------------------------------------------------------
@@ -5501,6 +5658,7 @@ impl ZefluxAppShell {
         let gen_id = self.autoplay_generation;
         self.autoplay_loading = true;
         self.autoplay_loading_more = false;
+        self.ensure_tick_loop(cx);
         cx.notify();
 
         let yt = self.services.yt.clone();
@@ -5579,6 +5737,7 @@ impl ZefluxAppShell {
 
         self.autoplay_loading_more = true;
         let gen_id = self.autoplay_generation;
+        self.ensure_tick_loop(cx);
         cx.notify();
 
         let yt = self.services.yt.clone();
@@ -5627,17 +5786,35 @@ impl ZefluxAppShell {
     /// Background-prefetch the next upcoming YouTube stream (queue next, or Autoplay #1 at end of queue)
     /// so hitting `Next` or transitioning naturally hits the `0.14 ms` warm stream cache (#343).
     pub fn prefetch_next_track(&mut self) {
+        if self.repeat_mode == RepeatMode::One {
+            return;
+        }
         let cur_vid = self
             .current_item
             .as_ref()
             .and_then(|i| i.source.youtube_id());
-        let Some(next_vid) = resolve_next_prefetch_video_id(
-            &self.queue,
-            self.queue_index,
-            self.autoplay_enabled,
-            &self.autoplay_suggestions,
-            cur_vid,
-        ) else {
+        let at_end_of_queue = self
+            .queue_index
+            .is_some_and(|i| i + 1 >= self.queue.len());
+        let next_vid = if at_end_of_queue
+            && self.repeat_mode == RepeatMode::All
+            && !self.shuffle_enabled
+        {
+            self.queue
+                .first()
+                .and_then(|i| i.source.youtube_id())
+                .filter(|&vid| Some(vid) != cur_vid)
+                .map(ToString::to_string)
+        } else {
+            resolve_next_prefetch_video_id(
+                &self.queue,
+                self.queue_index,
+                self.autoplay_enabled && self.repeat_mode != RepeatMode::All,
+                &self.autoplay_suggestions,
+                cur_vid,
+            )
+        };
+        let Some(next_vid) = next_vid else {
             return;
         };
         if self.last_prefetched_video_id.as_deref() == Some(next_vid.as_str()) {
@@ -5653,6 +5830,13 @@ impl ZefluxAppShell {
     /// Promote a suggested Autoplay track into `Your Queue` via trailing `+` button (#248).
     pub fn promote_autoplay_to_queue(&mut self, idx: usize, cx: &mut Context<Self>) {
         if promote_suggestion_to_queue(&mut self.autoplay_suggestions, &mut self.queue, idx) {
+            if let Some(promoted) = self.queue.last().cloned() {
+                if let Some(ref mut orig) = self.unshuffled_queue {
+                    if !orig.iter().any(|q| q.id == promoted.id) {
+                        orig.push(promoted);
+                    }
+                }
+            }
             self.set_notice(self.strings().added_to_queue, cx);
             if self.autoplay_suggestions.len() < 6 {
                 self.load_more_autoplay_suggestions(cx);
@@ -6014,6 +6198,9 @@ impl ZefluxAppShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.is_stage_video_loading() {
+            return;
+        }
         self.note_video_pointer_activity(cx);
         if self.video_hud_menu.is_some() {
             self.video_hud_menu = None;
@@ -6102,6 +6289,9 @@ impl ZefluxAppShell {
             .unwrap_or_else(|| self.strings().quality_auto.to_string());
         self.is_resolving_stream = true;
         self.quality_switching = true;
+        self.video_hud_menu = None;
+        self.video_hud_opacity.snap(0.0);
+        self.ensure_tick_loop(cx);
         cx.notify();
 
         let yt = self.services.yt.clone();
@@ -6147,11 +6337,14 @@ impl ZefluxAppShell {
                             let video_url = resolved.video_stream.as_ref().map(|s| s.url.clone());
                             let dur = (updated.duration_sec > 0.0).then_some(updated.duration_sec);
                             if let Some(a_url) = audio_url {
+                                let video_fps =
+                                    resolved.video_stream.as_ref().and_then(|s| s.fps);
                                 shell.clear_video_slot_pending = true;
                                 shell.video_frame_gen = 0;
                                 shell.active_video_stream = resolved.video_stream.clone();
                                 shell.active_audio_stream = resolved.audio_stream.clone();
                                 shell.current_item = Some(updated);
+                                shell.services.media.set_video_fps_hint(video_fps);
                                 shell.services.media.play_media_from(
                                     a_url,
                                     video_url,
@@ -6159,6 +6352,7 @@ impl ZefluxAppShell {
                                     resume_pos.max(0.0),
                                     shell.playback_mode,
                                 );
+                                shell.ensure_tick_loop(cx);
                                 if !was_playing {
                                     shell.services.media.pause();
                                     shell.paused_since = Some(Instant::now());
@@ -6203,10 +6397,7 @@ impl ZefluxAppShell {
     }
 
     pub fn toggle_loop_track(&mut self, cx: &mut Context<Self>) {
-        self.loop_current_track = !self.loop_current_track;
-        self.video_hud_menu = None;
-        self.note_pointer_activity(cx);
-        cx.notify();
+        self.cycle_repeat_mode(cx);
     }
 
     pub fn set_volume(&mut self, vol: f32, cx: &mut Context<Self>) {
@@ -6716,6 +6907,7 @@ impl ZefluxAppShell {
         self.playlist_import_input_active = false;
         self.input_marked_range = None;
         window.focus(&self.focus_handle);
+        self.ensure_tick_loop(cx);
         cx.notify();
 
         let yt = self.services.yt.clone();
@@ -6818,6 +7010,7 @@ impl ZefluxAppShell {
         let gen = self.remote_playlist_fetch_generation;
         self.remote_playlist_preview_loading = true;
         self.remote_playlist_loading_more = false;
+        self.ensure_tick_loop(cx);
         cx.notify();
 
         let yt = self.services.yt.clone();
@@ -6922,6 +7115,7 @@ impl ZefluxAppShell {
         };
 
         self.playlist_resync_busy = true;
+        self.ensure_tick_loop(cx);
         cx.notify();
 
         let yt = self.services.yt.clone();
@@ -7015,6 +7209,7 @@ impl ZefluxAppShell {
             };
             self.remote_playlist_loading_more = true;
             let gen = self.remote_playlist_fetch_generation;
+            self.ensure_tick_loop(cx);
             cx.notify();
 
             let yt = self.services.yt.clone();
@@ -7076,6 +7271,7 @@ impl ZefluxAppShell {
                 return;
             };
             self.remote_playlist_loading_more = true;
+            self.ensure_tick_loop(cx);
             cx.notify();
 
             let yt = self.services.yt.clone();
@@ -7140,7 +7336,7 @@ impl ZefluxAppShell {
         }
     }
 
-    /// Play all tracks in a playlist immediately (with optional Fisher-Yates shuffle) (#324).
+    /// Play all tracks in a playlist immediately (non-destructively honoring Shuffle) (#324, #434).
     pub fn play_playlist_tracks(
         &mut self,
         mut items: Vec<MediaItem>,
@@ -7150,12 +7346,23 @@ impl ZefluxAppShell {
         if items.is_empty() {
             return;
         }
-        if shuffle && items.len() > 1 {
-            let seed = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos() as u64)
-                .unwrap_or(0x9e37_79b9_7f4a_7c15);
-            shuffle_tracks_with_seed(&mut items, seed);
+        let canonical = items.clone();
+        if shuffle {
+            self.shuffle_enabled = true;
+            self.save_playback_order_prefs();
+            if items.len() > 1 {
+                let seed = Self::fresh_shuffle_seed();
+                shuffle_tracks_with_seed(&mut items, seed);
+            }
+            self.unshuffled_queue = Some(canonical);
+        } else if self.shuffle_enabled {
+            if items.len() > 1 {
+                let seed = Self::fresh_shuffle_seed();
+                shuffle_tracks_with_seed(&mut items[1..], seed);
+            }
+            self.unshuffled_queue = Some(canonical);
+        } else {
+            self.unshuffled_queue = None;
         }
         let first = items[0].clone();
         let mode = if first.is_music {
@@ -7168,7 +7375,7 @@ impl ZefluxAppShell {
         self.play_item(first, mode, true, cx);
     }
 
-    /// Append deduplicated playlist tracks into `Your Queue` (#324).
+    /// Append deduplicated playlist tracks into `Your Queue` (#324, #434).
     pub fn enqueue_playlist_tracks(&mut self, items: &[MediaItem], cx: &mut Context<Self>) {
         if items.is_empty() {
             return;
@@ -7177,6 +7384,11 @@ impl ZefluxAppShell {
         let mut added = 0usize;
         for item in items {
             if seen.insert(item.id.clone()) {
+                if let Some(ref mut orig) = self.unshuffled_queue {
+                    if !orig.iter().any(|q| q.id == item.id) {
+                        orig.push(item.clone());
+                    }
+                }
                 self.queue.push(item.clone());
                 added += 1;
             }
@@ -7466,6 +7678,7 @@ impl ZefluxAppShell {
         let music_only = self.cmd_music_only;
         let yt = self.services.yt.clone();
         let rt = Arc::clone(&self.services.runtime);
+        self.ensure_tick_loop(cx);
         cx.notify();
 
         cx.spawn(async move |this, cx| {
@@ -7527,6 +7740,7 @@ impl ZefluxAppShell {
             return;
         }
         self.cmd_loading_more = true;
+        self.ensure_tick_loop(cx);
         cx.notify();
         let seq = self.cmd_search_seq;
         let music_only = self.cmd_music_only;
@@ -7926,9 +8140,7 @@ impl ZefluxAppShell {
     /// marquee/orb animation. When `false`, the timer exits completely (`0` wakeups, `0%` GPU).
     pub fn needs_live_tick(&self) -> bool {
         self.has_active_ui_animations()
-            || (self.has_visible_loading_animation()
-                && self.window_is_active
-                && !self.is_reduced_motion())
+            || (self.has_visible_loading_animation() && !self.is_reduced_motion())
             || self
                 .context_menu
                 .as_ref()
@@ -8029,8 +8241,7 @@ impl ZefluxAppShell {
             surface_hovered: self.video_surface_hovered,
             video_fullscreen: self.video_fullscreen,
             is_playing: self.snapshot.is_playing,
-            is_loading: self.is_resolving_stream
-                || self.snapshot.state == PlaybackState::Buffering,
+            is_loading: self.is_stage_video_loading(),
             pointer_recent: self.last_video_pointer_activity.elapsed()
                 < Duration::from_millis(2500),
         })
@@ -8143,12 +8354,14 @@ impl ZefluxAppShell {
                 .as_ref()
                 .is_some_and(|i| i.title.chars().count() > 26);
 
-        let loading_anim_active = self.has_visible_loading_animation()
-            && self.window_is_active
-            && !self.is_reduced_motion();
+        let loading_tick_ms = compute_loading_tick_interval_ms(
+            self.has_visible_loading_animation(),
+            self.window_is_active,
+            self.eco_policy,
+        );
         let interval = compute_adaptive_tick_interval_ms(
             self.has_active_ui_animations(),
-            self.window_is_active || pip_live,
+            self.window_is_active || pip_live || on_stage_video,
             on_stage_active,
             audio_live,
             marquee_active,
@@ -8156,14 +8369,22 @@ impl ZefluxAppShell {
             self.active_downloads_count() > 0 || self.is_resolving_stream,
             self.eco_policy,
         );
-        // Editorial Loading Animations run smoothly at 60Hz (16ms) strictly while visible,
-        // and Zero-Shader Pulse & Cinema Video cap cleanly at 60Hz (16ms) (#405, #414).
-        if loading_anim_active && !on_stage_wgpu_shader && !self.has_active_ui_animations() {
-            16
-        } else if (on_stage_pulse || on_stage_video)
-            && !on_stage_wgpu_shader
-            && !self.has_active_ui_animations()
+        // Cinema Video Stage polls at 8ms (120Hz phase-lock when focused, 16ms when unfocused
+        // split-screen) so 24/25/30fps frames land on the exact next VSync without 16ms beat judder;
+        // `on_tick` only repaints when `frame.generation` advances (#428).
+        // Editorial Loading Animations run at 60Hz (16ms focused) / 30Hz (33ms unfocused or Eco30Fps)
+        // strictly while visible — dropping to 0Hz/0% CPU the instant loading settles (#414, #427, #437).
+        if on_stage_video && !self.has_active_ui_animations() {
+            if self.window_is_active {
+                interval.min(8)
+            } else {
+                16
+            }
+        } else if let Some(load_ms) =
+            loading_tick_ms.filter(|_| !on_stage_wgpu_shader && !self.has_active_ui_animations())
         {
+            load_ms
+        } else if on_stage_pulse && !on_stage_wgpu_shader && !self.has_active_ui_animations() {
             interval.max(16)
         } else {
             interval
@@ -8282,12 +8503,10 @@ impl ZefluxAppShell {
             dirty = true;
         }
 
-        // Editorial Loading Animations (`60 Hz` strictly while visible & active; `0 Hz` idle) (#414)
-        if self.has_visible_loading_animation()
-            && self.window_is_active
-            && !self.is_reduced_motion()
-        {
-            self.loading_anim_phase = (self.loading_anim_phase + dt * 0.78).rem_euclid(1.0);
+        // Editorial Loading Animations (`60 Hz` focused / `30 Hz` unfocused split-screen strictly while
+        // loading is visible; drops immediately to `0 Hz / 0% CPU` once settled) (#414, #427, #437).
+        if self.has_visible_loading_animation() && !self.is_reduced_motion() {
+            self.loading_anim_phase = (self.loading_anim_phase + dt * 1.12).rem_euclid(1.0);
             dirty = true;
         }
 
@@ -8353,10 +8572,9 @@ impl ZefluxAppShell {
         for (smooth, target) in self.aura_rgb_smooth.iter_mut().zip(target_aura.iter()) {
             *smooth += (*target - *smooth) * aura_alpha;
         }
-        if self.window_is_active
-            && self.route == ActiveRoute::Stage
-            && self.playback_mode == PlaybackMode::CinemaVideo
-        {
+        // Poll live Cinema Video frame generation even when unfocused (split-screen playback),
+        // repainting strictly when `frame.generation` advances (#428).
+        if self.route == ActiveRoute::Stage && self.playback_mode == PlaybackMode::CinemaVideo {
             if let Some(frame) = self.services.media.latest_video_frame() {
                 if frame.generation != self.video_frame_gen {
                     dirty = true;
@@ -8543,30 +8761,43 @@ impl ZefluxAppShell {
                 dirty = true;
             }
             AutoAdvanceDecision::Advance => {
-                if self.loop_current_track {
-                    self.track_play_started_at = None;
-                    self.seek_to(0.0, cx);
-                    self.services.media.play();
-                    self.paused_since = None;
-                    self.snapshot = self.services.media.snapshot();
-                    dirty = true;
-                } else {
-                    let saved_short_ends = self.consecutive_short_ends;
-                    let has_next_in_queue = self
-                        .queue_index
-                        .is_some_and(|i| i + 1 < self.queue.len());
-                    if has_next_in_queue {
-                        self.play_next(cx);
-                        self.consecutive_short_ends = saved_short_ends;
+                let saved_short_ends = self.consecutive_short_ends;
+                match resolve_track_end_action(
+                    self.repeat_mode,
+                    self.shuffle_enabled,
+                    self.queue.len(),
+                    self.queue_index,
+                    self.autoplay_enabled,
+                ) {
+                    TrackEndAction::LoopCurrent => {
+                        self.track_play_started_at = None;
+                        self.seek_to(0.0, cx);
+                        self.services.media.play();
+                        self.paused_since = None;
+                        self.snapshot = self.services.media.snapshot();
                         dirty = true;
-                    } else if self.try_autoplay_handoff(cx) {
-                        self.consecutive_short_ends = saved_short_ends;
-                        dirty = true;
-                    } else if self.queue.len() > 1 {
-                        self.play_next(cx);
+                    }
+                    TrackEndAction::PlayQueueIndex(next_idx) => {
+                        if let Some(item) = self.queue.get(next_idx).cloned() {
+                            self.queue_index = Some(next_idx);
+                            let mode = self.playback_mode;
+                            self.play_item(item, mode, self.route == ActiveRoute::Stage, cx);
+                            self.consecutive_short_ends = saved_short_ends;
+                            dirty = true;
+                        }
+                    }
+                    TrackEndAction::WrapRepeatAll { .. } => {
+                        self.wrap_repeat_all_and_play(cx);
                         self.consecutive_short_ends = saved_short_ends;
                         dirty = true;
                     }
+                    TrackEndAction::TryAutoplay => {
+                        if self.try_autoplay_handoff(cx) {
+                            self.consecutive_short_ends = saved_short_ends;
+                            dirty = true;
+                        }
+                    }
+                    TrackEndAction::Stop => {}
                 }
             }
         }
@@ -9134,14 +9365,51 @@ pub struct VideoHudOpacityInputs {
     pub pointer_recent: bool,
 }
 
-/// Pure, deterministic HUD visibility rules (#217):
-/// - Outside Cinema Stage -> always `0.0`.
+/// Pure tick-interval selector for visible loading animations (`16ms` focused / `33ms` unfocused
+/// or `Eco30Fps` / `None` when settled or `Suspended0Fps` -> `0 Hz / 0% CPU`) (#427, #437).
+pub fn compute_loading_tick_interval_ms(
+    has_visible_loading: bool,
+    window_is_active: bool,
+    eco_policy: EcoRenderPolicy,
+) -> Option<u64> {
+    if !has_visible_loading || eco_policy == EcoRenderPolicy::Suspended0Fps {
+        return None;
+    }
+    if window_is_active && eco_policy != EcoRenderPolicy::Eco30Fps {
+        Some(16)
+    } else {
+        Some(33)
+    }
+}
+
+/// Pure check for whether the Cinema Video Stage is actively loading (resolving, buffering, or
+/// still waiting for the first decoded video frame even after audio has started playing) (#427).
+pub fn compute_stage_video_loading(
+    on_stage: bool,
+    playback_mode: PlaybackMode,
+    has_current_item: bool,
+    has_playback_error: bool,
+    is_resolving_stream: bool,
+    playback_state: PlaybackState,
+    has_video_frame: bool,
+) -> bool {
+    on_stage
+        && playback_mode == PlaybackMode::CinemaVideo
+        && has_current_item
+        && !has_playback_error
+        && (is_resolving_stream
+            || playback_state == PlaybackState::Buffering
+            || !has_video_frame)
+}
+
+/// Pure, deterministic HUD visibility rules (#217, #427):
+/// - Outside Cinema Stage OR while Stage video is actively loading -> always `0.0` (never covers spinner!).
 /// - Explicitly dismissed by clicking outside (with no popover open) -> immediately `0.0` (even paused).
 /// - Popover open / HUD hovered / scrubbing -> always `1.0`.
 /// - Pointer left video stage (windowed mode) -> `0.0` so controls fade out cleanly instead of lingering.
-/// - Inside video stage or Video-Only Fullscreen -> visible when paused/loading or within 2.5s of motion.
+/// - Inside video stage or Video-Only Fullscreen -> visible when paused or within 2.5s of motion.
 pub fn compute_video_hud_target_opacity(i: VideoHudOpacityInputs) -> f32 {
-    if !i.on_cinema_stage {
+    if !i.on_cinema_stage || i.is_loading {
         return 0.0;
     }
     if i.dismissed && !i.menu_open {
@@ -9153,7 +9421,7 @@ pub fn compute_video_hud_target_opacity(i: VideoHudOpacityInputs) -> f32 {
     if !i.surface_hovered && !i.video_fullscreen {
         return 0.0;
     }
-    if !i.is_playing || i.is_loading || i.pointer_recent {
+    if !i.is_playing || i.pointer_recent {
         1.0
     } else {
         0.0
@@ -9288,6 +9556,107 @@ pub fn shuffle_tracks_with_seed<T>(items: &mut [T], seed: u64) {
         state ^= state << 17;
         let j = (state as usize) % (i + 1);
         items.swap(i, j);
+    }
+}
+
+/// Non-destructively snapshot `queue`, pin the active track at index `0`, and Fisher-Yates shuffle
+/// the remaining tracks behind it so `Up Next` previews the live shuffled order (#434).
+pub fn shuffle_queue_preserving_current(
+    queue: &mut Vec<MediaItem>,
+    queue_index: &mut Option<usize>,
+    current_id: Option<&str>,
+    seed: u64,
+) -> Vec<MediaItem> {
+    let original = queue.clone();
+    if queue.is_empty() {
+        return original;
+    }
+    let active_pos = (*queue_index)
+        .filter(|&i| i < queue.len())
+        .or_else(|| current_id.and_then(|cid| queue.iter().position(|it| it.id == cid)));
+    if let Some(pos) = active_pos {
+        let active = queue.remove(pos);
+        if queue.len() > 1 {
+            shuffle_tracks_with_seed(queue, seed);
+        }
+        queue.insert(0, active);
+        *queue_index = Some(0);
+    } else if queue.len() > 1 {
+        shuffle_tracks_with_seed(queue, seed);
+    }
+    original
+}
+
+/// Restore `unshuffled` order seamlessly and re-locate the active track without interrupting playback (#434).
+pub fn restore_unshuffled_queue(
+    queue: &mut Vec<MediaItem>,
+    queue_index: &mut Option<usize>,
+    unshuffled: Vec<MediaItem>,
+    current_id: Option<&str>,
+) {
+    *queue = unshuffled;
+    *queue_index = current_id.and_then(|cid| queue.iter().position(|it| it.id == cid));
+}
+
+/// Re-shuffle `queue` when wrapping around under `RepeatMode::All + Shuffle`, guaranteeing
+/// `queue[0].id != last_finished_id` whenever `queue.len() > 1` has another distinct track (#434).
+pub fn reshuffle_queue_for_repeat_wrap(
+    queue: &mut [MediaItem],
+    last_finished_id: Option<&str>,
+    seed: u64,
+) {
+    if queue.len() <= 1 {
+        return;
+    }
+    shuffle_tracks_with_seed(queue, seed);
+    if let Some(finished_id) = last_finished_id {
+        if queue[0].id == finished_id {
+            if let Some(alt_idx) = queue.iter().enumerate().skip(1).find_map(|(i, item)| {
+                (item.id != finished_id).then_some(i)
+            }) {
+                queue.swap(0, alt_idx);
+            }
+        }
+    }
+}
+
+/// Pure end-of-track playback transition matching Spotify / Apple Music semantics (#434).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrackEndAction {
+    LoopCurrent,
+    PlayQueueIndex(usize),
+    WrapRepeatAll { reshuffle: bool },
+    TryAutoplay,
+    Stop,
+}
+
+/// Determine the exact end-of-track transition for `(repeat, shuffle, queue, autoplay)` (#434):
+/// - `RepeatMode::One`: loop current track from `0.0`.
+/// - Mid-queue (`queue_index + 1 < queue_len`): advance to `queue_index + 1`.
+/// - End of queue + `RepeatMode::All`: wrap to index `0` (OVERRIDING Autoplay; re-shuffles if Shuffle ON).
+/// - End of queue + `RepeatMode::Off`: hand off to Autoplay if enabled, otherwise stop cleanly (no wrap).
+pub fn resolve_track_end_action(
+    repeat: RepeatMode,
+    shuffle_enabled: bool,
+    queue_len: usize,
+    queue_index: Option<usize>,
+    autoplay_enabled: bool,
+) -> TrackEndAction {
+    if repeat == RepeatMode::One {
+        return TrackEndAction::LoopCurrent;
+    }
+    if let Some(next_idx) = queue_index.filter(|&i| i + 1 < queue_len).map(|i| i + 1) {
+        return TrackEndAction::PlayQueueIndex(next_idx);
+    }
+    if repeat == RepeatMode::All && queue_len > 0 {
+        return TrackEndAction::WrapRepeatAll {
+            reshuffle: shuffle_enabled && queue_len > 1,
+        };
+    }
+    if autoplay_enabled {
+        TrackEndAction::TryAutoplay
+    } else {
+        TrackEndAction::Stop
     }
 }
 
@@ -9651,15 +10020,92 @@ mod tests {
             }),
             1.0
         );
+        // While video is loading (resolving, buffering, or waiting for frame 0), HUD MUST stay 0.0
+        // even when hovered, paused, or menu_open — never overlapping the centered Liquid Arc Ring (#427).
         assert_eq!(
             compute_video_hud_target_opacity(VideoHudOpacityInputs {
-                surface_hovered: false,
-                video_fullscreen: true,
-                pointer_recent: false,
+                is_loading: true,
+                is_playing: false,
+                surface_hovered: true,
+                hud_hovered: true,
+                menu_open: true,
+                pointer_recent: true,
                 ..base
             }),
             0.0
         );
+    }
+
+    #[test]
+    fn stage_video_loading_keeps_spinner_alive_until_first_frame_and_parks_idle_after() {
+        // Audio already Playing, resolving finished, BUT video_frame_slot is still None -> MUST be loading!
+        let loading_pre_frame0 = compute_stage_video_loading(
+            true,
+            PlaybackMode::CinemaVideo,
+            true,
+            false,
+            false,
+            PlaybackState::Playing,
+            false,
+        );
+        assert!(loading_pre_frame0);
+        assert_eq!(
+            compute_video_hud_target_opacity(VideoHudOpacityInputs {
+                on_cinema_stage: true,
+                dismissed: false,
+                menu_open: false,
+                hud_hovered: true,
+                scrubber_dragging: false,
+                surface_hovered: true,
+                video_fullscreen: false,
+                is_playing: true,
+                is_loading: loading_pre_frame0,
+                pointer_recent: true,
+            }),
+            0.0
+        );
+
+        // Once first video frame lands (has_video_frame=true) and not buffering/resolving -> flips false (0 FPS idle preserved!)
+        let settled_playing = compute_stage_video_loading(
+            true,
+            PlaybackMode::CinemaVideo,
+            true,
+            false,
+            false,
+            PlaybackState::Playing,
+            true,
+        );
+        assert!(!settled_playing);
+        let settled_paused = compute_stage_video_loading(
+            true,
+            PlaybackMode::CinemaVideo,
+            true,
+            false,
+            false,
+            PlaybackState::Paused,
+            true,
+        );
+        assert!(!settled_paused);
+        // Playback error clears loading backdrop so error state isn't stuck spinning
+        assert!(!compute_stage_video_loading(
+            true,
+            PlaybackMode::CinemaVideo,
+            true,
+            true,
+            false,
+            PlaybackState::Error,
+            false,
+        ));
+        // AudioStudio never counts as Cinema Video Stage loading
+        assert!(!compute_stage_video_loading(
+            true,
+            PlaybackMode::AudioStudio,
+            true,
+            false,
+            false,
+            PlaybackState::Playing,
+            false,
+        ));
     }
 
     #[test]
@@ -10057,5 +10503,145 @@ mod tests {
             .expect("load prefs")
             .expect("prefs present");
         assert_eq!(loaded, prefs);
+    }
+
+    #[test]
+    fn playback_order_prefs_roundtrip_via_sqlite_store() {
+        let store = ZefluxStore::open_in_memory().expect("in-memory store");
+        let prefs = PlaybackOrderPrefs {
+            repeat: RepeatMode::All,
+            shuffle: true,
+        };
+        store
+            .set_pref_raw(PLAYBACK_ORDER_PREFS_KEY, &prefs)
+            .expect("save playback order prefs");
+        let loaded: PlaybackOrderPrefs = store
+            .get_pref_raw(PLAYBACK_ORDER_PREFS_KEY)
+            .expect("load playback order prefs")
+            .expect("playback order prefs present");
+        assert_eq!(loaded, prefs);
+    }
+
+    #[test]
+    fn repeat_mode_end_of_track_rules_cover_off_all_and_one() {
+        // RepeatMode::One always loops current track even mid-queue or with Autoplay ON
+        assert_eq!(
+            resolve_track_end_action(RepeatMode::One, false, 3, Some(0), true),
+            TrackEndAction::LoopCurrent
+        );
+        // Mid-queue advances to next track under Off or All
+        assert_eq!(
+            resolve_track_end_action(RepeatMode::Off, false, 3, Some(0), true),
+            TrackEndAction::PlayQueueIndex(1)
+        );
+        assert_eq!(
+            resolve_track_end_action(RepeatMode::All, true, 3, Some(1), true),
+            TrackEndAction::PlayQueueIndex(2)
+        );
+        // End of queue under RepeatMode::All OVERRIDES Autoplay and wraps (reshuffling iff Shuffle ON)
+        assert_eq!(
+            resolve_track_end_action(RepeatMode::All, false, 3, Some(2), true),
+            TrackEndAction::WrapRepeatAll { reshuffle: false }
+        );
+        assert_eq!(
+            resolve_track_end_action(RepeatMode::All, true, 3, Some(2), true),
+            TrackEndAction::WrapRepeatAll { reshuffle: true }
+        );
+        // End of queue under RepeatMode::Off hands off to Autoplay if enabled, else STOPS cleanly (no wrap!)
+        assert_eq!(
+            resolve_track_end_action(RepeatMode::Off, false, 3, Some(2), true),
+            TrackEndAction::TryAutoplay
+        );
+        assert_eq!(
+            resolve_track_end_action(RepeatMode::Off, false, 3, Some(2), false),
+            TrackEndAction::Stop
+        );
+    }
+
+    #[test]
+    fn non_destructive_shuffle_pins_current_and_restores_exact_order() {
+        let mut queue = vec![
+            test_yt_item("aaa00000001", "Track 1", 180.0, true),
+            test_yt_item("bbb00000002", "Track 2", 190.0, true),
+            test_yt_item("ccc00000003", "Track 3", 200.0, true),
+            test_yt_item("ddd00000004", "Track 4", 210.0, true),
+            test_yt_item("eee00000005", "Track 5", 220.0, true),
+        ];
+        let original_ids: Vec<String> = queue.iter().map(|i| i.id.clone()).collect();
+        let mut q_idx = Some(2); // Track 3 currently playing
+
+        // Turn Shuffle ON -> Track 3 pinned at index 0, remaining 4 shuffled behind it
+        let snapshot =
+            shuffle_queue_preserving_current(&mut queue, &mut q_idx, Some("yt:ccc00000003"), 42);
+        assert_eq!(q_idx, Some(0));
+        assert_eq!(queue[0].id, "yt:ccc00000003");
+        assert_eq!(queue.len(), 5);
+        assert_eq!(
+            snapshot.iter().map(|i| i.id.clone()).collect::<Vec<_>>(),
+            original_ids
+        );
+
+        // Turn Shuffle OFF -> restores exact canonical order and locates Track 3 at index 2!
+        restore_unshuffled_queue(&mut queue, &mut q_idx, snapshot, Some("yt:ccc00000003"));
+        assert_eq!(queue.iter().map(|i| i.id.clone()).collect::<Vec<_>>(), original_ids);
+        assert_eq!(q_idx, Some(2));
+    }
+
+    #[test]
+    fn repeat_all_shuffle_wrap_never_repeats_just_finished_track_at_index_zero() {
+        let base = vec![
+            test_yt_item("trk00000001", "One", 180.0, true),
+            test_yt_item("trk00000002", "Two", 180.0, true),
+            test_yt_item("trk00000003", "Three", 180.0, true),
+        ];
+        for seed in 1u64..=32 {
+            let mut q = base.clone();
+            reshuffle_queue_for_repeat_wrap(&mut q, Some("yt:trk00000003"), seed);
+            assert_ne!(
+                q[0].id, "yt:trk00000003",
+                "seed {seed} repeated just-finished track at index 0"
+            );
+            assert_eq!(q.len(), 3);
+        }
+    }
+
+    #[test]
+    fn loading_animation_ticks_even_when_unfocused_and_parks_at_zero_when_settled() {
+        let stage_loading = compute_stage_video_loading(
+            true,
+            PlaybackMode::CinemaVideo,
+            true,
+            false,
+            false,
+            PlaybackState::Playing,
+            false,
+        );
+        assert!(stage_loading);
+        // Focused -> 60Hz (16ms); unfocused split-screen -> 30Hz (33ms, NEVER frozen!)
+        assert_eq!(
+            compute_loading_tick_interval_ms(stage_loading, true, EcoRenderPolicy::Full120Fps),
+            Some(16)
+        );
+        assert_eq!(
+            compute_loading_tick_interval_ms(stage_loading, false, EcoRenderPolicy::Full120Fps),
+            Some(33)
+        );
+        assert_eq!(
+            compute_loading_tick_interval_ms(stage_loading, true, EcoRenderPolicy::Eco30Fps),
+            Some(33)
+        );
+        assert_eq!(
+            compute_loading_tick_interval_ms(stage_loading, true, EcoRenderPolicy::Suspended0Fps),
+            None
+        );
+        // Settled (no loading visible) -> None (0Hz / 0% CPU preserved!)
+        assert_eq!(
+            compute_loading_tick_interval_ms(false, true, EcoRenderPolicy::Full120Fps),
+            None
+        );
+        assert_eq!(
+            compute_loading_tick_interval_ms(false, false, EcoRenderPolicy::Full120Fps),
+            None
+        );
     }
 }

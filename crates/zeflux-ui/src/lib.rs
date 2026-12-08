@@ -26,11 +26,11 @@ pub use macos_window::{configure_floating_pip_window, configure_frameless_macos_
 pub use state::{ActiveRoute, InspectorTab, LibraryTab, SettingsTab, ZefluxAppShell, ZefluxServices};
 
 use crate::actions::{
-    CycleVisualizer, DismissModal, FocusSearch, MorphPlaybackMode, NavLibrary, NavListen,
-    NavStage, NavWatch, OpenSettings, QuitApp, SeekBackward, SeekForward, ToggleAtmosphere,
-    ToggleCommandPalette, ToggleFullscreen, ToggleInspector, ToggleMute, TogglePip,
-    TogglePlayPause, ToggleRail, UndoSponsorSkip, VizAurora, VizLyrics, VizOrb, VizPulse, VizSilk,
-    VolumeDown, VolumeUp,
+    CycleRepeatMode, CycleVisualizer, DismissModal, FocusSearch, MorphPlaybackMode, NavLibrary,
+    NavListen, NavStage, NavWatch, OpenSettings, QuitApp, SeekBackward, SeekForward,
+    ToggleAtmosphere, ToggleCommandPalette, ToggleFullscreen, ToggleInspector, ToggleMute,
+    TogglePip, TogglePlayPause, ToggleRail, ToggleShuffle, UndoSponsorSkip, VizAurora, VizLyrics,
+    VizOrb, VizPulse, VizSilk, VolumeDown, VolumeUp,
 };
 use gpui::{canvas, div, prelude::*, px, rgb, Context, Hsla, MouseButton, Render, Rgba, Window};
 use zeflux_core::{
@@ -214,6 +214,12 @@ impl Render for ZefluxAppShell {
                 }))
                 .on_action(cx.listener(|shell, _: &ToggleMute, _, cx| {
                     shell.toggle_mute_volume(cx);
+                }))
+                .on_action(cx.listener(|shell, _: &CycleRepeatMode, _, cx| {
+                    shell.cycle_repeat_mode(cx);
+                }))
+                .on_action(cx.listener(|shell, _: &ToggleShuffle, _, cx| {
+                    shell.toggle_shuffle(cx);
                 }))
                 .on_action(cx.listener(|shell, _: &UndoSponsorSkip, _, cx| {
                     shell.undo_sponsor_skip(cx);

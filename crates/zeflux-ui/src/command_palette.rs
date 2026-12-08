@@ -1122,7 +1122,7 @@ pub fn render_about_modal(
                             div()
                                 .text_size(px(12.0))
                                 .text_color(palette.text_muted)
-                                .child("v0.2.0"),
+                                .child(concat!("v", env!("CARGO_PKG_VERSION"))),
                         ),
                 )
                 .child(

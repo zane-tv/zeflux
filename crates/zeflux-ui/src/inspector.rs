@@ -17,7 +17,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 use zeflux_core::{
     lerp_palette, model::format_duration, parse_rich_text, theme::lerp_hsla_via_rgba, CommentSort,
-    EqPreset, PlaybackMode, RichTextSegment, VideoComment, ZefluxPalette, EQ_BAND_LABELS,
+    EqPreset, PlaybackMode, RepeatMode, RichTextSegment, VideoComment, ZefluxPalette,
+    EQ_BAND_LABELS,
 };
 use zeflux_gpu::{
     eq_curve_hit_test, paint_eq_curve_pro, paint_glass_panel_rim, paint_mini_orb_with_phase,
@@ -2012,11 +2013,121 @@ fn render_queue_tab(
                         .text_color(palette.text_primary)
                         .child(format!("{} ({})", s.your_queue, shell.queue.len())),
                 )
-                .child(
+                .child({
+                    let shuffle_on = shell.shuffle_enabled;
+                    let repeat_mode = shell.repeat_mode;
+                    let shuffle_tip = if shuffle_on {
+                        s.tt_shuffle_on
+                    } else {
+                        s.tt_shuffle_off
+                    };
+                    let repeat_tip = match repeat_mode {
+                        RepeatMode::Off => s.tt_repeat_off,
+                        RepeatMode::All => s.tt_repeat_all,
+                        RepeatMode::One => s.tt_repeat_one,
+                    };
                     div()
                         .flex()
                         .flex_row()
-                        .gap(px(5.0))
+                        .items_center()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .id("insp-queue-shuffle")
+                                .w(px(24.0))
+                                .h(px(24.0))
+                                .relative()
+                                .rounded_full()
+                                .bg(if shuffle_on {
+                                    palette.plate
+                                } else {
+                                    rgba(0x00000000).into()
+                                })
+                                .border_1()
+                                .border_color(if shuffle_on {
+                                    palette.border_strong
+                                } else {
+                                    palette.border_hairline
+                                })
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover(|st| st.bg(palette.plate))
+                                .tooltip(move |_, cx| {
+                                    zeflux_tooltip(shuffle_tip, Some("S"), pal, cx)
+                                })
+                                .on_click(cx.listener(|shell, _, _, cx| {
+                                    shell.toggle_shuffle(cx);
+                                }))
+                                .child(render_icon(
+                                    IconKind::Shuffle,
+                                    px(11.5),
+                                    if shuffle_on {
+                                        palette.spark_violet
+                                    } else {
+                                        palette.text_secondary
+                                    },
+                                )),
+                        )
+                        .child(
+                            div()
+                                .id("insp-queue-repeat")
+                                .w(px(24.0))
+                                .h(px(24.0))
+                                .relative()
+                                .rounded_full()
+                                .bg(if repeat_mode.is_active() {
+                                    palette.plate
+                                } else {
+                                    rgba(0x00000000).into()
+                                })
+                                .border_1()
+                                .border_color(if repeat_mode.is_active() {
+                                    palette.border_strong
+                                } else {
+                                    palette.border_hairline
+                                })
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover(|st| st.bg(palette.plate))
+                                .tooltip(move |_, cx| {
+                                    zeflux_tooltip(repeat_tip, Some("R"), pal, cx)
+                                })
+                                .on_click(cx.listener(|shell, _, _, cx| {
+                                    shell.cycle_repeat_mode(cx);
+                                }))
+                                .child(render_icon(
+                                    IconKind::Loop,
+                                    px(11.5),
+                                    if repeat_mode.is_active() {
+                                        palette.spark_violet
+                                    } else {
+                                        palette.text_secondary
+                                    },
+                                ))
+                                .when(repeat_mode == RepeatMode::One, |b| {
+                                    b.child(
+                                        div()
+                                            .absolute()
+                                            .top(px(-1.0))
+                                            .right(px(-1.0))
+                                            .w(px(10.0))
+                                            .h(px(10.0))
+                                            .rounded_full()
+                                            .bg(palette.spark_violet)
+                                            .text_size(px(7.5))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(rgba(0xffffffff))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child("1"),
+                                    )
+                                }),
+                        )
                         .when(!shell.queue.is_empty(), |r| {
                             r.child(
                                 div()
@@ -2048,14 +2159,12 @@ fn render_queue_tab(
                                     .cursor_pointer()
                                     .hover(|st| st.bg(palette.plate))
                                     .on_click(cx.listener(|shell, _, _, cx| {
-                                        shell.queue.clear();
-                                        shell.queue_index = None;
-                                        cx.notify();
+                                        shell.clear_queue(cx);
                                     }))
                                     .child(s.clear),
                             )
-                        }),
-                ),
+                        })
+                }),
         )
         // Compact 1-line Crossfade bar (`32px` tall)
         .child(render_compact_inline_slider(

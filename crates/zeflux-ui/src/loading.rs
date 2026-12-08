@@ -64,15 +64,15 @@ pub fn compute_indeterminate_comet(phase: f32) -> (f32, f32) {
     (start.clamp(0.0, 1.0), end.clamp(0.0, 1.0))
 }
 
-/// Pure variable-arc-sweep `(start_rad, sweep_rad)` for the Apple/macOS tapered Liquid Arc Ring (#414).
+/// Pure variable-arc-sweep `(start_rad, sweep_rad)` for the Apple/macOS tapered Liquid Arc Ring (#414, #427).
+/// Seamlessly periodic over `phase ∈ [0.0, 1.0)` with zero wrap jump and smooth `55°..260°` sweep.
 #[inline]
 pub fn compute_liquid_arc_span(phase: f32) -> (f32, f32) {
     let p = phase.rem_euclid(1.0);
-    // Smooth continuous rotation + harmonic breathing of the arc sweep (`0.22π .. 1.38π`).
-    let base_angle = p * TAU * 1.35 - PI * 0.5;
+    let base_angle = p * TAU - PI * 0.5;
     let breath = 0.5 - 0.5 * (p * TAU).cos();
-    let sweep = 0.72 + breath * 3.15;
-    let lag = 0.35 * (p * TAU).sin();
+    let sweep = 0.96 + breath * 3.58;
+    let lag = 0.32 * (p * TAU).sin();
     (base_angle + lag, sweep)
 }
 
@@ -1057,10 +1057,18 @@ mod tests {
             assert!(start.is_finite());
             assert!(sweep.is_finite());
             assert!(
-                (0.65..=4.2).contains(&sweep),
+                (0.90..=4.60).contains(&sweep),
                 "arc sweep out of expected aesthetic range: {sweep}"
             );
         }
+        // Continuous rotation across sequential frames + seamless wrap between 0.0 and 1.0
+        let (a0, s0) = compute_liquid_arc_span(0.0);
+        let (a1, _) = compute_liquid_arc_span(0.30);
+        let (a_end, s_end) = compute_liquid_arc_span(0.9999);
+        assert!((a1 - a0).abs() > 1.2, "spinner must visibly rotate over 300ms");
+        assert!((s_end - s0).abs() < 0.02, "sweep must wrap seamlessly at 1.0");
+        let wrap_diff = (a_end - (a0 + TAU)).abs();
+        assert!(wrap_diff < 0.02, "angle must wrap seamlessly without jumping: {wrap_diff}");
     }
 
     #[test]

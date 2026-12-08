@@ -1525,11 +1525,13 @@ fn render_shortcuts_pane(
     cx: &mut Context<ZefluxAppShell>,
 ) -> impl IntoElement {
     let s = shell.strings();
-    let shortcuts: [(&str, &str); 13] = [
+    let shortcuts: [(&str, &str); 15] = [
         ("⌘K / /", "Search & Command Palette"),
         ("⌘,", "Settings"),
         ("Space", "Play / Pause"),
         ("M", "Morph Video ↔ Audio"),
+        ("R", "Cycle Repeat (Off / All / One)"),
+        ("S", "Toggle Shuffle"),
         ("V", "Cycle Visualizer"),
         ("L", "Cycle Atmosphere (Light / Cinema / Glass)"),
         ("I", "Toggle Inspector"),

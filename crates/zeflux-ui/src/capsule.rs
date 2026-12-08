@@ -10,7 +10,7 @@ use gpui::{
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
-use zeflux_core::{model::format_duration, EcoRenderPolicy, PlaybackMode, ZefluxPalette};
+use zeflux_core::{model::format_duration, EcoRenderPolicy, PlaybackMode, RepeatMode, ZefluxPalette};
 use zeflux_gpu::{
     paint_island_aura_and_rim, paint_mini_orb_with_phase, paint_vinyl_halo,
     paint_waveform_scrubber_with_duration,
@@ -228,8 +228,8 @@ pub fn render_capsule(
                 .child(
                     div()
                         .id("capsule-left-island")
-                        .w(px(364.0))
-                        .min_w(px(268.0))
+                        .w(px(406.0))
+                        .min_w(px(304.0))
                         .flex_shrink()
                         .h(px(64.0))
                         .p(px(1.0))
@@ -471,19 +471,75 @@ pub fn render_capsule(
                                                 ),
                                         ),
                                 )
-                                // Crisp Hardware Vector Transport Cluster (Prev / 40px Beat-Pulsing Play-Pause / Next)
-                                .child(
+                                // Crisp Hardware Vector Transport Cluster (Shuffle · Prev · Play-Pause · Next · Repeat)
+                                .child({
+                                    let shuffle_on = shell.shuffle_enabled;
+                                    let repeat_mode = shell.repeat_mode;
+                                    let shuffle_tip = if shuffle_on {
+                                        s.tt_shuffle_on
+                                    } else {
+                                        s.tt_shuffle_off
+                                    };
+                                    let repeat_tip = match repeat_mode {
+                                        RepeatMode::Off => s.tt_repeat_off,
+                                        RepeatMode::All => s.tt_repeat_all,
+                                        RepeatMode::One => s.tt_repeat_one,
+                                    };
                                     div()
                                         .flex_none()
                                         .flex()
                                         .flex_row()
                                         .items_center()
-                                        .gap(px(3.0))
+                                        .gap(px(2.0))
+                                        .child(
+                                            div()
+                                                .id("capsule-shuffle")
+                                                .w(px(26.0))
+                                                .h(px(26.0))
+                                                .relative()
+                                                .rounded_full()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .cursor_pointer()
+                                                .hover(|st| st.bg(palette.plate))
+                                                .tooltip(move |_, cx| {
+                                                    zeflux_tooltip(
+                                                        shuffle_tip,
+                                                        Some("S"),
+                                                        pal_copy,
+                                                        cx,
+                                                    )
+                                                })
+                                                .on_click(cx.listener(|shell, _, _, cx| {
+                                                    shell.toggle_shuffle(cx);
+                                                }))
+                                                .child(render_icon(
+                                                    IconKind::Shuffle,
+                                                    px(12.5),
+                                                    if shuffle_on {
+                                                        palette.spark_violet
+                                                    } else {
+                                                        palette.text_tertiary
+                                                    },
+                                                ))
+                                                .when(shuffle_on, |b| {
+                                                    b.child(
+                                                        div()
+                                                            .absolute()
+                                                            .bottom(px(1.5))
+                                                            .w(px(3.5))
+                                                            .h(px(3.5))
+                                                            .rounded_full()
+                                                            .bg(palette.spark_violet),
+                                                    )
+                                                }),
+                                        )
                                         .child(
                                             div()
                                                 .id("capsule-prev")
-                                                .w(px(28.0))
-                                                .h(px(28.0))
+                                                .w(px(26.0))
+                                                .h(px(26.0))
                                                 .rounded_full()
                                                 .flex()
                                                 .items_center()
@@ -585,8 +641,8 @@ pub fn render_capsule(
                                         .child(
                                             div()
                                                 .id("capsule-next")
-                                                .w(px(28.0))
-                                                .h(px(28.0))
+                                                .w(px(26.0))
+                                                .h(px(26.0))
                                                 .rounded_full()
                                                 .flex()
                                                 .items_center()
@@ -604,8 +660,71 @@ pub fn render_capsule(
                                                     px(13.0),
                                                     palette.text_secondary,
                                                 )),
-                                        ),
-                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("capsule-repeat")
+                                                .w(px(26.0))
+                                                .h(px(26.0))
+                                                .relative()
+                                                .rounded_full()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .cursor_pointer()
+                                                .hover(|st| st.bg(palette.plate))
+                                                .tooltip(move |_, cx| {
+                                                    zeflux_tooltip(
+                                                        repeat_tip,
+                                                        Some("R"),
+                                                        pal_copy,
+                                                        cx,
+                                                    )
+                                                })
+                                                .on_click(cx.listener(|shell, _, _, cx| {
+                                                    shell.cycle_repeat_mode(cx);
+                                                }))
+                                                .child(render_icon(
+                                                    IconKind::Loop,
+                                                    px(12.5),
+                                                    if repeat_mode.is_active() {
+                                                        palette.spark_violet
+                                                    } else {
+                                                        palette.text_tertiary
+                                                    },
+                                                ))
+                                                .when(repeat_mode == RepeatMode::One, |b| {
+                                                    b.child(
+                                                        div()
+                                                            .absolute()
+                                                            .top(px(1.0))
+                                                            .right(px(1.5))
+                                                            .w(px(10.0))
+                                                            .h(px(10.0))
+                                                            .rounded_full()
+                                                            .bg(palette.spark_violet)
+                                                            .text_size(px(7.5))
+                                                            .font_weight(FontWeight::BOLD)
+                                                            .text_color(rgba(0xffffffff))
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .child("1"),
+                                                    )
+                                                })
+                                                .when(repeat_mode.is_active(), |b| {
+                                                    b.child(
+                                                        div()
+                                                            .absolute()
+                                                            .bottom(px(1.5))
+                                                            .w(px(3.5))
+                                                            .h(px(3.5))
+                                                            .rounded_full()
+                                                            .bg(palette.spark_violet),
+                                                    )
+                                                }),
+                                        )
+                                }),
                         ),
                 )
                 // =============================================================

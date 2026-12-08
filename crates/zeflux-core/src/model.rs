@@ -1397,6 +1397,42 @@ pub struct LibrarySortPrefs {
     pub local: LocalLibrarySort,
 }
 
+/// Queue and track repeat mode (`Off` -> `All` -> `One` -> `Off`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum RepeatMode {
+    #[default]
+    Off,
+    All,
+    One,
+}
+
+impl RepeatMode {
+    pub const ALL: [Self; 3] = [Self::Off, Self::All, Self::One];
+
+    /// Cycles repeat mode: `Off -> All -> One -> Off`.
+    pub fn next(self) -> Self {
+        match self {
+            Self::Off => Self::All,
+            Self::All => Self::One,
+            Self::One => Self::Off,
+        }
+    }
+
+    /// Returns `true` when either `All` or `One` repeat is active.
+    pub fn is_active(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+}
+
+/// Persisted playback ordering preferences (`repeat` mode and `shuffle` toggle).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct PlaybackOrderPrefs {
+    #[serde(default)]
+    pub repeat: RepeatMode,
+    #[serde(default)]
+    pub shuffle: bool,
+}
+
 fn cmp_str_ci(a: &str, b: &str) -> Ordering {
     a.trim()
         .chars()
@@ -2253,5 +2289,29 @@ mod tests {
             sort_subscription_indices(&subs, SubscriptionSort::RecentlyAdded),
             vec![0, 2, 1]
         );
+    }
+
+    #[test]
+    fn repeat_mode_cycles_and_playback_order_prefs_serde_defaults() {
+        assert_eq!(RepeatMode::default(), RepeatMode::Off);
+        assert!(!RepeatMode::Off.is_active());
+        assert!(RepeatMode::All.is_active());
+        assert!(RepeatMode::One.is_active());
+        assert_eq!(RepeatMode::Off.next(), RepeatMode::All);
+        assert_eq!(RepeatMode::All.next(), RepeatMode::One);
+        assert_eq!(RepeatMode::One.next(), RepeatMode::Off);
+
+        let from_empty: PlaybackOrderPrefs = serde_json::from_str("{}").unwrap();
+        assert_eq!(from_empty, PlaybackOrderPrefs::default());
+        assert_eq!(from_empty.repeat, RepeatMode::Off);
+        assert!(!from_empty.shuffle);
+
+        let custom = PlaybackOrderPrefs {
+            repeat: RepeatMode::One,
+            shuffle: true,
+        };
+        let rt: PlaybackOrderPrefs =
+            serde_json::from_str(&serde_json::to_string(&custom).unwrap()).unwrap();
+        assert_eq!(rt, custom);
     }
 }

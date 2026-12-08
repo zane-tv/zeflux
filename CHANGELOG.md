@@ -6,6 +6,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.6.2] — 2026-12-08
+
+### Added — Repeat (`Off / All / One`) & Non-Destructive Shuffle (`R` / `S`)
+- **Spotify / Apple Music Playback Order Controls:** Upgraded loop into a full 3-state **Repeat (`Off → All → One`)** and non-destructive **Shuffle** (`unshuffled_queue` snapshot pinning the active track at index `0` and restoring exact original order without interrupting playback; `Repeat All + Shuffle` reshuffles at queue end without repeating the just-finished track).
+- **Synced Across 3 Surfaces & Persisted:** Added compact **Shuffle (`S`)** & **Repeat (`R`)** controls directly on the **Floating Capsule**, upgraded the **Stage Video HUD** Loop control to 3-state Repeat with a `"1"` badge, added synced controls in **Inspector → Queue**, persisted choices in SQLite (`playback_order_prefs`), and localized all tooltips in EN & VI.
+
+### Fixed — Butter-Smooth Native-FPS Cinema Video & Stage Loading Motion
+- **Zero-Stutter Cinema Video Playback (`zeflux-media`, `zeflux-ui`):** Decoupled `ffmpeg` stdout frame reading onto a dedicated `zeflux-vid-read` thread feeding a strictly bounded `3`-frame prefetch queue (`~11 MB` cap, drained immediately on seek/switch/grace teardown) ahead of a two-stage precision PTS pacer, removed `-fflags nobuffer` demuxer starvation across HTTP chunk boundaries, preserved exact native `24 / 25 / 30 fps` cadences via `select_smooth_video_fps` (eliminating `24 → 30 fps` 3:2 pulldown judder), and restored `8 ms` (`120 Hz`) focused / `16 ms` unfocused split-screen phase-lock video polling.
+- **Seamless Loading Spinner Motion & Clean Video Surface:** Fixed frozen loading spinners by keeping `Liquid Arc Ring` animating seamlessly (`~0.89s/rev`, C∞ periodic sweep) until frame 0 arrives (even when unfocused in split-screen, dropping straight to `0 Hz / 0%` idle CPU once settled), wired `ensure_tick_loop` across all 22 loading state transitions, hid ALL on-video HUD controls & action ripples cleanly during loading, and replaced the hardcoded About modal version string with dynamic `CARGO_PKG_VERSION`.
+
 ## [0.6.1] — 2026-12-08
 
 ### Fixed — Zero-Skip Playback & Input Polish

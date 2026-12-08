@@ -35,14 +35,14 @@ use serde::{Deserialize, Serialize};
 use std::f32::consts::TAU;
 use std::hint::black_box;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::Instant;
 use tracing::debug;
 
 pub use crate::player::{PlaybackState, PlayerSnapshot};
-pub use crate::video::VideoFrame;
+pub use crate::video::{select_smooth_video_fps, VideoFrame};
 pub use crate::waveform::{is_ffmpeg_available, resolve_ffmpeg_bin, resolve_ffprobe_bin};
 pub use zeflux_core::{AmbientSettings, AudioMetrics, DspSettings, EqPreset, PlaybackMode};
 
@@ -203,6 +203,9 @@ pub struct MediaEngine {
     mic: MicInputTap,
     mode: AtomicU8,
     has_video: AtomicBool,
+    /// Optional pending source video FPS hint (`0` bits = `None`), set via `set_video_fps_hint`
+    /// and atomically consumed by the next `play_media*` call to eliminate 24->30fps pulldown judder.
+    pending_video_fps_hint_bits: AtomicU32,
     meta: RwLock<DspAmbientMeta>,
     waveform_peaks: Arc<RwLock<Vec<f32>>>,
     waveform_non_empty: Arc<AtomicBool>,
@@ -251,6 +254,7 @@ impl MediaEngine {
             mic,
             mode: AtomicU8::new(mode_to_u8(PlaybackMode::AudioStudio)),
             has_video: AtomicBool::new(false),
+            pending_video_fps_hint_bits: AtomicU32::new(0),
             meta: RwLock::new(DspAmbientMeta {
                 dsp: DspSettings::default(),
                 ambient: AmbientSettings::default(),
@@ -271,6 +275,27 @@ impl MediaEngine {
         self.decoder.prepare_switch();
         self.video.prepare_switch();
         self.has_video.store(false, Ordering::Release);
+    }
+
+    /// Provide the native source video frame rate (e.g. `video_stream.fps`) immediately before
+    /// `play_media*` so remote streams preserve exact native cadence (`24`/`25`/`30` fps, `60->30`, `50->25`)
+    /// without 3:2 pulldown judder. Automatically consumed on the next `play_media*` call.
+    pub fn set_video_fps_hint(&self, fps: Option<f32>) {
+        let bits = fps
+            .filter(|f| f.is_finite() && *f > 0.0)
+            .map(f32::to_bits)
+            .unwrap_or(0);
+        self.pending_video_fps_hint_bits
+            .store(bits, Ordering::Release);
+    }
+
+    fn take_pending_video_fps_hint(&self) -> Option<f32> {
+        let bits = self.pending_video_fps_hint_bits.swap(0, Ordering::AcqRel);
+        if bits == 0 {
+            None
+        } else {
+            Some(f32::from_bits(bits)).filter(|f| f.is_finite() && *f > 0.0)
+        }
     }
 
     /// Play a remote YouTube/HTTP audio stream with an optional adaptive video URL.
@@ -294,6 +319,18 @@ impl MediaEngine {
         self.play_media_from(audio_url, video_url, duration_sec, 0.0, mode);
     }
 
+    /// Play a remote stream with pre-known duration and explicit native video FPS hint.
+    pub fn play_media_with_duration_and_fps(
+        &self,
+        audio_url: impl Into<String>,
+        video_url: Option<String>,
+        duration_sec: Option<f64>,
+        mode: PlaybackMode,
+        video_fps_hint: Option<f32>,
+    ) {
+        self.play_media_from_with_fps(audio_url, video_url, duration_sec, 0.0, mode, video_fps_hint);
+    }
+
     /// Play a remote stream starting directly at `start_sec` (ideal for seamless live quality switches).
     pub fn play_media_from(
         &self,
@@ -303,6 +340,22 @@ impl MediaEngine {
         start_sec: f64,
         mode: PlaybackMode,
     ) {
+        let fps_hint = self.take_pending_video_fps_hint();
+        self.play_media_from_with_fps(audio_url, video_url, duration_sec, start_sec, mode, fps_hint);
+    }
+
+    /// Play a remote stream starting directly at `start_sec` with an explicit native video FPS hint.
+    pub fn play_media_from_with_fps(
+        &self,
+        audio_url: impl Into<String>,
+        video_url: Option<String>,
+        duration_sec: Option<f64>,
+        start_sec: f64,
+        mode: PlaybackMode,
+        video_fps_hint: Option<f32>,
+    ) {
+        let pending_fps = self.take_pending_video_fps_hint();
+        let fps_hint = video_fps_hint.or(pending_fps);
         self.prepare_switch();
 
         let audio_url = audio_url.into();
@@ -321,7 +374,8 @@ impl MediaEngine {
 
         self.decoder
             .load_and_play(AudioSource::RemoteUrl(audio_url), start, duration_sec);
-        self.video.set_source(video_url, effective_mode, start, speed);
+        self.video
+            .set_source(video_url, effective_mode, start, speed, fps_hint);
     }
 
     /// Play a local audio or video file (`.flac`, `.wav`, `.mp3`, `.ogg`, `.m4a`, `.mp4`, `.mkv`, `.mov`).
@@ -363,7 +417,8 @@ impl MediaEngine {
         } else {
             None
         };
-        self.video.set_source(video_src, effective_mode, 0.0, speed);
+        self.pending_video_fps_hint_bits.store(0, Ordering::Release);
+        self.video.set_source(video_src, effective_mode, 0.0, speed, None);
         self.spawn_local_waveform_scan(path_buf);
     }
 
@@ -1387,6 +1442,12 @@ mod tests {
         assert!(!engine.is_video_surface_visible());
         engine.set_video_surface_visible(true);
         assert!(engine.is_video_surface_visible());
+
+        // Verify pending FPS hint survives prepare_switch() and is consumed once
+        engine.set_video_fps_hint(Some(23.976));
+        engine.prepare_switch();
+        assert_eq!(engine.take_pending_video_fps_hint(), Some(23.976));
+        assert_eq!(engine.take_pending_video_fps_hint(), None);
 
         engine.shutdown();
     }

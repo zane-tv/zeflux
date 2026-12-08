@@ -28,9 +28,10 @@ pub use model::{
     ChannelVideoSort, Chapter, CommentSort, CustomEqPreset, DownloadKind, DownloadRecord,
     DownloadStatus, DownloadsSort, DspSettings, EcoRenderPolicy, EqPreset, FeedSort, HistoryEntry,
     HistorySort, LibrarySortPrefs, LocalLibrarySort, LyricLine, MediaItem, MediaSource,
-    PagedComments, PlaybackMode, Playlist, PlaylistListSort, PlaylistTrackSort, SearchSort,
-    SponsorCategory, SponsorSegment, StreamFormat, SubscriptionSort, UserPreferences, VideoComment,
-    VideoDetails, VideoQuality, VisualizerMode, EQ_BAND_FREQUENCIES_HZ, EQ_BAND_LABELS,
+    PagedComments, PlaybackMode, PlaybackOrderPrefs, Playlist, PlaylistListSort, PlaylistTrackSort,
+    RepeatMode, SearchSort, SponsorCategory, SponsorSegment, StreamFormat, SubscriptionSort,
+    UserPreferences, VideoComment, VideoDetails, VideoQuality, VisualizerMode,
+    EQ_BAND_FREQUENCIES_HZ, EQ_BAND_LABELS,
 };
 pub use rich_text::{parse_rich_text, RichTextSegment};
 pub use store::{

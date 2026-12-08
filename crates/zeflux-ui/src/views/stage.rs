@@ -14,7 +14,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
 use zeflux_core::{
-    model::format_duration, PlaybackMode, VideoQuality, VisualizerMode, ZefluxPalette,
+    model::format_duration, PlaybackMode, RepeatMode, VideoQuality, VisualizerMode, ZefluxPalette,
 };
 use zeflux_gpu::{
     paint_glass_panel_rim, paint_mini_orb_with_phase, paint_pulse_visualizer, paint_shader_image,
@@ -653,6 +653,8 @@ fn render_cinema_video_stage(
     let thumb = shell.thumbnail_image(item.thumbnail_url.as_deref());
     let is_buffering_or_resolving = shell.is_resolving_stream
         || shell.snapshot.state == zeflux_media::PlaybackState::Buffering;
+    let is_video_loading =
+        shell.playback_error.is_none() && (video_img.is_none() || is_buffering_or_resolving);
     let loading_phase = shell.loading_anim_phase;
     let reduced_motion = shell.is_reduced_motion();
     let aura_rgb = shell.aura_rgb_smooth;
@@ -663,9 +665,10 @@ fn render_cinema_video_stage(
     let is_os_or_video_fs = is_fullscreen || window.is_fullscreen();
     let fill_mode = shell.video_fill_mode;
     let captions_on = shell.video_captions_enabled;
-    let loop_on = shell.loop_current_track;
+    let repeat_mode = shell.repeat_mode;
+    let loop_on = repeat_mode.is_active();
     let hud_opacity = shell.video_hud_opacity.value.clamp(0.0, 1.0);
-    let show_hud = hud_opacity > 0.02 || shell.video_hud_menu.is_some();
+    let show_hud = !is_video_loading && (hud_opacity > 0.02 || shell.video_hud_menu.is_some());
     let open_menu = shell.video_hud_menu;
     let speed = shell.playback_speed;
     let speed_label = ZefluxAppShell::format_speed_label(speed);
@@ -698,16 +701,20 @@ fn render_cinema_video_stage(
     let marquee_elapsed = shell.marquee_elapsed_sec();
     let marquee_speed = shell.settings.marquee_speed_px_sec;
 
-    let ripple_state = shell.video_hud_ripple.map(|(kind, ts)| {
-        let t = (ts.elapsed().as_secs_f32() / 0.42).clamp(0.0, 1.0);
-        let scale = 0.90 + 0.18 * ease_out_cubic(t);
-        let alpha = if t < 0.22 {
-            (t / 0.22) * 0.94
-        } else {
-            ((1.0 - t) / 0.78).max(0.0).powf(1.35) * 0.94
-        };
-        (kind, scale, alpha)
-    });
+    let ripple_state = if is_video_loading {
+        None
+    } else {
+        shell.video_hud_ripple.map(|(kind, ts)| {
+            let t = (ts.elapsed().as_secs_f32() / 0.42).clamp(0.0, 1.0);
+            let scale = 0.90 + 0.18 * ease_out_cubic(t);
+            let alpha = if t < 0.22 {
+                (t / 0.22) * 0.94
+            } else {
+                ((1.0 - t) / 0.78).max(0.0).powf(1.35) * 0.94
+            };
+            (kind, scale, alpha)
+        })
+    };
 
     let pad_x = if is_video_fs {
         0.0
@@ -1223,7 +1230,11 @@ fn render_cinema_video_stage(
                     } else {
                         s.tt_aspect_fill
                     };
-                    let loop_tip = if loop_on { s.tt_loop_on } else { s.tt_loop_off };
+                    let loop_tip = match repeat_mode {
+                        RepeatMode::Off => s.tt_repeat_off,
+                        RepeatMode::All => s.tt_repeat_all,
+                        RepeatMode::One => s.tt_repeat_one,
+                    };
                     let fs_tip = if is_fullscreen {
                         s.tt_exit_fullscreen
                     } else {
@@ -1648,12 +1659,13 @@ fn render_cinema_video_stage(
                                                 },
                                             )),
                                     )
-                                    // 5. Loop Toggle
+                                    // 5. 3-State Repeat Toggle (`Off` / `All` / `One` with "1" badge, R) (#434)
                                     .child(
                                         div()
                                             .id("stage-hud-loop-btn")
                                             .w(px(28.0))
                                             .h(px(26.0))
+                                            .relative()
                                             .rounded_full()
                                             .bg(if loop_on {
                                                 rgb(0xfdfcfc)
@@ -1672,11 +1684,11 @@ fn render_cinema_video_stage(
                                                 }
                                             })
                                             .tooltip(move |_, cx| {
-                                                zeflux_tooltip(loop_tip, None, pal, cx)
+                                                zeflux_tooltip(loop_tip, Some("R"), pal, cx)
                                             })
                                             .on_click(cx.listener(|shell, _, _, cx| {
                                                 cx.stop_propagation();
-                                                shell.toggle_loop_track(cx);
+                                                shell.cycle_repeat_mode(cx);
                                             }))
                                             .child(render_icon(
                                                 IconKind::Loop,
@@ -1686,7 +1698,26 @@ fn render_cinema_video_stage(
                                                 } else {
                                                     rgba(0xf7f5f2e6).into()
                                                 },
-                                            )),
+                                            ))
+                                            .when(repeat_mode == RepeatMode::One, |b| {
+                                                b.child(
+                                                    div()
+                                                        .absolute()
+                                                        .top(px(1.0))
+                                                        .right(px(1.0))
+                                                        .w(px(10.0))
+                                                        .h(px(10.0))
+                                                        .rounded_full()
+                                                        .bg(pal.spark_violet)
+                                                        .text_size(px(7.5))
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .text_color(rgba(0xffffffff))
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .child("1"),
+                                                )
+                                            }),
                                     )
                                     // 6. Fullscreen (`F`) Toggle
                                     .child(
