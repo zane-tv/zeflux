@@ -6,6 +6,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.6.5] — 2026-12-08
+
+### Improved — Settings Polish
+- **Language Picker Moved to Appearance (`settings_modal.rs`):** Moved the live English / Vietnamese (`EN` / `VI`) language switcher directly into **Settings → Appearance** right below *Atmosphere* for faster access.
+- **Streamlined Settings → About Tab (`settings_modal.rs`, `i18n.rs`):** Focused **About (`Giới thiệu`)** cleanly on the **App Identity & Updates** card (`v{version}`, MIT License, 1-click Check for Updates, `Website` / `GitHub` / `Report Issue`) and **Creator Profile** card (`Zane · @zane-tv`, GitHub avatar & social links), removing the extra Other Projects and Donate/Support cards.
+
 ## [0.6.4] — 2026-12-08
 
 ### Added — Settings → About (`Giới thiệu`) Tab

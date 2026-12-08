@@ -1,12 +1,12 @@
 use crate::i18n::format_bytes;
 use crate::icons::{render_icon, IconKind};
-use crate::loading::{render_liquid_arc_spinner, NoticeKind};
+use crate::loading::render_liquid_arc_spinner;
 use crate::state::{SettingsTab, UpdateUiState, ZefluxAppShell, CREATOR_AVATAR_URL};
 use crate::text::clean_clamp;
 use crate::tooltip::zeflux_tooltip;
 use gpui::{
     canvas, div, img, point, prelude::*, px, quad, rgba, size, BorderStyle, Bounds, BoxShadow,
-    ClipboardItem, Context, Corners, Edges, FontWeight, MouseButton, ObjectFit, SharedString,
+    Context, Corners, Edges, FontWeight, MouseButton, ObjectFit, SharedString,
 };
 use zeflux_core::{
     AppLanguage, Atmosphere, DownloadKind, EcoRenderPolicy, SponsorCategory, VideoQuality,
@@ -282,7 +282,7 @@ pub fn render_settings_modal(
                                                     .into_any_element()
                                             }
                                             SettingsTab::Shortcuts => {
-                                                render_shortcuts_pane(shell, palette, cx)
+                                                render_shortcuts_pane(shell, palette)
                                                     .into_any_element()
                                             }
                                             SettingsTab::About => {
@@ -353,6 +353,27 @@ fn render_appearance_pane(
                         shell.set_user_atmosphere(Atmosphere::DarkGlass, cx);
                     }),
                 )),
+        ))
+        // Live EN / VI Language Switch
+        .child(setting_row(
+            s.language,
+            None,
+            palette,
+            div()
+                .flex()
+                .flex_row()
+                .gap(px(6.0))
+                .children(AppLanguage::ALL.into_iter().map(|lang| {
+                    pill_choice(
+                        SharedString::from(format!("set-lang-{}", lang.code())),
+                        lang.label(),
+                        shell.settings.language == lang,
+                        palette,
+                        cx.listener(move |shell, _, _, cx| {
+                            shell.set_language(lang, cx);
+                        }),
+                    )
+                })),
         ))
         // 4-Layer Cinematic Lighting (active in Dark Glass)
         .child(setting_row(
@@ -1527,7 +1548,6 @@ fn render_accounts_pane(
 fn render_shortcuts_pane(
     shell: &ZefluxAppShell,
     palette: &ZefluxPalette,
-    cx: &mut Context<ZefluxAppShell>,
 ) -> impl IntoElement {
     let s = shell.strings();
     let shortcuts: [(&str, &str); 15] = [
@@ -1553,27 +1573,6 @@ fn render_shortcuts_pane(
         .flex()
         .flex_col()
         .gap(px(14.0))
-        // Live EN / VI Language Switch
-        .child(setting_row(
-            s.language,
-            None,
-            palette,
-            div()
-                .flex()
-                .flex_row()
-                .gap(px(6.0))
-                .children(AppLanguage::ALL.into_iter().map(|lang| {
-                    pill_choice(
-                        SharedString::from(format!("set-lang-{}", lang.code())),
-                        lang.label(),
-                        shell.settings.language == lang,
-                        palette,
-                        cx.listener(move |shell, _, _, cx| {
-                            shell.set_language(lang, cx);
-                        }),
-                    )
-                })),
-        ))
         // Keyboard Shortcuts Table
         .child(
             div()
@@ -1628,7 +1627,6 @@ const ZEFLUX_ISSUES_URL: &str = "https://github.com/zane-tv/zeflux/issues";
 const CREATOR_GITHUB_URL: &str = "https://github.com/zane-tv";
 const CREATOR_WEBSITE_URL: &str = "https://zanedev.pro";
 const CREATOR_LINKEDIN_URL: &str = "https://www.linkedin.com/in/zane-tv";
-const SUPPORT_BANK_ACCOUNT: &str = "19073075911015";
 
 fn render_about_pane(
     shell: &ZefluxAppShell,
@@ -1678,27 +1676,6 @@ fn render_about_pane(
         )),
         UpdateUiState::Idle => None,
     };
-
-    let featured_projects: [(&'static str, &'static str, &'static str, &'static str); 3] = [
-        (
-            "about-proj-softdb",
-            "SoftDB",
-            s.about_proj_softdb_desc,
-            "https://github.com/zane-tv/soft-db",
-        ),
-        (
-            "about-proj-agent-skills",
-            "agent-skills",
-            s.about_proj_skills_desc,
-            "https://github.com/zane-tv/agent-skills",
-        ),
-        (
-            "about-proj-holdframe",
-            "holdframe",
-            s.about_proj_holdframe_desc,
-            "https://github.com/zane-tv/holdframe",
-        ),
-    ];
 
     div()
         .w_full()
@@ -2047,189 +2024,6 @@ fn render_about_pane(
                             palette,
                             cx,
                         )),
-                ),
-        )
-        // Card 3 — More Open-Source Projects by Zane
-        .child(
-            div()
-                .w_full()
-                .p(px(14.0))
-                .rounded(px(16.0))
-                .bg(palette.panel)
-                .border_1()
-                .border_color(palette.border_hairline)
-                .flex()
-                .flex_col()
-                .gap(px(6.0))
-                .child(
-                    div()
-                        .px(px(4.0))
-                        .pb(px(2.0))
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(palette.text_primary)
-                        .child(s.about_more_projects),
-                )
-                .children(
-                    featured_projects
-                        .into_iter()
-                        .map(|(row_id, name, desc, url)| {
-                            div()
-                                .id(row_id)
-                                .w_full()
-                                .px(px(10.0))
-                                .py(px(8.0))
-                                .rounded(px(11.0))
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(12.0))
-                                .cursor_pointer()
-                                .hover(|st| st.bg(palette.plate))
-                                .on_click(cx.listener(move |shell, _, _, _| {
-                                    let _ = shell.open_external_url(url);
-                                }))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(2.0))
-                                        .child(
-                                            div()
-                                                .text_size(px(12.5))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(palette.text_primary)
-                                                .child(name),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(11.5))
-                                                .text_color(palette.text_muted)
-                                                .child(desc),
-                                        ),
-                                )
-                                .child(render_icon(
-                                    IconKind::External,
-                                    px(13.0),
-                                    palette.text_tertiary,
-                                ))
-                        }),
-                ),
-        )
-        // Card 4 — Support / Ủng hộ
-        .child(
-            div()
-                .w_full()
-                .p(px(16.0))
-                .rounded(px(16.0))
-                .bg(palette.panel)
-                .border_1()
-                .border_color(palette.border_hairline)
-                .flex()
-                .flex_col()
-                .gap(px(10.0))
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(7.0))
-                        .child(render_icon(
-                            IconKind::HeartOutline,
-                            px(14.0),
-                            palette.spark_rose,
-                        ))
-                        .child(
-                            div()
-                                .text_size(px(13.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(palette.text_primary)
-                                .child(s.about_support_title),
-                        ),
-                )
-                .child(
-                    div()
-                        .text_size(px(12.0))
-                        .text_color(palette.text_secondary)
-                        .child(s.about_support_body),
-                )
-                .child(
-                    div()
-                        .w_full()
-                        .px(px(12.0))
-                        .py(px(9.0))
-                        .rounded(px(12.0))
-                        .bg(palette.canvas)
-                        .border_1()
-                        .border_color(palette.border_hairline)
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(10.0))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .flex_wrap()
-                                .gap(px(6.0))
-                                .child(
-                                    div()
-                                        .text_size(px(12.0))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(palette.text_primary)
-                                        .child("Techcombank"),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(12.0))
-                                        .text_color(palette.text_tertiary)
-                                        .child("·"),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(12.0))
-                                        .font_family("Geist Mono")
-                                        .text_color(palette.text_secondary)
-                                        .child(SUPPORT_BANK_ACCOUNT),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .id("about-copy-bank-btn")
-                                .h(px(28.0))
-                                .px(px(12.0))
-                                .flex_none()
-                                .rounded_full()
-                                .bg(palette.panel)
-                                .border_1()
-                                .border_color(palette.border_strong)
-                                .text_size(px(11.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(palette.text_primary)
-                                .flex()
-                                .items_center()
-                                .whitespace_nowrap()
-                                .cursor_pointer()
-                                .hover(|st| st.bg(palette.plate))
-                                .on_click(cx.listener(move |shell, _, _, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(
-                                        SUPPORT_BANK_ACCOUNT.to_string(),
-                                    ));
-                                    shell.set_notice_kind(
-                                        NoticeKind::Success,
-                                        s.about_copied_account,
-                                        cx,
-                                    );
-                                }))
-                                .child(s.about_copy_account),
-                        ),
                 ),
         )
 }

@@ -96,7 +96,7 @@
     <td width="50%" align="center">
       <img src="assets/readme/settings-modal.png" alt="Zeflux Floating Smoked-Glass Settings Modal" />
       <br />
-      <sub><strong>Floating Settings (<code>⌘,</code>)</strong> — Tri-Atmosphere, Cinematic Lighting, 120Hz/Eco frame rate, Downloads &amp; Accounts</sub>
+      <sub><strong>Floating Settings (<code>⌘,</code>)</strong> — Tri-Atmosphere, EN/VI Language, Cinematic Lighting, 120Hz/Eco frame rate, Downloads, Accounts &amp; About</sub>
     </td>
   </tr>
 </table>
