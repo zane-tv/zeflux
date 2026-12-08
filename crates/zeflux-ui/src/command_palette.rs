@@ -486,7 +486,7 @@ pub fn render_command_palette(
                                     let item_play = item.clone();
                                     let item_ctx = item.clone();
                                     let item_dl = item.clone();
-                                    let mode = if is_audio_res {
+                                    let default_mode = if is_audio_res {
                                         PlaybackMode::AudioStudio
                                     } else {
                                         PlaybackMode::CinemaVideo
@@ -527,6 +527,7 @@ pub fn render_command_palette(
                                         )
                                         .on_click(cx.listener(move |shell, _, window, cx| {
                                             shell.dismiss_modals(window, cx);
+                                            let mode = shell.mode_for_track_switch(default_mode);
                                             shell.play_item(item_play.clone(), mode, true, cx);
                                         }))
                                         .child(if is_audio_res {

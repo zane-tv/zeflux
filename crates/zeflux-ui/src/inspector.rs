@@ -2208,7 +2208,7 @@ fn render_queue_tab(
                     let ctx_item = item.clone();
                     let eff_url = ZefluxAppShell::effective_thumbnail_url(item);
                     let circle_art = shell.thumbnail_circle(eff_url.as_deref());
-                    let mode = if item.is_music {
+                    let default_mode = if item.is_music {
                         PlaybackMode::AudioStudio
                     } else {
                         PlaybackMode::CinemaVideo
@@ -2289,6 +2289,7 @@ fn render_queue_tab(
                         )
                         .on_click(cx.listener(move |shell, _, _, cx| {
                             shell.queue_index = Some(idx);
+                            let mode = shell.mode_for_track_switch(default_mode);
                             shell.play_item(play_item.clone(), mode, true, cx);
                         }))
                         // Subtle 6-dot drag grip

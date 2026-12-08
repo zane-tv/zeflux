@@ -381,7 +381,7 @@ fn render_history_tab(
                 let resume_sec = entry.position_sec;
                 let item_id = entry.item.id.clone();
                 let is_audio = entry.item.is_music;
-                let mode = if is_audio {
+                let default_mode = if is_audio {
                     PlaybackMode::AudioStudio
                 } else {
                     PlaybackMode::CinemaVideo
@@ -435,6 +435,7 @@ fn render_history_tab(
                         }),
                     )
                     .on_click(cx.listener(move |shell, _, _, cx| {
+                        let mode = shell.mode_for_track_switch(default_mode);
                         shell.play_item(item_play.clone(), mode, true, cx);
                         if resume_sec > 2.0 {
                             shell.seek_to(resume_sec, cx);
@@ -2524,7 +2525,7 @@ fn render_playlist_detail_panel(
                     let item_id = item.id.clone();
                     let local_id_for_row = local_id_opt.clone();
                     let is_audio = item.is_music;
-                    let mode = if is_audio {
+                    let default_mode = if is_audio {
                         PlaybackMode::AudioStudio
                     } else {
                         PlaybackMode::CinemaVideo
@@ -2572,6 +2573,7 @@ fn render_playlist_detail_panel(
                             }),
                         )
                         .on_click(cx.listener(move |shell, _, _, cx| {
+                            let mode = shell.mode_for_track_switch(default_mode);
                             shell.play_item(play_item.clone(), mode, true, cx);
                         }))
                         .child(if is_audio {
@@ -3155,7 +3157,8 @@ fn render_synced_media_tab(
                             }),
                         )
                         .on_click(cx.listener(move |shell, _, _, cx| {
-                            shell.play_item(play_item.clone(), default_mode, true, cx);
+                            let mode = shell.mode_for_track_switch(default_mode);
+                            shell.play_item(play_item.clone(), mode, true, cx);
                         }))
                         .child(if square_art {
                             div()
@@ -3409,7 +3412,7 @@ fn render_local_tab(
                                 let play_item = item.clone();
                                 let ctx_item = item.clone();
                                 let is_video_file = item.video_stream.is_some();
-                                let mode = if is_video_file {
+                                let default_mode = if is_video_file {
                                     PlaybackMode::CinemaVideo
                                 } else {
                                     PlaybackMode::AudioStudio
@@ -3449,6 +3452,7 @@ fn render_local_tab(
                                         ),
                                     )
                                     .on_click(cx.listener(move |shell, _, _, cx| {
+                                        let mode = shell.mode_for_track_switch(default_mode);
                                         shell.play_item(play_item.clone(), mode, true, cx);
                                     }))
                                     .child(if is_video_file {

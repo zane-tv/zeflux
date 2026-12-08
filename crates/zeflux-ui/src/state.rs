@@ -256,6 +256,7 @@ pub const MAX_AUTOPLAY_RECENT_IDS: usize = 40;
 const AUTOPLAY_ENABLED_PREF_KEY: &str = "autoplay_enabled";
 pub const LIBRARY_SORT_PREFS_KEY: &str = "library_sort_prefs";
 pub const PLAYBACK_ORDER_PREFS_KEY: &str = "playback_order_prefs";
+pub const RAIL_SUBS_COLLAPSED_PREF_KEY: &str = "rail_subs_collapsed";
 
 /// Identifies which view/pane triggered the root-level frosted glass Sort Popover (#412).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -600,6 +601,7 @@ pub struct ZefluxAppShell {
     pub channel_page_cache: HashMap<String, CachedChannelPage>,
     pub channel_page_order: VecDeque<String>,
     pub rail_subs_expanded: bool,
+    pub rail_subs_collapsed: bool,
 
     // Local SQLite data (`zeflux-core::store`)
     pub subscriptions: Vec<ChannelSubscription>,
@@ -851,6 +853,12 @@ impl ZefluxAppShell {
             .ok()
             .flatten()
             .unwrap_or_default();
+        let rail_subs_collapsed = services
+            .store
+            .get_pref_raw::<bool>(RAIL_SUBS_COLLAPSED_PREF_KEY)
+            .ok()
+            .flatten()
+            .unwrap_or(false);
         services.auth.set_incognito(settings.incognito_mode);
         let accounts = services.auth.list_accounts().unwrap_or_default();
         let active_account = services.auth.active_account();
@@ -963,6 +971,7 @@ impl ZefluxAppShell {
             channel_page_cache: HashMap::new(),
             channel_page_order: VecDeque::new(),
             rail_subs_expanded: false,
+            rail_subs_collapsed,
             subscriptions,
             playlists,
             selected_playlist_id,
@@ -1480,6 +1489,19 @@ impl ZefluxAppShell {
     pub fn toggle_rail_subs_expanded(&mut self, cx: &mut Context<Self>) {
         self.rail_subs_expanded = !self.rail_subs_expanded;
         self.prefetch_subscription_avatars(cx);
+        cx.notify();
+    }
+
+    /// Collapse or expand the sidebar Subscriptions section and persist to SQLite (#448).
+    pub fn toggle_rail_subs_collapsed(&mut self, cx: &mut Context<Self>) {
+        self.rail_subs_collapsed = !self.rail_subs_collapsed;
+        let _ = self
+            .services
+            .store
+            .set_pref_raw(RAIL_SUBS_COLLAPSED_PREF_KEY, &self.rail_subs_collapsed);
+        if !self.rail_subs_collapsed {
+            self.prefetch_subscription_avatars(cx);
+        }
         cx.notify();
     }
 
@@ -3370,7 +3392,8 @@ impl ZefluxAppShell {
         };
         let needs_play = self.current_item.as_ref().map(|c| c.id.as_str()) != Some(item.id.as_str());
         if needs_play {
-            self.play_item(item.clone(), PlaybackMode::AudioStudio, true, cx);
+            let mode = self.mode_for_track_switch(PlaybackMode::AudioStudio);
+            self.play_item(item.clone(), mode, true, cx);
         }
         self.radio_loading = true;
         self.ensure_tick_loop(cx);
@@ -4023,6 +4046,16 @@ impl ZefluxAppShell {
     // Zero-Stale Playback, Local-First Resolution, SponsorBlock & LRCLIB
     // -------------------------------------------------------------------------
 
+    /// Preserve the user's active playback mode (especially `CinemaVideo`) when switching tracks
+    /// during an active session; only fall back to `default_mode` when nothing is playing yet (#449).
+    pub fn mode_for_track_switch(&self, default_mode: PlaybackMode) -> PlaybackMode {
+        resolve_track_switch_mode(
+            self.current_item.is_some(),
+            self.playback_mode,
+            default_mode,
+        )
+    }
+
     pub fn play_item(
         &mut self,
         item: MediaItem,
@@ -4165,6 +4198,11 @@ impl ZefluxAppShell {
                 .media
                 .play_local_file_with_mode(local_path, preferred_mode);
             self.snapshot = self.services.media.snapshot();
+            self.playback_mode = self.snapshot.mode;
+            self.stage_mode_spring.set_target(match self.playback_mode {
+                PlaybackMode::CinemaVideo => 0.0,
+                PlaybackMode::AudioStudio => 1.0,
+            });
             self.ensure_tick_loop(cx);
             self.fetch_lyrics_async(item, my_gen, cx);
             self.sync_shared_bridge();
@@ -4180,6 +4218,10 @@ impl ZefluxAppShell {
                     preferred_mode
                 };
                 self.playback_mode = effective_mode;
+                self.stage_mode_spring.set_target(match effective_mode {
+                    PlaybackMode::CinemaVideo => 0.0,
+                    PlaybackMode::AudioStudio => 1.0,
+                });
                 self.is_resolving_stream = false;
                 self.playing_offline_file = true;
                 self.services
@@ -4258,6 +4300,10 @@ impl ZefluxAppShell {
                                 PlaybackMode::AudioStudio
                             };
                             shell.playback_mode = effective_mode;
+                            shell.stage_mode_spring.set_target(match effective_mode {
+                                PlaybackMode::CinemaVideo => 0.0,
+                                PlaybackMode::AudioStudio => 1.0,
+                            });
                             shell.active_video_stream = resolved.video_stream.clone();
                             shell.active_audio_stream = resolved.audio_stream.clone();
                             shell.current_item = Some(updated.clone());
@@ -4357,10 +4403,15 @@ impl ZefluxAppShell {
         if let Some(vid) = parsed.video_id {
             let mut item = MediaItem::from_youtube(vid, "Loading…", "YouTube");
             item.is_music = parsed.is_music || preferred_mode == PlaybackMode::AudioStudio;
-            let mode = if parsed.is_music {
+            let default_mode = if parsed.is_music {
                 PlaybackMode::AudioStudio
             } else {
                 preferred_mode
+            };
+            let mode = if preferred_mode == PlaybackMode::AudioStudio {
+                PlaybackMode::AudioStudio
+            } else {
+                self.mode_for_track_switch(default_mode)
             };
             self.play_item(item, mode, true, cx);
             return true;
@@ -4379,7 +4430,12 @@ impl ZefluxAppShell {
                         if let Some(first) = items.first().cloned() {
                             shell.queue = items;
                             shell.queue_index = Some(0);
-                            shell.play_item(first, preferred_mode, true, cx);
+                            let mode = if preferred_mode == PlaybackMode::AudioStudio {
+                                PlaybackMode::AudioStudio
+                            } else {
+                                shell.mode_for_track_switch(preferred_mode)
+                            };
+                            shell.play_item(first, mode, true, cx);
                         }
                     });
                 }
@@ -4429,11 +4485,12 @@ impl ZefluxAppShell {
                         }
                     }
                     if let Some(first) = items.first().cloned() {
-                        let mode = if first.video_stream.is_some() {
+                        let default_mode = if first.video_stream.is_some() {
                             PlaybackMode::CinemaVideo
                         } else {
                             PlaybackMode::AudioStudio
                         };
+                        let mode = shell.mode_for_track_switch(default_mode);
                         for extra in items.into_iter().skip(1) {
                             shell.enqueue_item(extra, cx);
                         }
@@ -5848,22 +5905,23 @@ impl ZefluxAppShell {
         }
     }
 
-    /// Play a clicked Autoplay suggestion immediately, preserving Music vs Video mode (#248).
+    /// Play a clicked Autoplay suggestion immediately, preserving the active playback mode (#248, #449).
     pub fn play_autoplay_suggestion(&mut self, idx: usize, cx: &mut Context<Self>) {
         if idx >= self.autoplay_suggestions.len() {
             return;
         }
         let item = self.autoplay_suggestions.remove(idx);
-        let mode = if item.is_music || self.autoplay_prefer_music {
+        let default_mode = if item.is_music || self.autoplay_prefer_music {
             PlaybackMode::AudioStudio
         } else {
             PlaybackMode::CinemaVideo
         };
+        let mode = self.mode_for_track_switch(default_mode);
         let open_stage = self.route == ActiveRoute::Stage || mode == PlaybackMode::CinemaVideo;
         self.play_item(item, mode, open_stage, cx);
     }
 
-    /// Seamless end-of-queue Autoplay handoff: pop first suggestion -> push into queue -> play (#248).
+    /// Seamless end-of-queue Autoplay handoff: pop first suggestion -> push into queue -> play (#248, #449).
     fn try_autoplay_handoff(&mut self, cx: &mut Context<Self>) -> bool {
         let Some((next_item, next_idx)) = pop_next_autoplay_handoff(
             self.autoplay_enabled,
@@ -5873,11 +5931,12 @@ impl ZefluxAppShell {
             return false;
         };
         self.queue_index = Some(next_idx);
-        let mode = if next_item.is_music || self.playback_mode == PlaybackMode::AudioStudio {
+        let default_mode = if next_item.is_music {
             PlaybackMode::AudioStudio
         } else {
             PlaybackMode::CinemaVideo
         };
+        let mode = self.mode_for_track_switch(default_mode);
         self.play_item(next_item, mode, self.route == ActiveRoute::Stage, cx);
         if self.autoplay_suggestions.len() < 6 {
             self.load_more_autoplay_suggestions(cx);
@@ -6667,11 +6726,12 @@ impl ZefluxAppShell {
         let mut item = MediaItem::from_local_file(path.clone(), &rec.title, &rec.channel);
         item.thumbnail_url = rec.thumbnail_url.clone();
         item.is_music = rec.kind.is_audio_only();
-        let mode = if rec.kind.is_audio_only() {
+        let default_mode = if rec.kind.is_audio_only() {
             PlaybackMode::AudioStudio
         } else {
             PlaybackMode::CinemaVideo
         };
+        let mode = self.mode_for_track_switch(default_mode);
         self.play_item(item, mode, true, cx);
     }
 
@@ -7365,11 +7425,12 @@ impl ZefluxAppShell {
             self.unshuffled_queue = None;
         }
         let first = items[0].clone();
-        let mode = if first.is_music {
+        let default_mode = if first.is_music {
             PlaybackMode::AudioStudio
         } else {
             PlaybackMode::CinemaVideo
         };
+        let mode = self.mode_for_track_switch(default_mode);
         self.queue = items;
         self.queue_index = Some(0);
         self.play_item(first, mode, true, cx);
@@ -8078,7 +8139,7 @@ impl ZefluxAppShell {
             let mode = if self.cmd_selected == 1 {
                 PlaybackMode::AudioStudio
             } else {
-                PlaybackMode::CinemaVideo
+                self.mode_for_track_switch(PlaybackMode::CinemaVideo)
             };
             self.dismiss_modals(window, cx);
             self.play_youtube_url(&query, mode, cx);
@@ -8093,11 +8154,12 @@ impl ZefluxAppShell {
                 .and_then(|&orig_idx| self.cmd_search_results.get(orig_idx))
                 .cloned()
             {
-                let mode = if item.is_music || self.cmd_music_only {
+                let default_mode = if item.is_music || self.cmd_music_only {
                     PlaybackMode::AudioStudio
                 } else {
                     PlaybackMode::CinemaVideo
                 };
+                let mode = self.mode_for_track_switch(default_mode);
                 self.dismiss_modals(window, cx);
                 self.play_item(item, mode, true, cx);
                 return;
@@ -9764,6 +9826,20 @@ pub fn format_queue_subtitle(channel: &str, duration_sec: f64) -> String {
     }
 }
 
+/// Pure helper: preserve the user's active playback mode (especially `CinemaVideo`) when
+/// switching tracks during an active session; only fall back to `default_mode` when idle (#449).
+pub fn resolve_track_switch_mode(
+    has_current: bool,
+    current_mode: PlaybackMode,
+    default_mode: PlaybackMode,
+) -> PlaybackMode {
+    if has_current {
+        current_mode
+    } else {
+        default_mode
+    }
+}
+
 /// Deduplicate incoming Autoplay recommendations against current track, user queue,
 /// recently played history, and already-listed suggestions (#248).
 pub fn dedup_autoplay_items(
@@ -10642,6 +10718,63 @@ mod tests {
         assert_eq!(
             compute_loading_tick_interval_ms(false, false, EcoRenderPolicy::Full120Fps),
             None
+        );
+    }
+
+    #[test]
+    fn rail_subs_collapsed_pref_defaults_false_and_roundtrips_via_sqlite() {
+        let store = ZefluxStore::open_in_memory().expect("in-memory store");
+        let default_val = store
+            .get_pref_raw::<bool>(RAIL_SUBS_COLLAPSED_PREF_KEY)
+            .expect("load default rail_subs_collapsed")
+            .unwrap_or(false);
+        assert!(!default_val);
+
+        store
+            .set_pref_raw(RAIL_SUBS_COLLAPSED_PREF_KEY, &true)
+            .expect("save collapsed = true");
+        assert_eq!(
+            store
+                .get_pref_raw::<bool>(RAIL_SUBS_COLLAPSED_PREF_KEY)
+                .expect("reload collapsed = true"),
+            Some(true)
+        );
+
+        store
+            .set_pref_raw(RAIL_SUBS_COLLAPSED_PREF_KEY, &false)
+            .expect("save collapsed = false");
+        assert_eq!(
+            store
+                .get_pref_raw::<bool>(RAIL_SUBS_COLLAPSED_PREF_KEY)
+                .expect("reload collapsed = false"),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn mode_for_track_switch_preserves_cinema_video_across_music_tracks() {
+        // Active CinemaVideo session MUST stay CinemaVideo even when switching to music tracks
+        assert_eq!(
+            resolve_track_switch_mode(true, PlaybackMode::CinemaVideo, PlaybackMode::AudioStudio),
+            PlaybackMode::CinemaVideo
+        );
+        assert_eq!(
+            resolve_track_switch_mode(true, PlaybackMode::CinemaVideo, PlaybackMode::CinemaVideo),
+            PlaybackMode::CinemaVideo
+        );
+        // Active AudioStudio session stays AudioStudio when switching tracks
+        assert_eq!(
+            resolve_track_switch_mode(true, PlaybackMode::AudioStudio, PlaybackMode::CinemaVideo),
+            PlaybackMode::AudioStudio
+        );
+        // Fresh session (`current_item.is_none()`) uses the caller's default_mode
+        assert_eq!(
+            resolve_track_switch_mode(false, PlaybackMode::CinemaVideo, PlaybackMode::AudioStudio),
+            PlaybackMode::AudioStudio
+        );
+        assert_eq!(
+            resolve_track_switch_mode(false, PlaybackMode::AudioStudio, PlaybackMode::CinemaVideo),
+            PlaybackMode::CinemaVideo
         );
     }
 }

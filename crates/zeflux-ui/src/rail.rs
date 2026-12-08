@@ -1,4 +1,5 @@
 use crate::account_ui::render_rail_account_row;
+use crate::icons::{render_icon, IconKind};
 use crate::state::{ActiveRoute, LibraryTab, ZefluxAppShell};
 use crate::tooltip::zeflux_tooltip;
 use gpui::{
@@ -245,146 +246,69 @@ pub fn render_rail(
                             .flex()
                             .flex_col()
                             .gap(px(14.0))
-                            // Subscriptions Section
-                            .child(
+                            // Subscriptions Section (collapsible, persisted to SQLite #448)
+                            .child({
+                                let subs_collapsed = shell.rail_subs_collapsed;
+                                let sub_count = shell.subscriptions.len();
+                                let has_unread_sub =
+                                    shell.subscriptions.iter().any(|sub| sub.unread);
+                                let subs_header_label = if sub_count > 0 {
+                                    format!("{} · {sub_count}", s.subscriptions_caps)
+                                } else {
+                                    s.subscriptions_caps.to_string()
+                                };
+                                let toggle_tip = if subs_collapsed {
+                                    s.tt_expand
+                                } else {
+                                    s.tt_collapse
+                                };
+                                let chevron_kind = if subs_collapsed {
+                                    IconKind::ChevronRight
+                                } else {
+                                    IconKind::ChevronDown
+                                };
                                 div()
                                     .flex()
                                     .flex_col()
                                     .gap(px(4.0))
                                     .child(
                                         div()
+                                            .id("rail-subs-collapse-toggle")
+                                            .h(px(26.0))
                                             .px(px(8.0))
-                                            .text_size(px(10.5))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(palette.text_tertiary)
-                                            .child(s.subscriptions_caps),
-                                    )
-                                    .when(shell.subscriptions.is_empty(), |col| {
-                                        col.child(
-                                            div()
-                                                .px(px(8.0))
-                                                .py(px(4.0))
-                                                .text_size(px(12.0))
-                                                .text_color(palette.text_tertiary)
-                                                .child(s.no_channels_yet),
-                                        )
-                                    })
-                                    .children({
-                                        let visible_limit = if shell.rail_subs_expanded {
-                                            shell.subscriptions.len()
-                                        } else {
-                                            10
-                                        };
-                                        let active_ch_id = match &shell.route {
-                                            ActiveRoute::Channel(ch) => Some(ch.channel_id.clone()),
-                                            _ => None,
-                                        };
-                                        shell
-                                            .subscriptions
-                                            .iter()
-                                            .take(visible_limit)
-                                            .map(|sub| {
-                                                let initial = sub
-                                                    .name
-                                                    .chars()
-                                                    .next()
-                                                    .unwrap_or('·')
-                                                    .to_uppercase()
-                                                    .to_string();
-                                                let avatar_url = ZefluxAppShell::normalize_https_url(
-                                                    sub.avatar_url.as_deref(),
-                                                );
-                                                let avatar_img = shell
-                                                    .thumbnail_avatar(avatar_url.as_deref());
-                                                let is_active = active_ch_id
-                                                    .as_deref()
-                                                    .is_some_and(|id| !id.is_empty() && id == sub.channel_id);
-                                                let full_name = sub.name.clone();
-                                                let display_name =
-                                                    crate::text::clean_clamp(&sub.name, 20);
-                                                let unread = sub.unread;
-                                                let sub_target = sub.clone();
+                                            .rounded_md()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(6.0))
+                                            .cursor_pointer()
+                                            .hover(|st| st.bg(palette.plate))
+                                            .tooltip(move |_, cx| {
+                                                zeflux_tooltip(toggle_tip, None, pal, cx)
+                                            })
+                                            .on_click(cx.listener(|shell, _, _, cx| {
+                                                shell.toggle_rail_subs_collapsed(cx);
+                                            }))
+                                            .child(
                                                 div()
-                                                    .id(SharedString::from(format!(
-                                                        "rail-sub-{}",
-                                                        sub.channel_id
-                                                    )))
-                                                    .h(px(32.0))
-                                                    .px(px(8.0))
-                                                    .rounded_full()
-                                                    .bg(if is_active {
-                                                        palette.plate
-                                                    } else {
-                                                        rgba(0x00000000).into()
-                                                    })
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .line_clamp(1)
+                                                    .text_size(px(10.5))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(palette.text_tertiary)
+                                                    .child(subs_header_label),
+                                            )
+                                            .child(
+                                                div()
                                                     .flex()
                                                     .flex_row()
                                                     .items_center()
-                                                    .gap(px(8.0))
-                                                    .cursor_pointer()
-                                                    .hover(|st| st.bg(palette.plate))
-                                                    .tooltip(move |_, cx| {
-                                                        zeflux_tooltip(
-                                                            full_name.clone(),
-                                                            None,
-                                                            pal,
-                                                            cx,
-                                                        )
-                                                    })
-                                                    .on_click(cx.listener(move |shell, _, _, cx| {
-                                                        shell.open_channel(sub_target.clone(), cx);
-                                                    }))
-                                                    // Real 22×22 Circular Channel Avatar (anti-aliased pixel mask)
-                                                    .child(
-                                                        div()
-                                                            .w(px(22.0))
-                                                            .h(px(22.0))
-                                                            .flex_none()
-                                                            .rounded_full()
-                                                            .overflow_hidden()
-                                                            .bg(palette.plate)
-                                                            .border_1()
-                                                            .border_color(palette.border_hairline)
-                                                            .flex()
-                                                            .items_center()
-                                                            .justify_center()
-                                                            .child(if let Some(image) = avatar_img {
-                                                                img(image)
-                                                                    .size_full()
-                                                                    .rounded_full()
-                                                                    .object_fit(ObjectFit::Contain)
-                                                                    .into_any_element()
-                                                            } else {
-                                                                div()
-                                                                    .text_size(px(10.0))
-                                                                    .font_weight(FontWeight::MEDIUM)
-                                                                    .text_color(
-                                                                        palette.text_secondary,
-                                                                    )
-                                                                    .child(initial)
-                                                                    .into_any_element()
-                                                            }),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .flex_1()
-                                                            .min_w_0()
-                                                            .line_clamp(1)
-                                                            .text_size(px(12.5))
-                                                            .font_weight(if is_active || unread {
-                                                                FontWeight::MEDIUM
-                                                            } else {
-                                                                FontWeight::NORMAL
-                                                            })
-                                                            .text_color(if is_active {
-                                                                palette.text_primary
-                                                            } else {
-                                                                palette.text_secondary
-                                                            })
-                                                            .child(display_name),
-                                                    )
-                                                    .when(unread, |row| {
-                                                        row.child(
+                                                    .gap(px(5.0))
+                                                    .flex_none()
+                                                    .when(subs_collapsed && has_unread_sub, |r| {
+                                                        r.child(
                                                             div()
                                                                 .w(px(5.0))
                                                                 .h(px(5.0))
@@ -393,36 +317,208 @@ pub fn render_rail(
                                                                 .bg(palette.spark_violet),
                                                         )
                                                     })
-                                            })
-                                            .collect::<Vec<_>>()
+                                                    .child(
+                                                        div()
+                                                            .w(px(20.0))
+                                                            .h(px(20.0))
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .child(render_icon(
+                                                                chevron_kind,
+                                                                px(12.0),
+                                                                palette.text_tertiary,
+                                                            )),
+                                                    ),
+                                            ),
+                                    )
+                                    .when(!subs_collapsed, |col| {
+                                        col.when(shell.subscriptions.is_empty(), |col| {
+                                            col.child(
+                                                div()
+                                                    .px(px(8.0))
+                                                    .py(px(4.0))
+                                                    .text_size(px(12.0))
+                                                    .text_color(palette.text_tertiary)
+                                                    .child(s.no_channels_yet),
+                                            )
+                                        })
+                                        .children({
+                                            let visible_limit = if shell.rail_subs_expanded {
+                                                shell.subscriptions.len()
+                                            } else {
+                                                10
+                                            };
+                                            let active_ch_id = match &shell.route {
+                                                ActiveRoute::Channel(ch) => {
+                                                    Some(ch.channel_id.clone())
+                                                }
+                                                _ => None,
+                                            };
+                                            shell
+                                                .subscriptions
+                                                .iter()
+                                                .take(visible_limit)
+                                                .map(|sub| {
+                                                    let initial = sub
+                                                        .name
+                                                        .chars()
+                                                        .next()
+                                                        .unwrap_or('·')
+                                                        .to_uppercase()
+                                                        .to_string();
+                                                    let avatar_url =
+                                                        ZefluxAppShell::normalize_https_url(
+                                                            sub.avatar_url.as_deref(),
+                                                        );
+                                                    let avatar_img = shell
+                                                        .thumbnail_avatar(avatar_url.as_deref());
+                                                    let is_active = active_ch_id
+                                                        .as_deref()
+                                                        .is_some_and(|id| {
+                                                            !id.is_empty() && id == sub.channel_id
+                                                        });
+                                                    let full_name = sub.name.clone();
+                                                    let display_name =
+                                                        crate::text::clean_clamp(&sub.name, 20);
+                                                    let unread = sub.unread;
+                                                    let sub_target = sub.clone();
+                                                    div()
+                                                        .id(SharedString::from(format!(
+                                                            "rail-sub-{}",
+                                                            sub.channel_id
+                                                        )))
+                                                        .h(px(32.0))
+                                                        .px(px(8.0))
+                                                        .rounded_full()
+                                                        .bg(if is_active {
+                                                            palette.plate
+                                                        } else {
+                                                            rgba(0x00000000).into()
+                                                        })
+                                                        .flex()
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .gap(px(8.0))
+                                                        .cursor_pointer()
+                                                        .hover(|st| st.bg(palette.plate))
+                                                        .tooltip(move |_, cx| {
+                                                            zeflux_tooltip(
+                                                                full_name.clone(),
+                                                                None,
+                                                                pal,
+                                                                cx,
+                                                            )
+                                                        })
+                                                        .on_click(cx.listener(
+                                                            move |shell, _, _, cx| {
+                                                                shell.open_channel(
+                                                                    sub_target.clone(),
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        ))
+                                                        // Real 22×22 Circular Channel Avatar (anti-aliased pixel mask)
+                                                        .child(
+                                                            div()
+                                                                .w(px(22.0))
+                                                                .h(px(22.0))
+                                                                .flex_none()
+                                                                .rounded_full()
+                                                                .overflow_hidden()
+                                                                .bg(palette.plate)
+                                                                .border_1()
+                                                                .border_color(
+                                                                    palette.border_hairline,
+                                                                )
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .child(if let Some(image) =
+                                                                    avatar_img
+                                                                {
+                                                                    img(image)
+                                                                        .size_full()
+                                                                        .rounded_full()
+                                                                        .object_fit(
+                                                                            ObjectFit::Contain,
+                                                                        )
+                                                                        .into_any_element()
+                                                                } else {
+                                                                    div()
+                                                                        .text_size(px(10.0))
+                                                                        .font_weight(
+                                                                            FontWeight::MEDIUM,
+                                                                        )
+                                                                        .text_color(
+                                                                            palette.text_secondary,
+                                                                        )
+                                                                        .child(initial)
+                                                                        .into_any_element()
+                                                                }),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .flex_1()
+                                                                .min_w_0()
+                                                                .line_clamp(1)
+                                                                .text_size(px(12.5))
+                                                                .font_weight(
+                                                                    if is_active || unread {
+                                                                        FontWeight::MEDIUM
+                                                                    } else {
+                                                                        FontWeight::NORMAL
+                                                                    },
+                                                                )
+                                                                .text_color(if is_active {
+                                                                    palette.text_primary
+                                                                } else {
+                                                                    palette.text_secondary
+                                                                })
+                                                                .child(display_name),
+                                                        )
+                                                        .when(unread, |row| {
+                                                            row.child(
+                                                                div()
+                                                                    .w(px(5.0))
+                                                                    .h(px(5.0))
+                                                                    .flex_none()
+                                                                    .rounded_full()
+                                                                    .bg(palette.spark_violet),
+                                                            )
+                                                        })
+                                                })
+                                                .collect::<Vec<_>>()
+                                        })
+                                        .when(shell.subscriptions.len() > 10, |col| {
+                                            let expanded = shell.rail_subs_expanded;
+                                            let remaining =
+                                                shell.subscriptions.len().saturating_sub(10);
+                                            let label = if expanded {
+                                                s.show_less.to_string()
+                                            } else {
+                                                format!("{} ({remaining})", s.show_more)
+                                            };
+                                            col.child(
+                                                div()
+                                                    .id("rail-subs-toggle-more")
+                                                    .h(px(28.0))
+                                                    .px(px(10.0))
+                                                    .rounded_full()
+                                                    .flex()
+                                                    .items_center()
+                                                    .cursor_pointer()
+                                                    .text_size(px(11.5))
+                                                    .text_color(palette.text_muted)
+                                                    .hover(|st| st.bg(palette.plate))
+                                                    .on_click(cx.listener(|shell, _, _, cx| {
+                                                        shell.toggle_rail_subs_expanded(cx);
+                                                    }))
+                                                    .child(label),
+                                            )
+                                        })
                                     })
-                                    .when(shell.subscriptions.len() > 10, |col| {
-                                        let expanded = shell.rail_subs_expanded;
-                                        let remaining = shell.subscriptions.len().saturating_sub(10);
-                                        let label = if expanded {
-                                            s.show_less.to_string()
-                                        } else {
-                                            format!("{} ({remaining})", s.show_more)
-                                        };
-                                        col.child(
-                                            div()
-                                                .id("rail-subs-toggle-more")
-                                                .h(px(28.0))
-                                                .px(px(10.0))
-                                                .rounded_full()
-                                                .flex()
-                                                .items_center()
-                                                .cursor_pointer()
-                                                .text_size(px(11.5))
-                                                .text_color(palette.text_muted)
-                                                .hover(|st| st.bg(palette.plate))
-                                                .on_click(cx.listener(|shell, _, _, cx| {
-                                                    shell.toggle_rail_subs_expanded(cx);
-                                                }))
-                                                .child(label),
-                                        )
-                                    }),
-                            )
+                            })
                             // Playlists Section
                             .child(
                                 div()

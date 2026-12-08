@@ -6,6 +6,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.6.3] — 2026-12-08
+
+### Added — Collapsible Sidebar Subscriptions
+- **Collapsible `SUBSCRIPTIONS` / `KÊNH ĐĂNG KÝ` Section (`rail.rs`, `state.rs`):** Turned the left-rail Subscriptions header into a sleek clickable `26px` pill row with live channel count (`SUBSCRIPTIONS · N`), a subtle violet unread dot when collapsed with unread channels, crisp `ChevronDown` / `ChevronRight` icons, bilingual EN/VI tooltips (`Collapse`/`Expand` · `Thu gọn`/`Mở rộng`), and persistent SQLite state (`rail_subs_collapsed`) so **Playlists** stay immediately accessible.
+
+### Fixed — Preserve Active Video / Audio Mode on Track Switches
+- **Sticky Cinema Video / Audio Studio Mode (`state.rs`, `command_palette.rs`, `inspector.rs`, `views/{library,listen}.rs`):** Added unified `mode_for_track_switch` so switching tracks during an active `CinemaVideo` (or `AudioStudio`) session preserves your chosen mode across Autoplay handoffs, Queue clicks, Playlists, History, Watch Later, Liked Music, Local files, `⌘K` Search, Radio, and Listen — while keeping explicit `Watch` / `Audio` buttons and audio-only offline files working as expected.
+
 ## [0.6.2] — 2026-12-08
 
 ### Added — Repeat (`Off / All / One`) & Non-Destructive Shuffle (`R` / `S`)

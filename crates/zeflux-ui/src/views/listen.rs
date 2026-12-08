@@ -328,9 +328,13 @@ pub fn render_listen_view(
                                                         )
                                                         .on_click(cx.listener(
                                                             move |shell, _, _, cx| {
+                                                                let mode = shell
+                                                                    .mode_for_track_switch(
+                                                                        PlaybackMode::AudioStudio,
+                                                                    );
                                                                 shell.play_item(
                                                                     item_play.clone(),
-                                                                    PlaybackMode::AudioStudio,
+                                                                    mode,
                                                                     true,
                                                                     cx,
                                                                 );
@@ -655,7 +659,8 @@ fn render_listen_release_row(
             }),
         )
         .on_click(cx.listener(move |shell, _, _, cx| {
-            shell.play_item(item_play.clone(), PlaybackMode::AudioStudio, true, cx);
+            let mode = shell.mode_for_track_switch(PlaybackMode::AudioStudio);
+            shell.play_item(item_play.clone(), mode, true, cx);
         }))
         .when(!as_card, |r| {
             r.child(
