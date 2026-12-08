@@ -32,7 +32,7 @@ url = "2"
 sha2 = "0.10"
 
 # Audio & DSP
-cpal = "0.15"
+cpal = "0.18"
 rustfft = "6"
 ringbuf = "0.4"
 symphonia = { version = "0.5", features = ["all"] }
