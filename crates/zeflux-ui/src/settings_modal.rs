@@ -1,20 +1,21 @@
 use crate::i18n::format_bytes;
-use crate::loading::render_liquid_arc_spinner;
-use crate::state::{SettingsTab, UpdateUiState, ZefluxAppShell};
-use crate::tooltip::zeflux_tooltip;
+use crate::icons::{render_icon, IconKind};
+use crate::loading::{render_liquid_arc_spinner, NoticeKind};
+use crate::state::{SettingsTab, UpdateUiState, ZefluxAppShell, CREATOR_AVATAR_URL};
 use crate::text::clean_clamp;
+use crate::tooltip::zeflux_tooltip;
 use gpui::{
     canvas, div, img, point, prelude::*, px, quad, rgba, size, BorderStyle, Bounds, BoxShadow,
-    Context, Corners, Edges, FontWeight, MouseButton, ObjectFit, SharedString,
+    ClipboardItem, Context, Corners, Edges, FontWeight, MouseButton, ObjectFit, SharedString,
 };
 use zeflux_core::{
     AppLanguage, Atmosphere, DownloadKind, EcoRenderPolicy, SponsorCategory, VideoQuality,
     VisualizerMode, ZefluxPalette,
 };
-use zeflux_gpu::paint_glass_panel_rim;
+use zeflux_gpu::{paint_brand_mark, paint_glass_panel_rim};
 
 /// Render the centered ~760×560px Floating Settings Modal (`⌘,`) with left category rail
-/// and 5 scrollable preference panes. Zero corner bleed, zero design-spec jargon.
+/// and 6 scrollable preference panes. Zero corner bleed, zero design-spec jargon.
 pub fn render_settings_modal(
     shell: &ZefluxAppShell,
     palette: &ZefluxPalette,
@@ -23,7 +24,7 @@ pub fn render_settings_modal(
     let s = shell.strings();
     let anim = shell.modal_spring.value.clamp(0.0, 1.0);
     let active_tab = shell.settings_tab;
-    let tab_spring = shell.settings_tab_spring.value.clamp(0.0, 4.0);
+    let tab_spring = shell.settings_tab_spring.value.clamp(0.0, 5.0);
     let glass_t = shell.glass_t;
     let lighting_aura = shell.active_lighting_aura_rgb();
     let beat_pulse = shell.metrics.beat_pulse;
@@ -282,6 +283,10 @@ pub fn render_settings_modal(
                                             }
                                             SettingsTab::Shortcuts => {
                                                 render_shortcuts_pane(shell, palette, cx)
+                                                    .into_any_element()
+                                            }
+                                            SettingsTab::About => {
+                                                render_about_pane(shell, palette, cx)
                                                     .into_any_element()
                                             }
                                         }),
@@ -1615,6 +1620,654 @@ fn render_shortcuts_pane(
                         )
                 })),
         )
+}
+
+const ZEFLUX_WEBSITE_URL: &str = "https://zane-tv.github.io/zeflux-web/";
+const ZEFLUX_REPO_URL: &str = "https://github.com/zane-tv/zeflux";
+const ZEFLUX_ISSUES_URL: &str = "https://github.com/zane-tv/zeflux/issues";
+const CREATOR_GITHUB_URL: &str = "https://github.com/zane-tv";
+const CREATOR_WEBSITE_URL: &str = "https://zanedev.pro";
+const CREATOR_LINKEDIN_URL: &str = "https://www.linkedin.com/in/zane-tv";
+const SUPPORT_BANK_ACCOUNT: &str = "19073075911015";
+
+fn render_about_pane(
+    shell: &ZefluxAppShell,
+    palette: &ZefluxPalette,
+    cx: &mut Context<ZefluxAppShell>,
+) -> impl IntoElement {
+    let s = shell.strings();
+    let brand_color = palette.text_primary;
+    let is_checking = matches!(shell.update_state, UpdateUiState::Checking);
+    let available_ver: Option<String> = shell.update_state.release().map(|r| r.version.clone());
+    let creator_avatar = shell.thumbnail_avatar(Some(CREATOR_AVATAR_URL));
+
+    let status_pill = match &shell.update_state {
+        UpdateUiState::Checking => Some((s.checking_updates.to_string(), palette.text_muted, false)),
+        UpdateUiState::UpToDate => Some((
+            format!("{} ✓", s.up_to_date),
+            palette.semantic_sponsor,
+            false,
+        )),
+        UpdateUiState::Available(r) => Some((
+            format!("v{} — {}", r.version, s.update_view),
+            gpui::rgb(0xff4704).into(),
+            true,
+        )),
+        UpdateUiState::Downloading { progress, .. } => {
+            let pct = (progress.fraction() * 100.0).clamp(0.0, 100.0);
+            Some((
+                format!("{pct:.0}% — {}", s.update_view),
+                gpui::rgb(0xff4704).into(),
+                true,
+            ))
+        }
+        UpdateUiState::Verifying(_) => Some((
+            s.update_verifying.to_string(),
+            gpui::rgb(0xff4704).into(),
+            true,
+        )),
+        UpdateUiState::Installing(_) | UpdateUiState::ReadyToRestart(_) => Some((
+            s.update_installing.to_string(),
+            gpui::rgb(0xff4704).into(),
+            true,
+        )),
+        UpdateUiState::Error { message, .. } => Some((
+            clean_clamp(message, 44),
+            gpui::rgb(0xff4704).into(),
+            available_ver.is_some(),
+        )),
+        UpdateUiState::Idle => None,
+    };
+
+    let featured_projects: [(&'static str, &'static str, &'static str, &'static str); 3] = [
+        (
+            "about-proj-softdb",
+            "SoftDB",
+            s.about_proj_softdb_desc,
+            "https://github.com/zane-tv/soft-db",
+        ),
+        (
+            "about-proj-agent-skills",
+            "agent-skills",
+            s.about_proj_skills_desc,
+            "https://github.com/zane-tv/agent-skills",
+        ),
+        (
+            "about-proj-holdframe",
+            "holdframe",
+            s.about_proj_holdframe_desc,
+            "https://github.com/zane-tv/holdframe",
+        ),
+    ];
+
+    div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(px(14.0))
+        // Card 1 — App Identity & Updates
+        .child(
+            div()
+                .w_full()
+                .p(px(16.0))
+                .rounded(px(16.0))
+                .bg(palette.panel)
+                .border_1()
+                .border_color(palette.border_hairline)
+                .flex()
+                .flex_col()
+                .gap(px(12.0))
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(12.0))
+                                .child(
+                                    div()
+                                        .w(px(40.0))
+                                        .h(px(40.0))
+                                        .flex_none()
+                                        .rounded(px(12.0))
+                                        .bg(palette.canvas)
+                                        .border_1()
+                                        .border_color(palette.border_hairline)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(
+                                            canvas(
+                                                |_, _, _| {},
+                                                move |bounds, _, window, _| {
+                                                    paint_brand_mark(
+                                                        window,
+                                                        bounds,
+                                                        brand_color,
+                                                        true,
+                                                        0.35,
+                                                    );
+                                                },
+                                            )
+                                            .w(px(24.0))
+                                            .h(px(24.0)),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(3.0))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .flex_wrap()
+                                                .gap(px(6.0))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(15.5))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(palette.text_primary)
+                                                        .child("Zeflux"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .px(px(7.0))
+                                                        .py(px(1.5))
+                                                        .rounded_full()
+                                                        .bg(palette.plate)
+                                                        .text_size(px(10.5))
+                                                        .font_family("Geist Mono")
+                                                        .text_color(palette.text_secondary)
+                                                        .whitespace_nowrap()
+                                                        .child(concat!(
+                                                            "v",
+                                                            env!("CARGO_PKG_VERSION")
+                                                        )),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .px(px(7.0))
+                                                        .py(px(1.5))
+                                                        .rounded_full()
+                                                        .bg(palette.canvas)
+                                                        .border_1()
+                                                        .border_color(palette.border_hairline)
+                                                        .text_size(px(10.5))
+                                                        .text_color(palette.text_muted)
+                                                        .whitespace_nowrap()
+                                                        .child(s.about_mit_license),
+                                                ),
+                                        )
+                                        .when_some(status_pill, |col, (txt, color, clickable)| {
+                                            col.child(
+                                                div()
+                                                    .id("about-update-status-inline")
+                                                    .text_size(px(11.5))
+                                                    .text_color(color)
+                                                    .when(clickable, |d| {
+                                                        d.cursor_pointer().on_click(cx.listener(
+                                                            |shell, _, _, cx| {
+                                                                shell.open_update_modal(cx);
+                                                            },
+                                                        ))
+                                                    })
+                                                    .child(txt),
+                                            )
+                                        }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("about-check-updates-btn")
+                                .h(px(30.0))
+                                .px(px(12.0))
+                                .flex_none()
+                                .rounded_full()
+                                .bg(if is_checking {
+                                    palette.plate
+                                } else {
+                                    palette.cta_fill
+                                })
+                                .text_color(if is_checking {
+                                    palette.text_muted
+                                } else {
+                                    palette.cta_text
+                                })
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .whitespace_nowrap()
+                                .when(!is_checking, |b| {
+                                    b.cursor_pointer().on_click(cx.listener(|shell, _, _, cx| {
+                                        shell.check_for_updates(true, cx);
+                                    }))
+                                })
+                                .when(is_checking, |b| {
+                                    b.child(render_liquid_arc_spinner(
+                                        13.0,
+                                        1.6,
+                                        palette.text_muted,
+                                        shell.loading_anim_phase,
+                                        shell.is_reduced_motion(),
+                                    ))
+                                })
+                                .child(s.check_for_updates),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(palette.text_secondary)
+                        .child(s.about_tagline),
+                )
+                .child(div().w_full().h(px(1.0)).bg(palette.border_hairline))
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .gap(px(8.0))
+                        .child(about_link_pill(
+                            "about-link-website",
+                            s.about_website,
+                            ZEFLUX_WEBSITE_URL,
+                            palette,
+                            cx,
+                        ))
+                        .child(about_link_pill(
+                            "about-link-repo",
+                            "GitHub",
+                            ZEFLUX_REPO_URL,
+                            palette,
+                            cx,
+                        ))
+                        .child(about_link_pill(
+                            "about-link-issues",
+                            s.about_report_issue,
+                            ZEFLUX_ISSUES_URL,
+                            palette,
+                            cx,
+                        )),
+                ),
+        )
+        // Card 2 — Creator Profile (`Zane · @zane-tv`)
+        .child(
+            div()
+                .w_full()
+                .p(px(16.0))
+                .rounded(px(16.0))
+                .bg(palette.panel)
+                .border_1()
+                .border_color(palette.border_hairline)
+                .flex()
+                .flex_col()
+                .gap(px(11.0))
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette.text_tertiary)
+                        .child(s.about_creator_label.to_uppercase()),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(12.0))
+                        .child(
+                            div()
+                                .w(px(44.0))
+                                .h(px(44.0))
+                                .flex_none()
+                                .rounded_full()
+                                .overflow_hidden()
+                                .bg(palette.canvas)
+                                .border_1()
+                                .border_color(palette.border_strong)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(if let Some(image) = creator_avatar {
+                                    img(image)
+                                        .size_full()
+                                        .rounded_full()
+                                        .object_fit(ObjectFit::Contain)
+                                        .into_any_element()
+                                } else {
+                                    div()
+                                        .text_size(px(16.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(palette.text_primary)
+                                        .child("Z")
+                                        .into_any_element()
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(3.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .flex_wrap()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(14.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(palette.text_primary)
+                                                .child("Zane"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(12.0))
+                                                .font_family("Geist Mono")
+                                                .text_color(palette.text_muted)
+                                                .child("@zane-tv"),
+                                        )
+                                        .child(
+                                            div()
+                                                .px(px(7.0))
+                                                .py(px(1.5))
+                                                .rounded_full()
+                                                .bg(palette.canvas)
+                                                .border_1()
+                                                .border_color(palette.border_hairline)
+                                                .text_size(px(10.5))
+                                                .text_color(palette.text_secondary)
+                                                .whitespace_nowrap()
+                                                .child(s.about_location),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(palette.text_muted)
+                                        .child(s.about_creator_roles),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .text_color(palette.text_secondary)
+                        .child(s.about_creator_bio),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .gap(px(8.0))
+                        .child(about_link_pill(
+                            "about-creator-github",
+                            "GitHub",
+                            CREATOR_GITHUB_URL,
+                            palette,
+                            cx,
+                        ))
+                        .child(about_link_pill(
+                            "about-creator-web",
+                            "zanedev.pro",
+                            CREATOR_WEBSITE_URL,
+                            palette,
+                            cx,
+                        ))
+                        .child(about_link_pill(
+                            "about-creator-linkedin",
+                            "LinkedIn",
+                            CREATOR_LINKEDIN_URL,
+                            palette,
+                            cx,
+                        )),
+                ),
+        )
+        // Card 3 — More Open-Source Projects by Zane
+        .child(
+            div()
+                .w_full()
+                .p(px(14.0))
+                .rounded(px(16.0))
+                .bg(palette.panel)
+                .border_1()
+                .border_color(palette.border_hairline)
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .px(px(4.0))
+                        .pb(px(2.0))
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette.text_primary)
+                        .child(s.about_more_projects),
+                )
+                .children(
+                    featured_projects
+                        .into_iter()
+                        .map(|(row_id, name, desc, url)| {
+                            div()
+                                .id(row_id)
+                                .w_full()
+                                .px(px(10.0))
+                                .py(px(8.0))
+                                .rounded(px(11.0))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(12.0))
+                                .cursor_pointer()
+                                .hover(|st| st.bg(palette.plate))
+                                .on_click(cx.listener(move |shell, _, _, _| {
+                                    let _ = shell.open_external_url(url);
+                                }))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(12.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(palette.text_primary)
+                                                .child(name),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.5))
+                                                .text_color(palette.text_muted)
+                                                .child(desc),
+                                        ),
+                                )
+                                .child(render_icon(
+                                    IconKind::External,
+                                    px(13.0),
+                                    palette.text_tertiary,
+                                ))
+                        }),
+                ),
+        )
+        // Card 4 — Support / Ủng hộ
+        .child(
+            div()
+                .w_full()
+                .p(px(16.0))
+                .rounded(px(16.0))
+                .bg(palette.panel)
+                .border_1()
+                .border_color(palette.border_hairline)
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(7.0))
+                        .child(render_icon(
+                            IconKind::HeartOutline,
+                            px(14.0),
+                            palette.spark_rose,
+                        ))
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(palette.text_primary)
+                                .child(s.about_support_title),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(palette.text_secondary)
+                        .child(s.about_support_body),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .px(px(12.0))
+                        .py(px(9.0))
+                        .rounded(px(12.0))
+                        .bg(palette.canvas)
+                        .border_1()
+                        .border_color(palette.border_hairline)
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .flex_wrap()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(palette.text_primary)
+                                        .child("Techcombank"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .text_color(palette.text_tertiary)
+                                        .child("·"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .font_family("Geist Mono")
+                                        .text_color(palette.text_secondary)
+                                        .child(SUPPORT_BANK_ACCOUNT),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("about-copy-bank-btn")
+                                .h(px(28.0))
+                                .px(px(12.0))
+                                .flex_none()
+                                .rounded_full()
+                                .bg(palette.panel)
+                                .border_1()
+                                .border_color(palette.border_strong)
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(palette.text_primary)
+                                .flex()
+                                .items_center()
+                                .whitespace_nowrap()
+                                .cursor_pointer()
+                                .hover(|st| st.bg(palette.plate))
+                                .on_click(cx.listener(move |shell, _, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        SUPPORT_BANK_ACCOUNT.to_string(),
+                                    ));
+                                    shell.set_notice_kind(
+                                        NoticeKind::Success,
+                                        s.about_copied_account,
+                                        cx,
+                                    );
+                                }))
+                                .child(s.about_copy_account),
+                        ),
+                ),
+        )
+}
+
+fn about_link_pill(
+    id: &'static str,
+    label: &'static str,
+    url: &'static str,
+    palette: &ZefluxPalette,
+    cx: &mut Context<ZefluxAppShell>,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .h(px(28.0))
+        .px(px(11.0))
+        .rounded_full()
+        .bg(palette.canvas)
+        .border_1()
+        .border_color(palette.border_hairline)
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(5.0))
+        .text_size(px(11.5))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(palette.text_secondary)
+        .whitespace_nowrap()
+        .cursor_pointer()
+        .hover(|st| st.bg(palette.plate).border_color(palette.border_strong))
+        .on_click(cx.listener(move |shell, _, _, _| {
+            let _ = shell.open_external_url(url);
+        }))
+        .child(label)
+        .child(render_icon(
+            IconKind::External,
+            px(11.0),
+            palette.text_tertiary,
+        ))
 }
 
 fn setting_row(

@@ -6,6 +6,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.6.4] — 2026-12-08
+
+### Added — Settings → About (`Giới thiệu`) Tab
+- **Editorial About Tab inside Floating Settings (`⌘,`, `settings_modal.rs`, `state.rs`, `i18n.rs`):** Added `SettingsTab::About` as the 6th Settings tab (with sliding active rail pill across all 6 tabs and full EN/VI localization):
+  - **App Identity & Updates Card:** Brand `Z` emblem, dynamic `CARGO_PKG_VERSION` badge, `MIT License` pill, 1-click **Check for Updates** button with inline `13px` Liquid Arc Ring spinner, and quick links (`Website`, `GitHub`, `Report Issue`).
+  - **Creator Profile Card:** Displays **Zane (`@zane-tv` · Vietnam)** with live GitHub avatar (`44×44` circular badge), roles & bio, and external links (`GitHub`, `zanedev.pro`, `LinkedIn`).
+  - **More Open-Source Projects:** Compact clickable rows linking to **SoftDB**, **agent-skills**, and **holdframe**.
+  - **Support / Ủng hộ Card:** Includes `Techcombank · 19073075911015` with a 1-click clipboard copy button and semantic `✓` success toast.
+
 ## [0.6.3] — 2026-12-08
 
 ### Added — Collapsible Sidebar Subscriptions

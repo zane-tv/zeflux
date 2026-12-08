@@ -118,6 +118,7 @@ pub struct UiStrings {
     pub tab_downloads: &'static str,
     pub tab_accounts: &'static str,
     pub tab_shortcuts: &'static str,
+    pub tab_about: &'static str,
     pub atmosphere: &'static str,
     pub cinematic_lighting: &'static str,
     pub cinematic_lighting_hint: &'static str,
@@ -353,6 +354,24 @@ pub struct UiStrings {
     pub sort_track_count: &'static str,
     pub sort_activity: &'static str,
     pub sort_recently_added: &'static str,
+
+    // Settings -> About Tab (#462)
+    pub about_tagline: &'static str,
+    pub about_mit_license: &'static str,
+    pub about_website: &'static str,
+    pub about_report_issue: &'static str,
+    pub about_creator_label: &'static str,
+    pub about_location: &'static str,
+    pub about_creator_roles: &'static str,
+    pub about_creator_bio: &'static str,
+    pub about_more_projects: &'static str,
+    pub about_proj_softdb_desc: &'static str,
+    pub about_proj_skills_desc: &'static str,
+    pub about_proj_holdframe_desc: &'static str,
+    pub about_support_title: &'static str,
+    pub about_support_body: &'static str,
+    pub about_copy_account: &'static str,
+    pub about_copied_account: &'static str,
 }
 
 pub const EN: UiStrings = UiStrings {
@@ -467,6 +486,7 @@ pub const EN: UiStrings = UiStrings {
     tab_downloads: "Downloads",
     tab_accounts: "Accounts",
     tab_shortcuts: "Shortcuts",
+    tab_about: "About",
     atmosphere: "Atmosphere",
     cinematic_lighting: "Cinematic Lighting",
     cinematic_lighting_hint: "Ambient projector wash, reactive corner spotlights & hover glass specular in Dark Glass",
@@ -693,6 +713,23 @@ pub const EN: UiStrings = UiStrings {
     sort_track_count: "Most tracks",
     sort_activity: "Activity",
     sort_recently_added: "Recently added",
+
+    about_tagline: "Native Rust YouTube & Music Studio · GPUI · Metal/wgpu · 64-bit DSP · Zero-Python Engine",
+    about_mit_license: "MIT License",
+    about_website: "Website",
+    about_report_issue: "Report Issue",
+    about_creator_label: "Creator",
+    about_location: "Vietnam",
+    about_creator_roles: "Full-stack · AI · Data · DevOps · Tool builder",
+    about_creator_bio: "I build products that solve real problems, ship them early, then make them perfect.",
+    about_more_projects: "More Open-Source Projects by Zane",
+    about_proj_softdb_desc: "Desktop database client for Postgres, MySQL, SQLite, MongoDB & Redis",
+    about_proj_skills_desc: "Installable skills for coding agents",
+    about_proj_holdframe_desc: "Motion-graphics video tooling",
+    about_support_title: "Support the Author",
+    about_support_body: "Everything here is free and open source. If Zeflux saved you an afternoon, a small tip keeps the next experiment going.",
+    about_copy_account: "Copy account",
+    about_copied_account: "Copied account number",
 };
 
 pub const VI: UiStrings = UiStrings {
@@ -807,6 +844,7 @@ pub const VI: UiStrings = UiStrings {
     tab_downloads: "Tải xuống",
     tab_accounts: "Tài khoản",
     tab_shortcuts: "Phím tắt",
+    tab_about: "Giới thiệu",
     atmosphere: "Không gian màu",
     cinematic_lighting: "Ánh sáng Điện ảnh",
     cinematic_lighting_hint: "Ánh sáng máy chiếu, đèn góc phản ứng âm thanh & phản quang kính khi di chuột",
@@ -1033,6 +1071,23 @@ pub const VI: UiStrings = UiStrings {
     sort_track_count: "Nhiều bài nhất",
     sort_activity: "Hoạt động",
     sort_recently_added: "Mới đăng ký",
+
+    about_tagline: "Trình phát YouTube & Nhạc thuần Rust · GPUI · Metal/wgpu · DSP 64-bit · Không cần Python",
+    about_mit_license: "Giấy phép MIT",
+    about_website: "Trang chủ",
+    about_report_issue: "Báo lỗi",
+    about_creator_label: "Tác giả",
+    about_location: "Việt Nam",
+    about_creator_roles: "Full-stack · AI · Data · DevOps · Tool builder",
+    about_creator_bio: "Xây dựng sản phẩm giải quyết vấn đề thực tế, phát hành sớm và hoàn thiện tỉ mỉ.",
+    about_more_projects: "Dự án mã nguồn mở khác của Zane",
+    about_proj_softdb_desc: "Ứng dụng quản trị cơ sở dữ liệu Postgres, MySQL, SQLite, MongoDB & Redis",
+    about_proj_skills_desc: "Bộ kỹ năng cài đặt cho các trợ lý lập trình AI",
+    about_proj_holdframe_desc: "Công cụ dựng video đồ họa chuyển động",
+    about_support_title: "Ủng hộ tác giả",
+    about_support_body: "Zeflux hoàn toàn miễn phí và mã nguồn mở. Nếu ứng dụng giúp ích cho bạn, một chút ủng hộ nhỏ giúp duy trì các dự án tiếp theo.",
+    about_copy_account: "Sao chép STK",
+    about_copied_account: "Đã sao chép số tài khoản",
 };
 
 #[inline]

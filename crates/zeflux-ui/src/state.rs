@@ -226,15 +226,17 @@ pub enum SettingsTab {
     Downloads,
     Accounts,
     Shortcuts,
+    About,
 }
 
 impl SettingsTab {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Appearance,
         Self::Playback,
         Self::Downloads,
         Self::Accounts,
         Self::Shortcuts,
+        Self::About,
     ];
 
     pub fn label_i18n(self, s: &UiStrings) -> &'static str {
@@ -244,9 +246,13 @@ impl SettingsTab {
             Self::Downloads => s.tab_downloads,
             Self::Accounts => s.tab_accounts,
             Self::Shortcuts => s.tab_shortcuts,
+            Self::About => s.tab_about,
         }
     }
 }
+
+/// Verified public GitHub avatar for the creator (`@zane-tv`), warmed into the tiny-avatar LRU (#462).
+pub const CREATOR_AVATAR_URL: &str = "https://avatars.githubusercontent.com/u/148574007?v=4";
 
 /// Strict LRU/FIFO caps for long-lived UI metadata caches (#206, #248).
 pub const MAX_VIDEO_DETAILS_CACHE: usize = 16;
@@ -1294,6 +1300,7 @@ impl ZefluxAppShell {
             SettingsTab::Downloads => 2.0,
             SettingsTab::Accounts => 3.0,
             SettingsTab::Shortcuts => 4.0,
+            SettingsTab::About => 5.0,
         }
     }
 
@@ -1319,6 +1326,10 @@ impl ZefluxAppShell {
             .set_target(Self::settings_tab_slot(tab));
         if tab == SettingsTab::Downloads {
             self.db_size_bytes = self.services.store.db_size_bytes();
+        } else if tab == SettingsTab::About {
+            self.services
+                .thumbnails
+                .request_avatar_load(CREATOR_AVATAR_URL);
         }
         self.ensure_tick_loop(cx);
         cx.notify();
@@ -2651,6 +2662,11 @@ impl ZefluxAppShell {
                 .snap(Self::settings_tab_slot(self.settings_tab));
         }
         self.db_size_bytes = self.services.store.db_size_bytes();
+        if self.settings_tab == SettingsTab::About {
+            self.services
+                .thumbnails
+                .request_avatar_load(CREATOR_AVATAR_URL);
+        }
         self.accounts = self.services.auth.list_accounts().unwrap_or_default();
         self.active_account = self.services.auth.active_account();
         self.settings_open = true;
@@ -10776,5 +10792,21 @@ mod tests {
             resolve_track_switch_mode(false, PlaybackMode::AudioStudio, PlaybackMode::CinemaVideo),
             PlaybackMode::CinemaVideo
         );
+    }
+
+    #[test]
+    fn settings_tab_about_slot_and_all_six_tabs_cover_indices_zero_through_five() {
+        assert_eq!(SettingsTab::ALL.len(), 6);
+        assert_eq!(SettingsTab::ALL[5], SettingsTab::About);
+        assert_eq!(ZefluxAppShell::settings_tab_slot(SettingsTab::About), 5.0);
+        let en = crate::i18n::strings(zeflux_core::AppLanguage::En);
+        let vi = crate::i18n::strings(zeflux_core::AppLanguage::Vi);
+        for (idx, tab) in SettingsTab::ALL.into_iter().enumerate() {
+            assert_eq!(ZefluxAppShell::settings_tab_slot(tab), idx as f32);
+            assert!(!tab.label_i18n(&en).is_empty());
+            assert!(!tab.label_i18n(&vi).is_empty());
+        }
+        assert_eq!(SettingsTab::About.label_i18n(&en), "About");
+        assert_eq!(SettingsTab::About.label_i18n(&vi), "Giới thiệu");
     }
 }
