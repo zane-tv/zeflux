@@ -19,7 +19,7 @@
 use crate::ambient::AmbientSynth;
 use crate::dsp::{AtomicDspState, RtDspGraph, SAMPLE_RATE};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{BufferSize, SampleFormat, SampleRate, Stream, StreamConfig};
+use cpal::{BufferSize, SampleFormat, Stream, StreamConfig};
 use parking_lot::{Condvar, Mutex};
 use ringbuf::traits::{Consumer, Producer, Split};
 use ringbuf::{HeapCons, HeapProd, HeapRb};
@@ -606,10 +606,10 @@ fn try_start_cpal_stream(
         for range in configs {
             if range.sample_format() == SampleFormat::F32
                 && range.channels() >= 2
-                && range.min_sample_rate().0 <= SAMPLE_RATE
-                && range.max_sample_rate().0 >= SAMPLE_RATE
+                && range.min_sample_rate() <= SAMPLE_RATE
+                && range.max_sample_rate() >= SAMPLE_RATE
             {
-                let mut cfg: StreamConfig = range.with_sample_rate(SampleRate(SAMPLE_RATE)).into();
+                let mut cfg: StreamConfig = range.with_sample_rate(SAMPLE_RATE).into();
                 cfg.channels = 2;
                 cfg.buffer_size = BufferSize::Default;
                 chosen_config = Some((cfg, SampleFormat::F32));
@@ -629,7 +629,7 @@ fn try_start_cpal_stream(
     };
 
     let channels = config.channels as usize;
-    let out_sr = config.sample_rate.0.max(8_000);
+    let out_sr = config.sample_rate.max(8_000);
     shared.set_sample_rate(out_sr);
 
     let (pcm_prod, pcm_cons) =
@@ -644,7 +644,7 @@ fn try_start_cpal_stream(
 
     let stream = match sample_format {
         SampleFormat::F32 => device.build_output_stream(
-            &config,
+            config,
             move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
                 kernel.process_output_buffer(data, channels);
             },
@@ -652,7 +652,7 @@ fn try_start_cpal_stream(
             None,
         ),
         SampleFormat::I16 => device.build_output_stream(
-            &config,
+            config,
             move |data: &mut [i16], _: &cpal::OutputCallbackInfo| {
                 let mut tmp = [0.0f32; 512];
                 let ch = channels.max(1);
@@ -671,7 +671,7 @@ fn try_start_cpal_stream(
             None,
         ),
         SampleFormat::U16 => device.build_output_stream(
-            &config,
+            config,
             move |data: &mut [u16], _: &cpal::OutputCallbackInfo| {
                 let mut tmp = [0.0f32; 512];
                 let ch = channels.max(1);

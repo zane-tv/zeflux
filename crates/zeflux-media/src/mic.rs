@@ -139,7 +139,7 @@ impl MicInputTap {
                 };
 
                 let channels = config.channels() as usize;
-                let in_sr = config.sample_rate().0.max(8000);
+                let in_sr = config.sample_rate().max(8000);
                 let resample_ratio = in_sr as f64 / target_sr as f64;
                 let mut frac_pos = 0.0f64;
 
@@ -150,7 +150,7 @@ impl MicInputTap {
                 let stream_config = config.config();
                 let stream_res = match config.sample_format() {
                     SampleFormat::F32 => device.build_input_stream(
-                        &stream_config,
+                        stream_config,
                         move |data: &[f32], _: &cpal::InputCallbackInfo| {
                             push_downmixed_mono(
                                 data.len() / channels.max(1),
@@ -171,7 +171,7 @@ impl MicInputTap {
                         None,
                     ),
                     SampleFormat::I16 => device.build_input_stream(
-                        &stream_config,
+                        stream_config,
                         move |data: &[i16], _: &cpal::InputCallbackInfo| {
                             push_downmixed_mono(
                                 data.len() / channels.max(1),
@@ -192,7 +192,7 @@ impl MicInputTap {
                         None,
                     ),
                     SampleFormat::U16 => device.build_input_stream(
-                        &stream_config,
+                        stream_config,
                         move |data: &[u16], _: &cpal::InputCallbackInfo| {
                             push_downmixed_mono(
                                 data.len() / channels.max(1),
