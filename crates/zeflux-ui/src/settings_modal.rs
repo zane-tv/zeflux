@@ -9,8 +9,8 @@ use gpui::{
     Context, Corners, Edges, FontWeight, MouseButton, ObjectFit, SharedString,
 };
 use zeflux_core::{
-    AppLanguage, Atmosphere, DownloadKind, EcoRenderPolicy, SponsorCategory, VideoQuality,
-    VisualizerMode, ZefluxPalette,
+    AppLanguage, Atmosphere, DownloadKind, DynamicIslandDisplayMode, DynamicIslandHoverMode,
+    EcoRenderPolicy, SponsorCategory, VideoQuality, VisualizerMode, ZefluxPalette,
 };
 use zeflux_gpu::{paint_brand_mark, paint_glass_panel_rim};
 
@@ -468,6 +468,111 @@ fn render_appearance_pane(
                     )
                 })),
         ))
+        // System-Wide Dynamic Island Controls
+        .child(setting_row(
+            s.dynamic_island_title,
+            Some(s.dynamic_island_hint),
+            palette,
+            toggle_pill(
+                "set-dynamic-island-toggle",
+                shell.settings.dynamic_island_enabled,
+                palette,
+                cx.listener(|shell, _, _, cx| {
+                    shell.toggle_dynamic_island(cx);
+                }),
+            ),
+        ))
+        .when(shell.settings.dynamic_island_enabled, |col| {
+            col.child(setting_row(
+                s.dynamic_island_display,
+                None,
+                palette,
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap(px(6.0))
+                    .child(pill_choice(
+                        "set-di-disp-primary",
+                        s.dynamic_island_display_primary,
+                        shell.settings.dynamic_island_display == DynamicIslandDisplayMode::Primary,
+                        palette,
+                        cx.listener(|shell, _, _, cx| {
+                            shell.settings.dynamic_island_display =
+                                DynamicIslandDisplayMode::Primary;
+                            shell.save_app_settings(cx);
+                        }),
+                    ))
+                    .child(pill_choice(
+                        "set-di-disp-cursor",
+                        s.dynamic_island_display_cursor,
+                        shell.settings.dynamic_island_display
+                            == DynamicIslandDisplayMode::FollowCursor,
+                        palette,
+                        cx.listener(|shell, _, _, cx| {
+                            shell.settings.dynamic_island_display =
+                                DynamicIslandDisplayMode::FollowCursor;
+                            shell.save_app_settings(cx);
+                        }),
+                    )),
+            ))
+            .child(setting_row(
+                s.dynamic_island_hover,
+                None,
+                palette,
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap(px(6.0))
+                    .children(DynamicIslandHoverMode::ALL.into_iter().map(|mode| {
+                        let lbl = match mode {
+                            DynamicIslandHoverMode::Fast => s.dynamic_island_hover_fast,
+                            DynamicIslandHoverMode::Balanced => s.dynamic_island_hover_balanced,
+                            DynamicIslandHoverMode::Relaxed => s.dynamic_island_hover_relaxed,
+                            DynamicIslandHoverMode::ClickOnly => s.dynamic_island_hover_click,
+                        };
+                        pill_choice(
+                            SharedString::from(format!("set-di-hover-{mode:?}")),
+                            lbl,
+                            shell.settings.dynamic_island_hover_mode == mode,
+                            palette,
+                            cx.listener(move |shell, _, _, cx| {
+                                shell.settings.dynamic_island_hover_mode = mode;
+                                shell.save_app_settings(cx);
+                            }),
+                        )
+                    })),
+            ))
+            .child(setting_row(
+                s.dynamic_island_live_activities,
+                Some(s.dynamic_island_live_activities_hint),
+                palette,
+                toggle_pill(
+                    "set-di-live-activities",
+                    shell.settings.dynamic_island_live_activities,
+                    palette,
+                    cx.listener(|shell, _, _, cx| {
+                        shell.settings.dynamic_island_live_activities =
+                            !shell.settings.dynamic_island_live_activities;
+                        shell.save_app_settings(cx);
+                    }),
+                ),
+            ))
+            .child(setting_row(
+                s.dynamic_island_close_bg,
+                Some(s.dynamic_island_close_bg_hint),
+                palette,
+                toggle_pill(
+                    "set-di-close-bg",
+                    shell.settings.dynamic_island_close_to_background,
+                    palette,
+                    cx.listener(|shell, _, _, cx| {
+                        shell.settings.dynamic_island_close_to_background =
+                            !shell.settings.dynamic_island_close_to_background;
+                        shell.save_app_settings(cx);
+                    }),
+                ),
+            ))
+        })
         // Default Visualizer
         .child(setting_row(
             s.default_visualizer,
@@ -1550,9 +1655,10 @@ fn render_shortcuts_pane(
     palette: &ZefluxPalette,
 ) -> impl IntoElement {
     let s = shell.strings();
-    let shortcuts: [(&str, &str); 15] = [
+    let shortcuts: [(&str, &str); 16] = [
         ("⌘K / /", "Search & Command Palette"),
         ("⌘,", "Settings"),
+        ("⌘⇧I", "Toggle Dynamic Island"),
         ("Space", "Play / Pause"),
         ("M", "Morph Video ↔ Audio"),
         ("R", "Cycle Repeat (Off / All / One)"),

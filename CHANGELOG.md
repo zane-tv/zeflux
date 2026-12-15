@@ -6,6 +6,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.7.0] — 2026-12-15
+
+### Added — System-Wide Dynamic Island (Notch Mini-Hub & 120Hz Liquid Elastic Motion)
+- **System-Wide Notch & Top-Edge Overlay (`dynamic_island.rs`, `macos_window.rs`, `docs/DYNAMIC_ISLAND_SPEC.md`):** Added a true borderless, transparent, always-on-top Dynamic Island overlay (`NSStatusWindowLevel + 2`, `Borderless | FullSizeContentView | NonactivatingPanel`, dynamic click-through outside island bounds) that fuses seamlessly into the MacBook hardware notch or centers cleanly as a virtual top-edge notch on non-notched macOS displays (with a detached top-center floating pill fallback on Windows and Linux).
+- **120Hz Apple Liquid Elastic Spring Choreography (`zeflux-core`, `zeflux-gpu`, `zeflux-ui`):** Added calibrated elastic spring tokens (`SPRING_ISLAND_ELASTIC`, `SPRING_ISLAND_COLLAPSE`, `SPRING_ISLAND_PEEK`, `SPRING_ISLAND_TAB`, `SPRING_ISLAND_CONTENT`, `SPRING_ISLAND_REDUCED`), Cubic Bézier concave top-ear hardware silhouettes (`paint_dynamic_island_shell`), real GPUI Metal Gaussian drop shadows, phase-separated Compact ↔ Expanded cross-fades, Force Touch haptic detents, and adaptive Eco 0 FPS / FFT idle gating.
+- **Full 5-Tab Zeflux Mini-Hub:** Compact wings (spinning Vinyl/cover art + real-time 5-bar DSP FFT spectrum + scroll-to-adjust volume) expand on smart 200ms hover dwell or click-to-pin into 5 spring-sliding tabs: **Now Playing** (marquee, Tactile Waveform Scrubber, beat-pulsing transport, Volume/Mute, Morph `M`, PiP `P`, Open Stage), **Synced Lyrics** (click any line to seek + sync offset), **Up Next Queue** (Shuffle & Repeat), **Ambient & Sleep Timer** (Vinyl/Rain/Brown Noise mixer + countdown), and **Downloads** (live progress ring, Play Now, Reveal, Cancel).
+- **5 Prioritized Live Activity Peeks & Drag-and-Drop DropZone:** Automatic notch peeks for SponsorBlock auto-skip (with 1-click Undo & countdown bar), Control HUD (Volume/Mute/Morph/EQ), Download progress & completion, Track Changes, and Sleep Timer / Ambient changes — plus an auto-expanding **DropZone** for dragging local media files / `.webloc` YouTube bookmarks or pasting YouTube URLs directly into Play Now or Queue.
+- **Background Keep-Alive, Settings & Bilingual EN/VI (`state.rs`, `app_bar.rs`, `settings_modal.rs`, `i18n.rs`, `main.rs`):** Added App Bar `Island` toggle & `⌘⇧I` shortcut, full Dynamic Island preferences under **Settings → Appearance** (enable/disable, Primary vs. Follow Cursor display, hover delay, Live Activities, keep running on Close `×`), Dock reopen support (`app.on_reopen`), and a runtime macOS guard preventing upstream `gpui 0.2.2`'s `windowDidBecomeKey:` self-deadlock on background/Dock restore.
+
 ## [0.6.5] — 2026-12-08
 
 ### Improved — Settings Polish

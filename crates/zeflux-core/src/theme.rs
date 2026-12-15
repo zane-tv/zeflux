@@ -5,6 +5,7 @@ use std::sync::OnceLock;
 static PALETTE_EDITORIAL_LIGHT: OnceLock<ZefluxPalette> = OnceLock::new();
 static PALETTE_OBSIDIAN_CINEMA: OnceLock<ZefluxPalette> = OnceLock::new();
 static PALETTE_DARK_GLASS: OnceLock<ZefluxPalette> = OnceLock::new();
+static PALETTE_HARDWARE_OBSIDIAN: OnceLock<ZefluxPalette> = OnceLock::new();
 
 /// Duration in milliseconds of the Editorial Light <-> Obsidian Cinema optical morph.
 pub const OPTICS_ATMOSPHERE_MS: u64 = 520;
@@ -29,6 +30,48 @@ pub const SPRING_MORPH: SpringParams = SpringParams {
     stiffness: 240.0,
     damping: 28.0,
     mass: 1.1,
+};
+
+/// Apple Liquid Elastic spring (~4.5% controlled overshoot): Dynamic Island expansion & morph.
+pub const SPRING_ISLAND_ELASTIC: SpringParams = SpringParams {
+    stiffness: 360.0,
+    damping: 25.5,
+    mass: 1.0,
+};
+
+/// Crisp elastic-damped spring (~1.5% settle): Dynamic Island collapse back into the notch.
+pub const SPRING_ISLAND_COLLAPSE: SpringParams = SpringParams {
+    stiffness: 420.0,
+    damping: 33.0,
+    mass: 1.0,
+};
+
+/// Responsive liquid peek spring (~4.8% overshoot): Live Activity & Control HUD pop-outs.
+pub const SPRING_ISLAND_PEEK: SpringParams = SpringParams {
+    stiffness: 460.0,
+    damping: 28.0,
+    mass: 0.95,
+};
+
+/// Sliding pill spring (~2.8% settle): Dynamic Island Mini-Hub tab indicator & HUD bar.
+pub const SPRING_ISLAND_TAB: SpringParams = SpringParams {
+    stiffness: 480.0,
+    damping: 32.0,
+    mass: 1.0,
+};
+
+/// Smooth zero-overshoot content reveal spring for Dynamic Island inner elements.
+pub const SPRING_ISLAND_CONTENT: SpringParams = SpringParams {
+    stiffness: 340.0,
+    damping: 34.0,
+    mass: 1.0,
+};
+
+/// Fast zero-overshoot Reduced Motion spring for accessibility mode.
+pub const SPRING_ISLAND_REDUCED: SpringParams = SpringParams {
+    stiffness: 600.0,
+    damping: 50.0,
+    mass: 1.0,
 };
 
 /// Clamps a normalized `0.0..=1.0` parameter safely, converting `NaN` to `0.0`
@@ -124,6 +167,32 @@ impl ZefluxPalette {
             cta_fill: rgb(0xf7f5f2).into(),
             cta_text: rgb(0x0b0a09).into(),
             waveform_unplayed: rgb(0x2e2b27).into(),
+            waveform_played: rgb(0xf7f5f2).into(),
+            spark_violet: rgb(0x0447ff).into(),
+            spark_ember: rgb(0xff4704).into(),
+            spark_rose: rgb(0xff3d8b).into(),
+            semantic_sponsor: rgb(0x12a574).into(),
+            semantic_live: rgb(0xe53935).into(),
+        })
+    }
+
+    /// True Hardware Obsidian palette dedicated to the system-wide Dynamic Island:
+    /// fuses cleanly with the physical macOS notch bezel (`#000000`) while keeping Chalk
+    /// typography, hairline specular rims, and chromatic sparks strictly on acoustic visuals.
+    pub fn hardware_obsidian() -> Self {
+        *PALETTE_HARDWARE_OBSIDIAN.get_or_init(|| Self {
+            canvas: rgb(0x000000).into(),
+            panel: rgb(0x0f0e0d).into(),
+            plate: rgb(0x1b1917).into(),
+            border_hairline: rgb_alpha(0xfffcf8, 0.10),
+            border_strong: rgb_alpha(0xfffcf8, 0.18),
+            text_primary: rgb(0xf7f5f2).into(),
+            text_secondary: rgb(0xb8b2aa).into(),
+            text_muted: rgb(0x7a746c).into(),
+            text_tertiary: rgb(0x5a554e).into(),
+            cta_fill: rgb(0xf7f5f2).into(),
+            cta_text: rgb(0x000000).into(),
+            waveform_unplayed: rgb(0x2d2a26).into(),
             waveform_played: rgb(0xf7f5f2).into(),
             spark_violet: rgb(0x0447ff).into(),
             spark_ember: rgb(0xff4704).into(),

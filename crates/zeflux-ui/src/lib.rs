@@ -4,6 +4,7 @@ pub mod app_bar;
 pub mod capsule;
 pub mod command_palette;
 pub mod context_menu;
+pub mod dynamic_island;
 pub mod i18n;
 pub mod icons;
 pub mod image_cache;
@@ -22,14 +23,19 @@ pub mod update_modal;
 pub mod views;
 
 pub use actions::{register_keybindings, SEARCH_KEY_CONTEXT, SHELL_KEY_CONTEXT};
-pub use macos_window::{configure_floating_pip_window, configure_frameless_macos_window};
+pub use dynamic_island::{DynamicIslandWindow, IslandCommand};
+pub use macos_window::{
+    configure_dynamic_island_window, configure_floating_pip_window,
+    configure_frameless_macos_window, show_main_window,
+};
 pub use state::{ActiveRoute, InspectorTab, LibraryTab, SettingsTab, ZefluxAppShell, ZefluxServices};
 
 use crate::actions::{
     CycleRepeatMode, CycleVisualizer, DismissModal, FocusSearch, MorphPlaybackMode, NavLibrary,
     NavListen, NavStage, NavWatch, OpenSettings, QuitApp, SeekBackward, SeekForward,
-    ToggleAtmosphere, ToggleCommandPalette, ToggleFullscreen, ToggleInspector, ToggleMute,
-    TogglePip, TogglePlayPause, ToggleRail, ToggleShuffle, UndoSponsorSkip, VizAurora, VizLyrics,
+    ToggleAtmosphere, ToggleCommandPalette, ToggleDynamicIsland, ToggleFullscreen, ToggleInspector,
+    ToggleMute, TogglePip, TogglePlayPause, ToggleRail, ToggleShuffle, UndoSponsorSkip, VizAurora,
+    VizLyrics,
     VizOrb, VizPulse, VizSilk, VolumeDown, VolumeUp,
 };
 use gpui::{canvas, div, prelude::*, px, rgb, Context, Hsla, MouseButton, Render, Rgba, Window};
@@ -123,6 +129,9 @@ impl Render for ZefluxAppShell {
                 } else {
                     shell.open_command_palette(None, window, cx);
                 }
+            }))
+            .on_action(cx.listener(|shell, _: &ToggleDynamicIsland, _, cx| {
+                shell.toggle_dynamic_island(cx);
             }))
             .on_action(cx.listener(|shell, _: &OpenSettings, window, cx| {
                 if shell.settings_open {

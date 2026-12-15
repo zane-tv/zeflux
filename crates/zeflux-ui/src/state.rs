@@ -1,3 +1,7 @@
+use crate::dynamic_island::{
+    DynamicIslandWindow, IslandCommand, IslandHudIcon, IslandLiveActivity, QueuedLiveActivity,
+    ISLAND_CANVAS_H, ISLAND_CANVAS_W,
+};
 use crate::i18n::{strings, UiStrings};
 use crate::icons::IconKind;
 use crate::image_cache::{
@@ -8,9 +12,10 @@ use crate::macos_window;
 use crate::motion::{ease_out_cubic, SpringRgb, SpringValue, SPRING_INERTIA, SPRING_LIQUID};
 use crate::pip::PipWindow;
 use gpui::{
-    AppContext, Bounds, ClipboardItem, Context, EntityInputHandler, FocusHandle, KeyDownEvent,
-    Pixels, Point, RenderImage, ScrollHandle, UTF16Selection, Window, WindowBounds, WindowHandle,
-    WindowKind, WindowOptions, point, px, size,
+    AnyWindowHandle, AppContext, Bounds, ClipboardItem, Context, EntityInputHandler, FocusHandle,
+    KeyDownEvent, Pixels, Point, RenderImage, ScrollHandle, UTF16Selection, Window,
+    WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowHandle, WindowKind,
+    WindowOptions, point, px, size,
 };
 use parking_lot::RwLock;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -22,8 +27,9 @@ use tokio::runtime::Runtime;
 use zeflux_core::{
     sort_media_indices_by_search, AccountProfile, AmbientSettings, AppLanguage, AppSettings,
     Atmosphere, AudioMetrics, BrowserKind, ChannelSubscription, ChannelVideoSort, Chapter,
-    CommentSort, CustomEqPreset, DownloadKind, DownloadRecord, DownloadsSort, DspSettings,
-    EcoRenderPolicy, EqPreset, FeedSort, HistoryEntry, HistorySort, KeychainStore,
+    CommentSort, CustomEqPreset, DownloadKind, DownloadRecord, DownloadStatus, DownloadsSort,
+    DspSettings, DynamicIslandDisplayMode, DynamicIslandHoverMode, EcoRenderPolicy, EqPreset,
+    FeedSort, HistoryEntry, HistorySort, KeychainStore,
     LibrarySortPrefs, LocalLibrarySort, LyricLine, MediaItem, PagedComments, PlaybackMode,
     PlaybackOrderPrefs, Playlist, PlaylistListSort, PlaylistTrackSort, RepeatMode, SearchSort,
     SponsorCategory, SponsorSegment, StreamFormat, SubscriptionSort, UpdateInstallMode,
@@ -468,8 +474,9 @@ pub struct SponsorToast {
     pub created_at: Instant,
 }
 
-/// Lightweight cross-window bridge shared between Main Window and Floating PiP Window.
-#[derive(Clone, Debug, Default)]
+/// Lightweight cross-window bridge shared between Main Window, Floating PiP Window,
+/// and the System-Wide Dynamic Island Overlay.
+#[derive(Clone, Debug)]
 pub struct SharedPlaybackState {
     pub current_item: Option<MediaItem>,
     pub atmosphere_t: f32,
@@ -485,9 +492,73 @@ pub struct SharedPlaybackState {
     pub request_next: bool,
     pub request_morph: bool,
     pub request_close_pip: bool,
+    // Dynamic Island Mini-Hub & Live Activity state
+    pub lyrics: Vec<LyricLine>,
+    pub lyrics_offset_sec: f64,
+    pub queue: Vec<MediaItem>,
+    pub queue_index: Option<usize>,
+    pub downloads: Vec<DownloadRecord>,
+    pub repeat_mode: RepeatMode,
+    pub shuffle_enabled: bool,
+    pub aura_rgb: [f32; 3],
+    pub vinyl_angle_rad: f32,
+    pub app_language: AppLanguage,
+    pub reduced_motion: bool,
+    pub video_fullscreen_active: bool,
+    pub island_enabled: bool,
+    pub island_display_mode: DynamicIslandDisplayMode,
+    pub island_hover_mode: DynamicIslandHoverMode,
+    pub island_live_activities: bool,
+    pub island_live_activity: Option<QueuedLiveActivity>,
+    pub island_activity_seq: u64,
+    pub island_fft_needed: bool,
+    pub request_toggle_island_expand: bool,
+    pub island_commands: VecDeque<IslandCommand>,
 }
 
-/// Shared application services passed into the UI shell and PiP windows.
+impl Default for SharedPlaybackState {
+    fn default() -> Self {
+        Self {
+            current_item: None,
+            atmosphere_t: 0.0,
+            playback_mode: PlaybackMode::default(),
+            visualizer_mode: VisualizerMode::default(),
+            marquee_enabled: true,
+            marquee_speed_px_sec: 36.0,
+            chapters: Vec::new(),
+            sponsors: Vec::new(),
+            peaks: Vec::new(),
+            request_focus_stage: false,
+            request_prev: false,
+            request_next: false,
+            request_morph: false,
+            request_close_pip: false,
+            lyrics: Vec::new(),
+            lyrics_offset_sec: 0.0,
+            queue: Vec::new(),
+            queue_index: None,
+            downloads: Vec::new(),
+            repeat_mode: RepeatMode::Off,
+            shuffle_enabled: false,
+            aura_rgb: [0.16, 0.28, 0.72],
+            vinyl_angle_rad: 0.0,
+            app_language: AppLanguage::En,
+            reduced_motion: false,
+            video_fullscreen_active: false,
+            island_enabled: true,
+            island_display_mode: DynamicIslandDisplayMode::Primary,
+            island_hover_mode: DynamicIslandHoverMode::Balanced,
+            island_live_activities: true,
+            island_live_activity: None,
+            island_activity_seq: 0,
+            island_fft_needed: false,
+            request_toggle_island_expand: false,
+            island_commands: VecDeque::new(),
+        }
+    }
+}
+
+/// Shared application services passed into the UI shell, PiP, and Dynamic Island windows.
 pub struct ZefluxServices {
     pub runtime: Arc<Runtime>,
     pub store: Arc<ZefluxStore>,
@@ -498,6 +569,7 @@ pub struct ZefluxServices {
     pub shader_engine: Arc<LazyShaderEngine>,
     pub thumbnails: Arc<ThumbnailCache>,
     pub shared_bridge: Arc<RwLock<SharedPlaybackState>>,
+    pub island_cmd_notify: Arc<tokio::sync::Notify>,
     pub app_start: Instant,
 }
 
@@ -523,6 +595,7 @@ impl ZefluxServices {
             shader_engine,
             thumbnails,
             shared_bridge: Arc::new(RwLock::new(SharedPlaybackState::default())),
+            island_cmd_notify: Arc::new(tokio::sync::Notify::new()),
             app_start,
         })
     }
@@ -776,6 +849,9 @@ pub struct ZefluxAppShell {
     pub playback_speed: f32,
     pub last_video_click: Option<(Instant, bool)>,
     pub pip_window: Option<WindowHandle<PipWindow>>,
+    pub dynamic_island_window: Option<WindowHandle<DynamicIslandWindow>>,
+    pub main_window_handle: Option<AnyWindowHandle>,
+    pub notified_completed_downloads: HashSet<String>,
     pub watch_scroll: ScrollHandle,
     pub listen_scroll: ScrollHandle,
     pub cmd_scroll: ScrollHandle,
@@ -1124,6 +1200,9 @@ impl ZefluxAppShell {
             playback_speed: 1.0,
             last_video_click: None,
             pip_window: None,
+            dynamic_island_window: None,
+            main_window_handle: Some(window.window_handle()),
+            notified_completed_downloads: HashSet::new(),
             watch_scroll: ScrollHandle::new(),
             listen_scroll: ScrollHandle::new(),
             cmd_scroll: ScrollHandle::new(),
@@ -1177,6 +1256,51 @@ impl ZefluxAppShell {
 
         // Immediately park FFT worker & hidden video gate on Watch Home startup (0% idle FFT CPU, #398, #404)
         shell.sync_media_resource_gates();
+
+        // Pre-seed already-completed downloads so old history does not fire a startup Dynamic Island peek.
+        for rec in &shell.downloads {
+            if rec.status == DownloadStatus::Completed {
+                shell.notified_completed_downloads.insert(rec.id.clone());
+            }
+        }
+        shell.sync_shared_bridge();
+
+        // Zero-CPU event-driven Dynamic Island command bridge: wakes ZefluxAppShell instantly (<1ms)
+        // when the user interacts with the notch Mini-Hub even while the main window is paused/hidden.
+        {
+            let notify = Arc::clone(&shell.services.island_cmd_notify);
+            cx.spawn(async move |this, cx| {
+                loop {
+                    notify.notified().await;
+                    let alive = this
+                        .update(cx, |shell, cx| {
+                            shell.process_island_commands(cx);
+                            shell.ensure_tick_loop(cx);
+                            cx.notify();
+                        })
+                        .is_ok();
+                    if !alive {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+
+        // Launch the system-wide Dynamic Island overlay shortly after first frame so startup latency stays crisp.
+        if shell.settings.dynamic_island_enabled {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(90))
+                    .await;
+                let _ = this.update(cx, |shell, cx| {
+                    if shell.settings.dynamic_island_enabled {
+                        shell.open_dynamic_island_window(cx);
+                    }
+                });
+            })
+            .detach();
+        }
 
         // Zero-CPU event-driven listener with 16ms frame coalescing: absorbs bursts of 20+
         // thumbnails decoding together into 1–2 GPUI repaints instead of 20 full layout passes (#159, #348).
@@ -2000,8 +2124,10 @@ impl ZefluxAppShell {
             && self.visualizer_mode != VisualizerMode::Lyrics;
         let pip_audio_viz =
             self.pip_window.is_some() && self.playback_mode == PlaybackMode::AudioStudio;
-        let fft_needed =
-            (audio_live && (on_stage_audio_viz || pip_audio_viz)) || self.snapshot.mic_active;
+        let island_audio_viz = self.dynamic_island_window.is_some()
+            && self.services.shared_bridge.read().island_fft_needed;
+        let fft_needed = (audio_live && (on_stage_audio_viz || pip_audio_viz || island_audio_viz))
+            || self.snapshot.mic_active;
         if self.services.media.is_fft_active() != fft_needed {
             self.services.media.set_fft_active(fft_needed);
         }
@@ -2821,6 +2947,7 @@ impl ZefluxAppShell {
         self.services.auth.set_incognito(self.settings.incognito_mode);
         self.incognito_mode = self.settings.incognito_mode;
         self.sync_atmosphere_target(cx);
+        self.sync_dynamic_island_window(cx);
         self.sync_shared_bridge();
         cx.notify();
     }
@@ -4171,6 +4298,11 @@ impl ZefluxAppShell {
         let _ = self.services.store.record_history(&item, 0.0);
         self.history = self.services.store.list_history(50).unwrap_or_default();
         self.record_autoplay_played(&item);
+        self.push_island_activity(IslandLiveActivity::TrackChanged {
+            title: item.title.clone(),
+            artist: item.channel.clone(),
+            thumbnail_url: item.thumbnail_url.clone(),
+        });
         if self.inspector_open && self.inspector_tab == InspectorTab::Info {
             self.ensure_video_info_loaded(cx);
         }
@@ -6051,6 +6183,19 @@ impl ZefluxAppShell {
             self.stage_cinema_auto = true;
         }
         self.sync_atmosphere_target(cx);
+        self.push_island_activity(IslandLiveActivity::ControlHud {
+            icon: match mode {
+                PlaybackMode::CinemaVideo => IslandHudIcon::ModeVideo,
+                PlaybackMode::AudioStudio => IslandHudIcon::ModeAudio,
+            },
+            label: match mode {
+                PlaybackMode::CinemaVideo => "Cinema Video".to_string(),
+                PlaybackMode::AudioStudio => "Audio Studio".to_string(),
+            },
+            value_01: None,
+            value_text: "M".to_string(),
+            muted: false,
+        });
         self.sync_shared_bridge();
         self.ensure_tick_loop(cx);
         cx.notify();
@@ -6483,6 +6628,23 @@ impl ZefluxAppShell {
         self.services.media.set_volume(clamped);
         self.snapshot = self.services.media.snapshot();
         self.save_preferences();
+        let pct = (clamped * 100.0).round() as u32;
+        let muted = clamped <= 0.01;
+        self.push_island_activity(IslandLiveActivity::ControlHud {
+            icon: if muted {
+                IslandHudIcon::Muted
+            } else {
+                IslandHudIcon::Volume
+            },
+            label: if muted {
+                "Muted".to_string()
+            } else {
+                "Volume".to_string()
+            },
+            value_01: Some(clamped),
+            value_text: format!("{pct}%"),
+            muted,
+        });
         cx.notify();
     }
 
@@ -6599,6 +6761,13 @@ impl ZefluxAppShell {
         }
         self.preamp_display_spring.set_target(dsp.preamp_db);
         self.apply_dsp(dsp, cx);
+        self.push_island_activity(IslandLiveActivity::ControlHud {
+            icon: IslandHudIcon::EqPreset,
+            label: format!("EQ · {}", preset.label()),
+            value_01: None,
+            value_text: "DSP".to_string(),
+            muted: false,
+        });
         self.ensure_tick_loop(cx);
     }
 
@@ -6610,6 +6779,13 @@ impl ZefluxAppShell {
         }
         self.preamp_display_spring.set_target(dsp.preamp_db);
         self.apply_dsp(dsp, cx);
+        self.push_island_activity(IslandLiveActivity::ControlHud {
+            icon: IslandHudIcon::EqPreset,
+            label: format!("EQ · {}", preset.name),
+            value_01: None,
+            value_text: "DSP".to_string(),
+            muted: false,
+        });
         self.ensure_tick_loop(cx);
     }
 
@@ -6678,6 +6854,29 @@ impl ZefluxAppShell {
         self.services.media.set_ambient(ambient);
         self.snapshot = self.services.media.snapshot();
         self.save_preferences();
+        let detail = if ambient.is_active() {
+            let mut active = Vec::new();
+            if ambient.vinyl_level > 0.01 {
+                active.push("Vinyl");
+            }
+            if ambient.rain_level > 0.01 {
+                active.push("Rain");
+            }
+            if ambient.brown_noise_level > 0.01 {
+                active.push("Brown");
+            }
+            if active.is_empty() {
+                "Active".to_string()
+            } else {
+                active.join(" · ")
+            }
+        } else {
+            "Off".to_string()
+        };
+        self.push_island_activity(IslandLiveActivity::SleepOrAmbient {
+            label: "Ambient".to_string(),
+            detail,
+        });
         cx.notify();
     }
 
@@ -6685,6 +6884,13 @@ impl ZefluxAppShell {
         self.services.media.set_sleep_timer(mins);
         self.snapshot = self.services.media.snapshot();
         self.save_preferences();
+        self.push_island_activity(IslandLiveActivity::SleepOrAmbient {
+            label: "Sleep Timer".to_string(),
+            detail: match mins {
+                Some(m) => format!("{m}m"),
+                None => "Off".to_string(),
+            },
+        });
         cx.notify();
     }
 
@@ -6711,6 +6917,15 @@ impl ZefluxAppShell {
                 self.downloads = self.services.downloads.list_jobs();
                 self.download_menu_item = None;
                 self.set_notice(format!("Downloading {}", kind.label()), cx);
+                if let Some(latest) = self.downloads.first() {
+                    self.push_island_activity(IslandLiveActivity::DownloadUpdate {
+                        download_id: latest.id.clone(),
+                        title: item.title.clone(),
+                        progress_01: 0.02,
+                        completed: false,
+                    });
+                }
+                self.sync_shared_bridge();
             }
             Err(err) => {
                 self.set_notice(format!("Download error: {err}"), cx);
@@ -7655,6 +7870,290 @@ impl ZefluxAppShell {
             .unwrap_or_default();
         b.sponsors = self.sponsors.to_vec();
         b.peaks = self.effective_peaks().to_vec();
+        b.lyrics = self.lyrics.clone();
+        b.lyrics_offset_sec = self.lyrics_offset_sec;
+        b.queue = self.queue.clone();
+        b.queue_index = self.queue_index;
+        b.downloads = self.downloads.clone();
+        b.repeat_mode = self.repeat_mode;
+        b.shuffle_enabled = self.shuffle_enabled;
+        b.aura_rgb = self.active_lighting_aura_rgb();
+        b.vinyl_angle_rad = self.vinyl_angle_rad;
+        b.app_language = self.settings.language;
+        b.reduced_motion = self.is_reduced_motion();
+        b.video_fullscreen_active = self.is_video_fullscreen_active();
+        b.island_enabled = self.settings.dynamic_island_enabled;
+        b.island_display_mode = self.settings.dynamic_island_display;
+        b.island_hover_mode = self.settings.dynamic_island_hover_mode;
+        b.island_live_activities = self.settings.dynamic_island_live_activities;
+    }
+
+    // -------------------------------------------------------------------------
+    // System-Wide Dynamic Island Overlay Lifecycle & Command Dispatch
+    // -------------------------------------------------------------------------
+
+    pub fn push_island_activity(&self, activity: IslandLiveActivity) {
+        if !self.settings.dynamic_island_enabled || !self.settings.dynamic_island_live_activities {
+            return;
+        }
+        let mut b = self.services.shared_bridge.write();
+        b.island_activity_seq = b.island_activity_seq.wrapping_add(1).max(1);
+        b.island_live_activity = Some(QueuedLiveActivity {
+            seq: b.island_activity_seq,
+            activity,
+            created_at: Instant::now(),
+        });
+    }
+
+    pub fn open_dynamic_island_window(&mut self, cx: &mut Context<Self>) {
+        if self.dynamic_island_window.is_some() {
+            return;
+        }
+        self.sync_shared_bridge();
+        let services = Arc::clone(&self.services);
+
+        // Compute top-center bounds for Windows/Linux fallback; on macOS, `position_dynamic_island_window`
+        // aligns the NSWindow flush with the physical notch / menu bar edge of the target NSScreen.
+        let top_bounds = if let Some(disp) = cx.primary_display() {
+            let db = disp.bounds();
+            let x = (f32::from(db.size.width) - ISLAND_CANVAS_W) * 0.5;
+            Bounds::new(
+                point(px(x.max(0.0)), px(0.0)),
+                size(px(ISLAND_CANVAS_W), px(ISLAND_CANVAS_H)),
+            )
+        } else {
+            Bounds::new(
+                point(px(450.0), px(0.0)),
+                size(px(ISLAND_CANVAS_W), px(ISLAND_CANVAS_H)),
+            )
+        };
+
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(top_bounds)),
+            titlebar: None,
+            focus: false,
+            show: true,
+            kind: WindowKind::PopUp,
+            is_movable: false,
+            is_resizable: false,
+            is_minimizable: false,
+            window_background: WindowBackgroundAppearance::Transparent,
+            window_decorations: Some(WindowDecorations::Client),
+            ..Default::default()
+        };
+
+        if let Ok(handle) = cx.open_window(options, |window, cx| {
+            cx.new(|cx| DynamicIslandWindow::new(services, window, cx))
+        }) {
+            self.dynamic_island_window = Some(handle);
+            self.sync_media_resource_gates();
+        }
+        cx.notify();
+    }
+
+    pub fn close_dynamic_island_window(&mut self, cx: &mut Context<Self>) {
+        if let Some(handle) = self.dynamic_island_window.take() {
+            let _ = handle.update(cx, |_, window, _| {
+                window.remove_window();
+            });
+            self.services.shared_bridge.write().island_fft_needed = false;
+            self.sync_media_resource_gates();
+        }
+        cx.notify();
+    }
+
+    pub fn sync_dynamic_island_window(&mut self, cx: &mut Context<Self>) {
+        if self.settings.dynamic_island_enabled {
+            if self.dynamic_island_window.is_none() {
+                self.open_dynamic_island_window(cx);
+            }
+        } else if self.dynamic_island_window.is_some() {
+            self.close_dynamic_island_window(cx);
+        }
+    }
+
+    pub fn toggle_dynamic_island(&mut self, cx: &mut Context<Self>) {
+        self.settings.dynamic_island_enabled = !self.settings.dynamic_island_enabled;
+        self.save_app_settings(cx);
+    }
+
+    pub fn restore_main_window(&self, cx: &mut Context<Self>) {
+        let Some(win_handle) = self.main_window_handle else {
+            return;
+        };
+        // Spawn onto the next executor tick so `ZefluxAppShell` is not borrowed AND works
+        // even when the main window is hidden via `orderOut(None)` (CVDisplayLink paused).
+        cx.spawn(async move |_, cx| {
+            let _ = cx.update(|cx| {
+                cx.activate(true);
+                let _ = win_handle.update(cx, |_, window, _| {
+                    macos_window::show_main_window(window);
+                });
+            });
+        })
+        .detach();
+    }
+
+    pub fn handle_main_window_close_button(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings.dynamic_island_enabled && self.settings.dynamic_island_close_to_background {
+            macos_window::hide_main_window(window);
+        } else {
+            self.close_dynamic_island_window(cx);
+            window.remove_window();
+            cx.quit();
+        }
+    }
+
+    pub fn open_dropped_local_paths(
+        &mut self,
+        paths: Vec<PathBuf>,
+        enqueue_only: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if paths.is_empty() {
+            return;
+        }
+        let yt = self.services.yt.clone();
+        let rt = Arc::clone(&self.services.runtime);
+        cx.spawn(async move |this, cx| {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            rt.spawn(async move {
+                let mut probed = Vec::new();
+                for p in paths {
+                    if p.is_dir() {
+                        if let Ok(dir_items) = yt.scan_local_directory(&p, true).await {
+                            probed.extend(dir_items);
+                        }
+                    } else if let Ok(item) = yt.scan_local_file(&p).await {
+                        probed.push(item);
+                    }
+                }
+                let _ = tx.send(probed);
+            });
+            if let Ok(items) = rx.await {
+                if items.is_empty() {
+                    return;
+                }
+                let _ = this.update(cx, |shell, cx| {
+                    for item in &items {
+                        if !shell.local_items.iter().any(|l| l.id == item.id) {
+                            shell.local_items.push(item.clone());
+                        }
+                    }
+                    if enqueue_only {
+                        for item in items {
+                            shell.enqueue_item(item, cx);
+                        }
+                    } else if let Some(first) = items.first().cloned() {
+                        let default_mode = if first.video_stream.is_some() {
+                            PlaybackMode::CinemaVideo
+                        } else {
+                            PlaybackMode::AudioStudio
+                        };
+                        let mode = shell.mode_for_track_switch(default_mode);
+                        for extra in items.into_iter().skip(1) {
+                            shell.enqueue_item(extra, cx);
+                        }
+                        shell.play_item(first, mode, true, cx);
+                    }
+                    shell.sync_shared_bridge();
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn open_dropped_youtube_url(
+        &mut self,
+        url: String,
+        enqueue_only: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !enqueue_only {
+            self.play_youtube_url(&url, PlaybackMode::AudioStudio, cx);
+            return;
+        }
+        if let Some(parsed) = parse_youtube_url(&url) {
+            if let Some(vid) = parsed.video_id {
+                let mut item = MediaItem::from_youtube(vid, "YouTube Track", "YouTube");
+                item.is_music = parsed.is_music;
+                self.enqueue_item(item, cx);
+                self.sync_shared_bridge();
+                return;
+            }
+        }
+        self.play_youtube_url(&url, PlaybackMode::AudioStudio, cx);
+    }
+
+    pub fn process_island_commands(&mut self, cx: &mut Context<Self>) -> bool {
+        let commands: Vec<IslandCommand> = {
+            let mut b = self.services.shared_bridge.write();
+            b.island_commands.drain(..).collect()
+        };
+        if commands.is_empty() {
+            return false;
+        }
+        for cmd in commands {
+            match cmd {
+                IslandCommand::TogglePlayPause => self.toggle_play_pause(cx),
+                IslandCommand::Prev => self.play_prev(cx),
+                IslandCommand::Next => self.play_next(cx),
+                IslandCommand::Seek(sec) => self.seek_to(sec, cx),
+                IslandCommand::SetVolume(vol) => self.set_volume(vol, cx),
+                IslandCommand::ToggleMute => self.toggle_mute_volume(cx),
+                IslandCommand::MorphPlaybackMode => self.morph_playback_mode(cx),
+                IslandCommand::TogglePip => self.toggle_pip_window(cx),
+                IslandCommand::FocusMainWindow { open_stage } => {
+                    if open_stage && self.current_item.is_some() {
+                        self.navigate(ActiveRoute::Stage, cx);
+                    }
+                    self.restore_main_window(cx);
+                }
+                IslandCommand::PlayQueueIndex(idx) => {
+                    if let Some(item) = self.queue.get(idx).cloned() {
+                        self.queue_index = Some(idx);
+                        let default_mode = if item.is_music {
+                            PlaybackMode::AudioStudio
+                        } else {
+                            PlaybackMode::CinemaVideo
+                        };
+                        let mode = self.mode_for_track_switch(default_mode);
+                        self.play_item(item, mode, true, cx);
+                    }
+                }
+                IslandCommand::ToggleShuffle => self.toggle_shuffle(cx),
+                IslandCommand::CycleRepeat => self.cycle_repeat_mode(cx),
+                IslandCommand::SetAmbient(amb) => self.apply_ambient(amb, cx),
+                IslandCommand::SetSleepTimer(mins) => self.set_sleep_timer(mins, cx),
+                IslandCommand::AdjustLyricsOffset(delta) => self.adjust_lyrics_offset(delta, cx),
+                IslandCommand::UndoSponsorSkip => self.undo_sponsor_skip(cx),
+                IslandCommand::CancelDownload(id) => self.cancel_download(&id, cx),
+                IslandCommand::PlayDownload(id) => {
+                    if let Some(rec) = self.downloads.iter().find(|d| d.id == id).cloned() {
+                        self.play_completed_download(&rec, cx);
+                    }
+                }
+                IslandCommand::RevealDownload(id) => {
+                    if let Some(path) = self
+                        .downloads
+                        .iter()
+                        .find(|d| d.id == id)
+                        .and_then(|d| d.output_path.as_ref())
+                    {
+                        self.reveal_download(path);
+                    }
+                }
+                IslandCommand::DropExternalPaths { paths, enqueue_only } => {
+                    self.open_dropped_local_paths(paths, enqueue_only, cx);
+                }
+                IslandCommand::DropUrl { url, enqueue_only } => {
+                    self.open_dropped_youtube_url(url, enqueue_only, cx);
+                }
+            }
+        }
+        self.sync_shared_bridge();
+        true
     }
 
     // -------------------------------------------------------------------------
@@ -8754,6 +9253,10 @@ impl ZefluxAppShell {
                     skipped_duration_sec: (seg.end_sec - seg.start_sec).max(0.0),
                     created_at: Instant::now(),
                 });
+                self.push_island_activity(IslandLiveActivity::SponsorSkipped {
+                    label: seg.category.label().to_string(),
+                    skipped_duration_sec: (seg.end_sec - seg.start_sec).max(0.0),
+                });
                 dirty = true;
             }
         }
@@ -8919,14 +9422,29 @@ impl ZefluxAppShell {
             }
         }
 
-        // 7. Refresh live downloads progress
+        // 7. Refresh live downloads progress & notify Dynamic Island on newly completed downloads
         let latest_downloads = self.services.downloads.list_jobs();
         if latest_downloads != self.downloads {
+            for rec in &latest_downloads {
+                if rec.status == DownloadStatus::Completed
+                    && self.notified_completed_downloads.insert(rec.id.clone())
+                {
+                    self.push_island_activity(IslandLiveActivity::DownloadUpdate {
+                        download_id: rec.id.clone(),
+                        title: rec.title.clone(),
+                        progress_01: 1.0,
+                        completed: true,
+                    });
+                }
+            }
             self.downloads = latest_downloads;
             dirty = true;
         }
 
-        // 8. Handle requests from Floating PiP window
+        // 8. Handle requests from Floating PiP & System-Wide Dynamic Island windows
+        if self.process_island_commands(cx) {
+            dirty = true;
+        }
         let (focus_stage, do_prev, do_next, do_morph, close_pip) = {
             let mut b = self.services.shared_bridge.write();
             let res = (
@@ -8939,10 +9457,21 @@ impl ZefluxAppShell {
             b.atmosphere_t = self.atmosphere_t;
             b.playback_mode = self.playback_mode;
             b.visualizer_mode = self.visualizer_mode;
+            b.vinyl_angle_rad = self.vinyl_angle_rad;
+            b.aura_rgb = self.active_lighting_aura_rgb();
+            b.video_fullscreen_active = self.is_video_fullscreen_active();
+            b.lyrics = self.lyrics.clone();
+            b.lyrics_offset_sec = self.lyrics_offset_sec;
+            b.queue = self.queue.clone();
+            b.queue_index = self.queue_index;
+            b.downloads = self.downloads.clone();
+            b.repeat_mode = self.repeat_mode;
+            b.shuffle_enabled = self.shuffle_enabled;
             res
         };
         if focus_stage {
             self.navigate(ActiveRoute::Stage, cx);
+            self.restore_main_window(cx);
             dirty = true;
         }
         if do_prev {

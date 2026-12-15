@@ -2128,8 +2128,578 @@ fn lerp_hsla(a: Hsla, b: Hsla, t: f32) -> Hsla {
 }
 
 /// Helper for building a GPUI `Point<Pixels>` from raw coordinates.
-#[allow(dead_code)]
 #[inline]
 fn px_point(x: f32, y: f32) -> Point<Pixels> {
     point(px(x), px(y))
+}
+
+// =============================================================================
+// System-Wide Dynamic Island Hardware-Obsidian Shell & Acoustic Visuals
+// =============================================================================
+
+/// Render parameters for the 120Hz morphing Dynamic Island shell silhouette.
+#[derive(Clone, Copy, Debug)]
+pub struct DynamicIslandShellStyle {
+    /// Logical width of the island core body (excluding concave ears).
+    pub width: f32,
+    /// Logical height of the island body.
+    pub height: f32,
+    /// Top inset inside the fixed transparent canvas (`0.0` when notch-attached, `~8.0` when detached pill).
+    pub top_offset: f32,
+    /// Concave top-ear radius (`8.0..=16.0` when notch-attached, `0.0` when detached pill).
+    pub ear_radius: f32,
+    /// Bottom corner radius (and top corner radius when detached).
+    pub corner_radius: f32,
+    /// `true` when fused to the physical macOS notch bezel; `false` for detached top-center floating pill.
+    pub notch_attached: bool,
+    /// Overall shell opacity (`0.0..=1.0`, animated smoothly for Hidden <-> Dormant/Compact).
+    pub opacity: f32,
+    /// Normalized expansion progress (`0.0` = Dormant/Compact, `1.0` = Expanded Mini-Hub).
+    pub expand_t: f32,
+    /// Normalized DropZone highlight intensity (`0.0..=1.0`).
+    pub drop_zone_t: f32,
+    /// Dominant album-art RGB (`0.0..=1.0`) for subtle ambient illumination.
+    pub aura_rgb: [f32; 3],
+    /// Live acoustic RMS (`0.0..=1.0`).
+    pub rms: f32,
+    /// Live beat pulse (`0.0..=1.0`).
+    pub beat_pulse: f32,
+    /// Periodic `0.0..1.0` phase for the traveling specular rim shimmer & DropZone pulse.
+    pub shimmer_t: f32,
+    /// Whether audio is currently playing.
+    pub is_playing: bool,
+}
+
+/// Build the closed filled GPUI `Path` for the Dynamic Island silhouette:
+/// - When `notch_attached == true`: seamless top edge at `oy` with Cubic Bézier concave
+///   inverted "ears" flaring outward by `ear_r` and rounded bottom corners `r`.
+/// - When `notch_attached == false`: symmetric floating rounded capsule (`r` on all 4 corners).
+pub fn build_dynamic_island_fill_path(
+    ox: f32,
+    oy: f32,
+    w: f32,
+    h: f32,
+    ear_r: f32,
+    corner_r: f32,
+    notch_attached: bool,
+) -> Option<Path<Pixels>> {
+    if !ox.is_finite() || !oy.is_finite() || !w.is_finite() || !h.is_finite() || w < 8.0 || h < 8.0
+    {
+        return None;
+    }
+    let x0 = ox;
+    let x1 = ox + w;
+    let y0 = oy;
+    let y1 = oy + h;
+    let r = clamp_finite(corner_r, 4.0, (w * 0.5).min(h * 0.5), 12.0);
+
+    let mut b = PathBuilder::fill();
+    if notch_attached {
+        let e = clamp_finite(ear_r, 0.0, (h - r).clamp(0.0, 20.0), 0.0);
+        // Cubic Bézier kappa approximation for quarter-circle smooth tangents
+        const K: f32 = 0.5522848;
+        let ec = e * (1.0 - K);
+        let rc = r * (1.0 - K);
+
+        // Start at outer top-left flare tip
+        b.move_to(px_point(x0 - e, y0));
+        if e > 0.5 {
+            // Left concave ear: horizontal tangent at top edge -> vertical tangent down side wall
+            b.cubic_bezier_to(
+                px_point(x0, y0 + e),
+                px_point(x0 - ec, y0),
+                px_point(x0, y0 + ec),
+            );
+        }
+        // Left side wall down to bottom-left corner
+        b.line_to(px_point(x0, y1 - r));
+        // Bottom-left convex corner
+        b.cubic_bezier_to(
+            px_point(x0 + r, y1),
+            px_point(x0, y1 - rc),
+            px_point(x0 + rc, y1),
+        );
+        // Bottom edge
+        b.line_to(px_point(x1 - r, y1));
+        // Bottom-right convex corner
+        b.cubic_bezier_to(
+            px_point(x1, y1 - r),
+            px_point(x1 - rc, y1),
+            px_point(x1, y1 - rc),
+        );
+        // Right side wall up to right ear
+        b.line_to(px_point(x1, y0 + e));
+        if e > 0.5 {
+            // Right concave ear: vertical tangent up wall -> horizontal tangent along top edge
+            b.cubic_bezier_to(
+                px_point(x1 + e, y0),
+                px_point(x1, y0 + ec),
+                px_point(x1 + ec, y0),
+            );
+        }
+        b.close();
+    } else {
+        const K: f32 = 0.5522848;
+        let rc = r * (1.0 - K);
+        b.move_to(px_point(x0 + r, y0));
+        b.line_to(px_point(x1 - r, y0));
+        b.cubic_bezier_to(
+            px_point(x1, y0 + r),
+            px_point(x1 - rc, y0),
+            px_point(x1, y0 + rc),
+        );
+        b.line_to(px_point(x1, y1 - r));
+        b.cubic_bezier_to(
+            px_point(x1 - r, y1),
+            px_point(x1, y1 - rc),
+            px_point(x1 - rc, y1),
+        );
+        b.line_to(px_point(x0 + r, y1));
+        b.cubic_bezier_to(
+            px_point(x0, y1 - r),
+            px_point(x0 + rc, y1),
+            px_point(x0, y1 - rc),
+        );
+        b.line_to(px_point(x0, y0 + r));
+        b.cubic_bezier_to(
+            px_point(x0 + r, y0),
+            px_point(x0, y0 + rc),
+            px_point(x0 + rc, y0),
+        );
+        b.close();
+    }
+    b.build().ok()
+}
+
+/// Build the open hairline stroke path hugging the visible perimeter of the Dynamic Island
+/// (omitting the top edge in `notch_attached` mode so the physical MacBook notch fuses cleanly).
+#[allow(clippy::too_many_arguments)]
+fn build_dynamic_island_rim_path(
+    ox: f32,
+    oy: f32,
+    w: f32,
+    h: f32,
+    ear_r: f32,
+    corner_r: f32,
+    notch_attached: bool,
+    stroke_w: f32,
+) -> Option<Path<Pixels>> {
+    if !ox.is_finite() || !oy.is_finite() || !w.is_finite() || !h.is_finite() || w < 8.0 || h < 8.0
+    {
+        return None;
+    }
+    let inset = stroke_w * 0.5;
+    let x0 = ox + inset;
+    let x1 = ox + w - inset;
+    let y0 = if notch_attached { oy } else { oy + inset };
+    let y1 = oy + h - inset;
+    let eff_w = (x1 - x0).max(4.0);
+    let eff_h = (y1 - y0).max(4.0);
+    let r = clamp_finite(corner_r - inset, 3.0, (eff_w * 0.5).min(eff_h * 0.5), 10.0);
+    const K: f32 = 0.5522848;
+    let rc = r * (1.0 - K);
+
+    let mut b = PathBuilder::stroke(px(stroke_w));
+    if notch_attached {
+        let e = clamp_finite(ear_r, 0.0, (eff_h - r).clamp(0.0, 20.0), 0.0);
+        let ec = e * (1.0 - K);
+        // Trace strictly along the visible outer bevel: left ear -> left wall -> bottom -> right wall -> right ear
+        b.move_to(px_point(x0 - e, y0 + 0.5));
+        if e > 0.5 {
+            b.cubic_bezier_to(
+                px_point(x0, y0 + e),
+                px_point(x0 - ec, y0 + 0.5),
+                px_point(x0, y0 + ec),
+            );
+        }
+        b.line_to(px_point(x0, y1 - r));
+        b.cubic_bezier_to(
+            px_point(x0 + r, y1),
+            px_point(x0, y1 - rc),
+            px_point(x0 + rc, y1),
+        );
+        b.line_to(px_point(x1 - r, y1));
+        b.cubic_bezier_to(
+            px_point(x1, y1 - r),
+            px_point(x1 - rc, y1),
+            px_point(x1, y1 - rc),
+        );
+        b.line_to(px_point(x1, y0 + e));
+        if e > 0.5 {
+            b.cubic_bezier_to(
+                px_point(x1 + e, y0 + 0.5),
+                px_point(x1, y0 + ec),
+                px_point(x1 + ec, y0 + 0.5),
+            );
+        }
+    } else {
+        b.move_to(px_point(x0 + r, y0));
+        b.line_to(px_point(x1 - r, y0));
+        b.cubic_bezier_to(
+            px_point(x1, y0 + r),
+            px_point(x1 - rc, y0),
+            px_point(x1, y0 + rc),
+        );
+        b.line_to(px_point(x1, y1 - r));
+        b.cubic_bezier_to(
+            px_point(x1 - r, y1),
+            px_point(x1, y1 - rc),
+            px_point(x1 - rc, y1),
+        );
+        b.line_to(px_point(x0 + r, y1));
+        b.cubic_bezier_to(
+            px_point(x0, y1 - r),
+            px_point(x0 + rc, y1),
+            px_point(x0, y1 - rc),
+        );
+        b.line_to(px_point(x0, y0 + r));
+        b.cubic_bezier_to(
+            px_point(x0 + r, y0),
+            px_point(x0, y0 + rc),
+            px_point(x0 + rc, y0),
+        );
+        b.close();
+    }
+    b.build().ok()
+}
+
+/// Paint the complete Hardware-Obsidian Dynamic Island shell centered horizontally inside
+/// `canvas_bounds`, including soft ambient album-art underglow, concave Bezier notch ears
+/// (or detached floating pill), hairline specular bevel, traveling light sweep, and DropZone halo.
+pub fn paint_dynamic_island_shell(
+    window: &mut Window,
+    canvas_bounds: Bounds<Pixels>,
+    style: DynamicIslandShellStyle,
+) {
+    let Some((cx_origin, cy_origin, canvas_w, canvas_h)) = valid_bounds(canvas_bounds, 16.0, 16.0)
+    else {
+        return;
+    };
+    let opacity = clamp01(style.opacity);
+    if opacity <= 0.004 || style.width < 12.0 || style.height < 12.0 {
+        return;
+    }
+
+    let w = style.width.min(canvas_w - 4.0);
+    let h = style.height.min(canvas_h - 4.0);
+    let ox = cx_origin + (canvas_w - w) * 0.5;
+    let oy = cy_origin + if style.notch_attached { 0.0 } else { style.top_offset.max(0.0) };
+    let ear_r = if style.notch_attached {
+        style.ear_radius.max(0.0)
+    } else {
+        0.0
+    };
+    let corner_r = style.corner_radius.max(6.0);
+    let expand_t = clamp01(style.expand_t);
+    let drop_t = clamp01(style.drop_zone_t);
+    let rms = clamp01(style.rms);
+    let beat = clamp01(style.beat_pulse);
+    let live = if style.is_playing { 1.0_f32 } else { 0.24_f32 };
+    let shimmer = if style.shimmer_t.is_finite() {
+        style.shimmer_t.rem_euclid(1.0)
+    } else {
+        0.5
+    };
+
+    let base_aura = aura_rgb_to_hsla(style.aura_rgb);
+    let violet = rgb_hsla(0x0447ff);
+    let rose = rgb_hsla(0xff3d8b);
+    let ember = rgb_hsla(0xff4704);
+
+    // 1. Subtle chromatic acoustic / DropZone hairline glow (soft Gaussian drop-shadow is painted
+    //    natively by GPUI's hardware BoxShadow shader on the island core — zero stair-stepped rings!)
+    let aura_intensity = ((0.05 + 0.08 * expand_t) * live * (0.72 + rms * 0.40 + beat * 0.32)
+        + drop_t * 0.24)
+        * opacity;
+    if aura_intensity > 0.012 && (style.is_playing || drop_t > 0.05) {
+        let left_glow = lerp_hsla(base_aura, violet, (0.35 + drop_t * 0.45).clamp(0.0, 0.85));
+        let right_glow = lerp_hsla(base_aura, ember, (0.30 + beat * 0.32 + drop_t * 0.35).clamp(0.0, 0.85));
+        let expand_px = 2.0 + beat * 1.5 + drop_t * 2.5;
+        if let Some(glow_path) = build_dynamic_island_fill_path(
+            ox - expand_px,
+            oy,
+            w + expand_px * 2.0,
+            h + expand_px,
+            (ear_r + 1.0).min(20.0),
+            corner_r + expand_px * 0.5,
+            style.notch_attached,
+        ) {
+            let glow_grad = linear_gradient(
+                90.0,
+                linear_color_stop(with_alpha(left_glow, aura_intensity.min(0.22)), 0.0),
+                linear_color_stop(with_alpha(right_glow, aura_intensity.min(0.22)), 1.0),
+            );
+            window.paint_path(glow_path, glow_grad);
+        }
+    }
+
+    // 2. Primary True Hardware Obsidian Body (`#000000` notch-attached, `#080707` detached pill)
+    let body_hex = if style.notch_attached { 0x000000 } else { 0x080707 };
+    if let Some(body_path) = build_dynamic_island_fill_path(
+        ox,
+        oy,
+        w,
+        h,
+        ear_r,
+        corner_r,
+        style.notch_attached,
+    ) {
+        window.paint_path(body_path, with_alpha(rgb_hsla(body_hex), opacity));
+
+        // 3b. Whisper-subtle internal album-art wash when expanded (keeps `#000` seamless near top notch)
+        let wash_a = ((0.085 * expand_t * (0.65 + rms * 0.35)) + 0.09 * drop_t) * opacity;
+        if wash_a > 0.006 {
+            if let Some(wash_path) = build_dynamic_island_fill_path(
+                ox,
+                oy,
+                w,
+                h,
+                ear_r,
+                corner_r,
+                style.notch_attached,
+            ) {
+                let tint = if drop_t > 0.1 {
+                    lerp_hsla(violet, rose, 0.45)
+                } else {
+                    base_aura
+                };
+                let wash_grad = linear_gradient(
+                    180.0,
+                    linear_color_stop(with_alpha(tint, 0.0), 0.0),
+                    linear_color_stop(with_alpha(tint, wash_a.min(0.16)), 1.0),
+                );
+                window.paint_path(wash_path, wash_grad);
+            }
+        }
+    }
+
+    // 4. Razor-fine 1px Hardware Specular Rim + DropZone Chromatic Halo
+    let rim_alpha = (0.09 + 0.07 * expand_t + beat * 0.035 * live) * opacity;
+    if let Some(rim_path) = build_dynamic_island_rim_path(
+        ox,
+        oy,
+        w,
+        h,
+        ear_r,
+        corner_r,
+        style.notch_attached,
+        if drop_t > 0.05 { 1.4 } else { 1.0 },
+    ) {
+        if drop_t > 0.05 {
+            let sweep_angle = 65.0 + shimmer * 180.0;
+            let drop_rim = linear_gradient(
+                sweep_angle,
+                linear_color_stop(with_alpha(violet, (0.55 + 0.35 * drop_t) * opacity), 0.0),
+                linear_color_stop(with_alpha(ember, (0.55 + 0.35 * drop_t) * opacity), 1.0),
+            );
+            window.paint_path(rim_path, drop_rim);
+        } else {
+            let warm_spec = rgb_hsla(0xfffcf8);
+            let tint_spec = lerp_hsla(warm_spec, base_aura, 0.24 * expand_t);
+            let rim_grad = linear_gradient(
+                90.0,
+                linear_color_stop(with_alpha(warm_spec, rim_alpha), 0.0),
+                linear_color_stop(with_alpha(tint_spec, rim_alpha * 1.15), 1.0),
+            );
+            window.paint_path(rim_path, rim_grad);
+        }
+    }
+
+    // 5. Traveling Specular Catch-Light along the bottom edge during expansion / active playback
+    if (expand_t > 0.08 || style.is_playing) && w > 64.0 && drop_t < 0.2 {
+        let usable_span = (w - corner_r * 2.0).max(24.0);
+        let glint_w = (usable_span * 0.34).clamp(28.0, 120.0);
+        let glint_x = ox + corner_r + (usable_span - glint_w) * shimmer;
+        let glint_y = oy + h - 1.5;
+        let glint_a = ((0.14 + 0.14 * expand_t + 0.08 * beat) * live) * opacity;
+        if glint_a > 0.01 {
+            let half_w = glint_w * 0.5;
+            let glint_col = lerp_hsla(rgb_hsla(0xfffcf8), base_aura, 0.32);
+            let peak = with_alpha(glint_col, glint_a.min(0.36));
+            let clear = with_alpha(glint_col, 0.0);
+            let left_rect = Bounds::new(point(px(glint_x), px(glint_y)), size(px(half_w), px(1.2)));
+            let right_rect = Bounds::new(
+                point(px(glint_x + half_w), px(glint_y)),
+                size(px(half_w), px(1.2)),
+            );
+            let left_grad = linear_gradient(
+                90.0,
+                linear_color_stop(clear, 0.0),
+                linear_color_stop(peak, 1.0),
+            );
+            let right_grad = linear_gradient(
+                90.0,
+                linear_color_stop(peak, 0.0),
+                linear_color_stop(clear, 1.0),
+            );
+            window.paint_quad(fill(left_rect, left_grad));
+            window.paint_quad(fill(right_rect, right_grad));
+        }
+    }
+}
+
+/// Sleek 5-bar real-time FFT spectrum tailored for the Dynamic Island Compact right wing
+/// and Expanded Now Playing header. Syncs directly with DSP `AudioMetrics` and album dominant hue.
+pub fn paint_dynamic_island_spectrum(
+    window: &mut Window,
+    bounds: Bounds<Pixels>,
+    metrics: &AudioMetrics,
+    aura_rgb: [f32; 3],
+    phase_sec: f32,
+    is_playing: bool,
+) {
+    let Some((ox, oy, w, h)) = valid_bounds(bounds, 10.0, 6.0) else {
+        return;
+    };
+
+    let t = if phase_sec.is_finite() { phase_sec } else { 0.0 };
+    let beat = clamp01(metrics.beat_pulse);
+    let raw = if is_playing {
+        [
+            (clamp01(metrics.sub_bass) * 1.12 + 0.08 * (t * 5.1).sin().abs()).clamp(0.18, 1.0),
+            (clamp01(metrics.bass) * 1.18 + 0.10 * (t * 6.4 + 1.1).sin().abs()).clamp(0.24, 1.0),
+            (clamp01(metrics.vocal) * 1.24 + beat * 0.22 + 0.08 * (t * 7.2 + 2.0).sin().abs())
+                .clamp(0.28, 1.0),
+            (clamp01(metrics.mid) * 1.16 + 0.10 * (t * 6.0 + 3.1).sin().abs()).clamp(0.22, 1.0),
+            (clamp01(metrics.treble) * 1.18 + 0.08 * (t * 8.1 + 4.2).sin().abs()).clamp(0.16, 1.0),
+        ]
+    } else {
+        [0.18, 0.20, 0.22, 0.20, 0.18]
+    };
+
+    let count = raw.len();
+    let gap = (w * 0.10).clamp(1.6, 2.8);
+    let bar_w = ((w - gap * (count as f32 - 1.0)) / count as f32).clamp(1.8, 3.2);
+    let total_w = bar_w * count as f32 + gap * (count as f32 - 1.0);
+    let start_x = ox + (w - total_w) * 0.5;
+    let max_h = (h - 2.0).max(3.0);
+
+    let base_aura = aura_rgb_to_hsla(aura_rgb);
+    let violet = rgb_hsla(0x0447ff);
+    let rose = rgb_hsla(0xff3d8b);
+    let ember = rgb_hsla(0xff4704);
+    let idle_col = with_alpha(rgb_hsla(0xb8b2aa), 0.58);
+
+    for (i, &val) in raw.iter().enumerate() {
+        let bh = if is_playing {
+            (val * max_h).clamp(bar_w, max_h)
+        } else {
+            bar_w.min(max_h)
+        };
+        let bx = start_x + i as f32 * (bar_w + gap);
+        let by = oy + (h - bh) * 0.5;
+
+        let col = if !is_playing {
+            idle_col
+        } else {
+            let spark = match i {
+                0 | 1 => violet,
+                2 => rose,
+                _ => ember,
+            };
+            let energy_mix = ((val - 0.30) * 1.1 + beat * 0.28).clamp(0.15, 0.88);
+            with_alpha(lerp_hsla(base_aura, spark, energy_mix), 0.96)
+        };
+
+        let bar_rect = Bounds::new(point(px(bx), px(by)), size(px(bar_w), px(bh)));
+        window.paint_quad(fill(bar_rect, col).corner_radii(Corners::all(px(bar_w * 0.5))));
+    }
+}
+
+/// Crisp circular progress ring (`PathBuilder` arc) for Dynamic Island download progress
+/// badges and Live Activity completion pings.
+pub fn paint_download_ring(
+    window: &mut Window,
+    bounds: Bounds<Pixels>,
+    progress_01: f32,
+    completed: bool,
+    accent: Hsla,
+) {
+    let Some((ox, oy, w, h)) = valid_bounds(bounds, 8.0, 8.0) else {
+        return;
+    };
+    let side = w.min(h);
+    let cx = ox + w * 0.5;
+    let cy = oy + h * 0.5;
+    let stroke_w = (side * 0.13).clamp(1.6, 2.6);
+    let radius = (side * 0.5 - stroke_w).max(2.5);
+    let prog = if completed { 1.0 } else { clamp01(progress_01) };
+
+    // Subtle track circle
+    let track = circle_bounds(cx, cy, radius + stroke_w * 0.5);
+    window.paint_quad(quad(
+        track,
+        Corners::all(px(radius + stroke_w * 0.5)),
+        gpui::transparent_black(),
+        Edges::all(px(stroke_w)),
+        with_alpha(rgb_hsla(0xffffff), 0.16),
+        BorderStyle::Solid,
+    ));
+
+    // Active sweep arc from 12 o'clock clockwise
+    if prog > 0.01 {
+        let steps = ((prog * 32.0).ceil() as usize).clamp(4, 36);
+        let start_angle = -std::f32::consts::FRAC_PI_2;
+        let sweep = prog * std::f32::consts::TAU;
+        let mut b = PathBuilder::stroke(px(stroke_w));
+        for i in 0..=steps {
+            let a = start_angle + sweep * (i as f32 / steps as f32);
+            let pt = px_point(cx + radius * a.cos(), cy + radius * a.sin());
+            if i == 0 {
+                b.move_to(pt);
+            } else {
+                b.line_to(pt);
+            }
+        }
+        if let Ok(path) = b.build() {
+            let col = if completed {
+                rgb_hsla(0x12a574)
+            } else {
+                accent
+            };
+            window.paint_path(path, col);
+        }
+    }
+}
+
+/// Sleek horizontal pill gauge for Dynamic Island Control HUD Peeks (Volume / Mute / EQ).
+pub fn paint_island_hud_bar(
+    window: &mut Window,
+    bounds: Bounds<Pixels>,
+    progress_01: f32,
+    muted: bool,
+    aura_rgb: [f32; 3],
+) {
+    let Some((ox, oy, w, h)) = valid_bounds(bounds, 16.0, 4.0) else {
+        return;
+    };
+    let prog = clamp01(progress_01);
+    let r = (h * 0.5).max(2.0);
+
+    // Track
+    window.paint_quad(
+        fill(bounds, with_alpha(rgb_hsla(0xffffff), 0.14)).corner_radii(Corners::all(px(r))),
+    );
+
+    // Fill
+    let fill_w = (w * prog).clamp(0.0, w);
+    if fill_w > 1.5 {
+        let fill_rect = Bounds::new(point(px(ox), px(oy)), size(px(fill_w), px(h)));
+        let left_col = if muted {
+            rgb_hsla(0x7a746c)
+        } else {
+            rgb_hsla(0xf7f5f2)
+        };
+        let right_col = if muted {
+            rgb_hsla(0x5a554e)
+        } else {
+            lerp_hsla(rgb_hsla(0xf7f5f2), aura_rgb_to_hsla(aura_rgb), 0.35)
+        };
+        let grad = linear_gradient(
+            90.0,
+            linear_color_stop(left_col, 0.0),
+            linear_color_stop(right_col, 1.0),
+        );
+        window.paint_quad(fill(fill_rect, grad).corner_radii(Corners::all(px(r))));
+    }
 }

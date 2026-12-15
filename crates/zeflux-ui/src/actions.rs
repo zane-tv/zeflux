@@ -12,6 +12,7 @@ actions!(
         ToggleAtmosphere,
         ToggleInspector,
         TogglePip,
+        ToggleDynamicIsland,
         ToggleCommandPalette,
         OpenSettings,
         FocusSearch,
@@ -44,6 +45,7 @@ pub fn register_keybindings(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("cmd-q", QuitApp, None),
         KeyBinding::new("cmd-k", ToggleCommandPalette, None),
+        KeyBinding::new("cmd-shift-i", ToggleDynamicIsland, None),
         KeyBinding::new("cmd-,", OpenSettings, None),
         KeyBinding::new("escape", DismissModal, None),
         KeyBinding::new("/", FocusSearch, Some(SHELL_KEY_CONTEXT)),

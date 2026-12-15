@@ -1,19 +1,190 @@
 #[cfg(not(target_os = "macos"))]
 use gpui::Window;
 
+/// Measured display and physical notch geometry for positioning and shaping the Dynamic Island.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DisplayNotchGeometry {
+    pub screen_x: f64,
+    pub screen_y: f64,
+    pub screen_width: f64,
+    pub screen_height: f64,
+    /// `true` when the target display has a physical MacBook hardware notch.
+    pub has_notch: bool,
+    /// `true` when the island should fuse flush to the top screen edge (`y = 0`) with concave ears
+    /// (all macOS displays: physical notch or virtual notch centered in the Menu Bar).
+    pub attach_to_top_edge: bool,
+    /// Measured notch width in logical points (`~184..204pt` on notched MacBooks, `0.0` otherwise).
+    pub notch_width: f32,
+    /// Measured notch height in logical points (`~32..37pt` on notched MacBooks, `0.0` otherwise).
+    pub notch_height: f32,
+    /// Effective top menu bar height in logical points.
+    pub menu_bar_height: f32,
+    /// `true` when a macOS fullscreen Space is likely active on the target display.
+    pub fullscreen_space_likely: bool,
+}
+
+impl Default for DisplayNotchGeometry {
+    fn default() -> Self {
+        Self {
+            screen_x: 0.0,
+            screen_y: 0.0,
+            screen_width: 1440.0,
+            screen_height: 900.0,
+            has_notch: false,
+            attach_to_top_edge: cfg!(target_os = "macos"),
+            notch_width: 0.0,
+            notch_height: 0.0,
+            menu_bar_height: 24.0,
+            fullscreen_space_likely: false,
+        }
+    }
+}
+
+/// Global pointer state projected into the Dynamic Island window's top-left GPUI coordinates.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct IslandPointerState {
+    pub rel_x: f32,
+    pub rel_y: f32,
+    pub inside_window: bool,
+    pub mouse_buttons_down: bool,
+}
+
 #[cfg(target_os = "macos")]
 mod mac {
+    use super::{DisplayNotchGeometry, IslandPointerState};
     use gpui::Window;
     use objc2::rc::Retained;
-    use objc2::MainThreadMarker;
+    use objc2::runtime::{AnyClass, AnyObject, Imp, Sel};
+    use objc2::{ffi, msg_send, sel, MainThreadMarker};
     use objc2_app_kit::{
-        NSApplication, NSHapticFeedbackManager, NSHapticFeedbackPattern,
-        NSHapticFeedbackPerformanceTime, NSHapticFeedbackPerformer, NSView, NSWindow,
-        NSWindowButton, NSWindowCollectionBehavior,
+        NSApplication, NSColor, NSEvent, NSHapticFeedbackManager, NSHapticFeedbackPattern,
+        NSHapticFeedbackPerformanceTime, NSHapticFeedbackPerformer, NSMenu, NSScreen, NSView,
+        NSWindow, NSWindowButton, NSWindowCollectionBehavior, NSWindowStyleMask,
     };
+    use objc2_foundation::{NSPoint, NSRect, NSSize, NSString, NSUserDefaults};
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use std::ffi::{c_void, CStr};
+    use std::sync::atomic::{AtomicPtr, Ordering};
+    use std::sync::Once;
 
     const FLOATING_WINDOW_LEVEL: isize = 3; // NSFloatingWindowLevel
+    /// Sits cleanly above the macOS Menu Bar & physical notch (`NSStatusWindowLevel = 25`, +2),
+    /// while remaining beneath popup menus (101), alerts, and screen lock.
+    const DYNAMIC_ISLAND_WINDOW_LEVEL: isize = 27;
+
+    extern "C" {
+        static mut _dispatch_main_q: std::ffi::c_void;
+        fn dispatch_async_f(
+            queue: *mut std::ffi::c_void,
+            context: *mut std::ffi::c_void,
+            work: extern "C" fn(*mut std::ffi::c_void),
+        );
+    }
+
+    /// Run a closure on the macOS main GCD queue cleanly OUTSIDE GPUI's `AppCell` `RefCell`
+    /// borrow so AppKit `setStyleMask` / `setFrame_display` callbacks (`windowDidResize:` /
+    /// `windowDidMove:`) execute without `RefCell already borrowed` re-entrancy.
+    fn run_on_main_queue_async<F: FnOnce() + 'static>(f: F) {
+        extern "C" fn trampoline<F: FnOnce()>(ctx: *mut std::ffi::c_void) {
+            // SAFETY: `ctx` was produced by `Box::into_raw` below and runs once on the main thread.
+            let closure = unsafe { Box::from_raw(ctx.cast::<F>()) };
+            closure();
+        }
+        let boxed = Box::into_raw(Box::new(f)).cast::<std::ffi::c_void>();
+        // SAFETY: `_dispatch_main_q` is libSystem's static main dispatch queue on macOS.
+        unsafe {
+            dispatch_async_f(std::ptr::addr_of_mut!(_dispatch_main_q), boxed, trampoline::<F>);
+        }
+    }
+
+    struct SendableWindowPtr(usize);
+    unsafe impl Send for SendableWindowPtr {}
+
+    type WindowDidBecomeKeyFn = unsafe extern "C" fn(*mut AnyObject, Sel, *mut AnyObject);
+
+    static GPUI_DEADLOCK_GUARD_ONCE: Once = Once::new();
+    static ORIG_WINDOW_BECOME_KEY: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+    static ORIG_PANEL_BECOME_KEY: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+
+    /// Guard wrapper for `GPUIWindow` (`windowDidBecomeKey:`):
+    /// Works around upstream `gpui 0.2.2`'s `window_did_change_key_status` self-deadlock where
+    /// GPUI holds `window_state.lock()` across `msg_send![native_window, resignKeyWindow]` when
+    /// Cocoa sends a spurious `windowDidBecomeKey:` while `isKeyWindow == NO` (e.g. when a
+    /// `WindowKind::PopUp` panel like Dynamic Island is open or during Dock deminiaturization).
+    unsafe extern "C" fn guarded_window_did_become_key(
+        this: *mut AnyObject,
+        cmd: Sel,
+        notif: *mut AnyObject,
+    ) {
+        let is_key: bool = unsafe { msg_send![this, isKeyWindow] };
+        if !is_key {
+            // Execute GPUI's exact intended cleanup WITHOUT holding GPUI's `window_state` mutex!
+            let _: () = unsafe { msg_send![this, resignKeyWindow] };
+            return;
+        }
+        let orig = ORIG_WINDOW_BECOME_KEY.load(Ordering::Acquire);
+        if !orig.is_null() {
+            let f: WindowDidBecomeKeyFn = unsafe { std::mem::transmute(orig) };
+            unsafe { f(this, cmd, notif) };
+        }
+    }
+
+    /// Guard wrapper for `GPUIPanel` (`windowDidBecomeKey:`).
+    unsafe extern "C" fn guarded_panel_did_become_key(
+        this: *mut AnyObject,
+        cmd: Sel,
+        notif: *mut AnyObject,
+    ) {
+        let is_key: bool = unsafe { msg_send![this, isKeyWindow] };
+        if !is_key {
+            let _: () = unsafe { msg_send![this, resignKeyWindow] };
+            return;
+        }
+        let orig = ORIG_PANEL_BECOME_KEY.load(Ordering::Acquire);
+        if !orig.is_null() {
+            let f: WindowDidBecomeKeyFn = unsafe { std::mem::transmute(orig) };
+            unsafe { f(this, cmd, notif) };
+        }
+    }
+
+    fn patch_become_key_on_class(
+        class_name: &CStr,
+        orig_slot: &AtomicPtr<c_void>,
+        replacement: WindowDidBecomeKeyFn,
+    ) {
+        let Some(cls) = AnyClass::get(class_name) else {
+            return;
+        };
+        let selector = sel!(windowDidBecomeKey:);
+        // SAFETY: Called once on the macOS main thread after GPUI has registered `GPUIWindow`/`GPUIPanel`.
+        unsafe {
+            let method = ffi::class_getInstanceMethod(cls, selector);
+            if method.is_null() {
+                return;
+            }
+            if let Some(prev_imp) = ffi::method_getImplementation(method) {
+                orig_slot.store(prev_imp as *mut c_void, Ordering::Release);
+                let new_imp: Imp = std::mem::transmute::<WindowDidBecomeKeyFn, Imp>(replacement);
+                let _ = ffi::method_setImplementation(method, new_imp);
+            }
+        }
+    }
+
+    /// Idempotently install the `windowDidBecomeKey:` deadlock guard on GPUI's macOS window classes.
+    fn install_gpui_key_status_deadlock_guard() {
+        GPUI_DEADLOCK_GUARD_ONCE.call_once(|| {
+            patch_become_key_on_class(
+                c"GPUIWindow",
+                &ORIG_WINDOW_BECOME_KEY,
+                guarded_window_did_become_key,
+            );
+            patch_become_key_on_class(
+                c"GPUIPanel",
+                &ORIG_PANEL_BECOME_KEY,
+                guarded_panel_did_become_key,
+            );
+        });
+    }
 
     fn ns_window_from_gpui(window: &Window) -> Option<Retained<NSWindow>> {
         let handle = HasWindowHandle::window_handle(window).ok()?;
@@ -32,10 +203,108 @@ mod mac {
         }
     }
 
+    fn point_in_rect(pt: NSPoint, rect: NSRect) -> bool {
+        pt.x >= rect.origin.x
+            && pt.x <= rect.origin.x + rect.size.width
+            && pt.y >= rect.origin.y
+            && pt.y <= rect.origin.y + rect.size.height
+    }
+
+    fn geometry_from_screen(screen: &NSScreen, mtm: MainThreadMarker) -> DisplayNotchGeometry {
+        let frame = screen.frame();
+        let visible = screen.visibleFrame();
+        let insets = screen.safeAreaInsets();
+        let aux_left = screen.auxiliaryTopLeftArea();
+        let aux_right = screen.auxiliaryTopRightArea();
+
+        let has_notch = insets.top > 0.5
+            && aux_left.size.width > 1.0
+            && aux_right.size.width > 1.0
+            && frame.size.width > aux_left.size.width + aux_right.size.width;
+
+        let notch_width = if has_notch {
+            (frame.size.width - aux_left.size.width - aux_right.size.width).clamp(140.0, 260.0)
+                as f32
+        } else {
+            0.0
+        };
+        let notch_height = if has_notch {
+            (insets.top as f32).clamp(26.0, 44.0)
+        } else {
+            0.0
+        };
+
+        let frame_top = frame.origin.y + frame.size.height;
+        let visible_top = visible.origin.y + visible.size.height;
+        let top_bar_gap = (frame_top - visible_top).max(0.0) as f32;
+        let menu_bar_height = if has_notch {
+            notch_height.max(top_bar_gap)
+        } else {
+            top_bar_gap
+        };
+
+        // Detect fullscreen Spaces reliably without false positives when users enable
+        // macOS "Automatically hide and show the menu bar on Desktop".
+        let auto_hide_pref = NSUserDefaults::standardUserDefaults()
+            .boolForKey(&NSString::from_str("_HIHideMenuBar"));
+        let menu_bar_visible = NSMenu::menuBarVisible(mtm);
+        let fullscreen_space_likely = if auto_hide_pref {
+            false
+        } else {
+            !menu_bar_visible && top_bar_gap < 2.0
+        };
+
+        DisplayNotchGeometry {
+            screen_x: frame.origin.x,
+            screen_y: frame.origin.y,
+            screen_width: frame.size.width,
+            screen_height: frame.size.height,
+            has_notch,
+            attach_to_top_edge: true,
+            notch_width,
+            notch_height,
+            menu_bar_height,
+            fullscreen_space_likely,
+        }
+    }
+
+    /// Detect the target screen and physical notch dimensions on macOS.
+    ///
+    /// - When `follow_cursor == true`, picks the `NSScreen` containing `NSEvent::mouseLocation()`.
+    /// - Otherwise picks the primary display (`screens[0]` — macOS screen with origin `(0, 0)`,
+    ///   which holds the primary Menu Bar / built-in notch display).
+    pub fn detect_display_notch_geometry(follow_cursor: bool) -> DisplayNotchGeometry {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return DisplayNotchGeometry::default();
+        };
+        let screens = NSScreen::screens(mtm);
+        let count = screens.count();
+        if count == 0 {
+            return NSScreen::mainScreen(mtm)
+                .map(|s| geometry_from_screen(&s, mtm))
+                .unwrap_or_default();
+        }
+
+        if follow_cursor {
+            let cursor = NSEvent::mouseLocation();
+            for i in 0..count {
+                let s = screens.objectAtIndex(i);
+                if point_in_rect(cursor, s.frame()) {
+                    return geometry_from_screen(&s, mtm);
+                }
+            }
+        }
+
+        // Index 0 in `NSScreen::screens` is always the primary display (with origin `(0, 0)`).
+        let primary = screens.objectAtIndex(0);
+        geometry_from_screen(&primary, mtm)
+    }
+
     /// Hide macOS default traffic light buttons so Zeflux can render its custom
     /// Monochrome-Until-Hover window controls while preserving native shadow,
     /// rounded corners, resize handles, and macOS Fullscreen Space behavior.
     pub fn configure_frameless_macos_window(window: &Window) {
+        install_gpui_key_status_deadlock_guard();
         let Some(ns_window) = ns_window_from_gpui(window) else {
             return;
         };
@@ -59,10 +328,163 @@ mod mac {
         let Some(ns_window) = ns_window_from_gpui(window) else {
             return;
         };
+        ns_window.setHidesOnDeactivate(false);
+        ns_window.setCanHide(false);
         ns_window.setLevel(FLOATING_WINDOW_LEVEL);
         let behavior = NSWindowCollectionBehavior::CanJoinAllSpaces
             | NSWindowCollectionBehavior::FullScreenAuxiliary;
         ns_window.setCollectionBehavior(behavior);
+    }
+
+    /// Configure the system-wide Dynamic Island GPUI window as a true borderless, transparent,
+    /// shadow-free, always-on-top non-activating panel fused flush at `y = 0` over the macOS
+    /// Menu Bar / hardware notch across all Spaces and active apps.
+    pub fn configure_dynamic_island_window(window: &Window) {
+        install_gpui_key_status_deadlock_guard();
+        let Some(ns_window) = ns_window_from_gpui(window) else {
+            return;
+        };
+        let raw_ptr = SendableWindowPtr(Retained::into_raw(ns_window) as usize);
+        run_on_main_queue_async(move || {
+            // SAFETY: Reclaims the retained `NSWindow` pointer on the macOS main thread.
+            let Some(ns_window) = (unsafe { Retained::from_raw(raw_ptr.0 as *mut NSWindow) }) else {
+                return;
+            };
+            // Strip `Titled` so AppKit's `constrainFrameRect` NEVER pushes the panel down below
+            // the Menu Bar (`Y = 30`) and never renders a titled-window frame around the canvas.
+            let mask = NSWindowStyleMask::Borderless
+                | NSWindowStyleMask::FullSizeContentView
+                | NSWindowStyleMask::NonactivatingPanel;
+            ns_window.setStyleMask(mask);
+            // Critical for `NSPanel`: AppKit defaults `hidesOnDeactivate = YES`, which would freeze
+            // GPUI's CVDisplayLink and hide the island whenever the user switches to another app!
+            ns_window.setHidesOnDeactivate(false);
+            ns_window.setCanHide(false);
+            ns_window.setOpaque(false);
+            let clear = NSColor::clearColor();
+            ns_window.setBackgroundColor(Some(&clear));
+            ns_window.setHasShadow(false);
+            ns_window.setMovableByWindowBackground(false);
+            ns_window.setLevel(DYNAMIC_ISLAND_WINDOW_LEVEL);
+            let behavior = NSWindowCollectionBehavior::CanJoinAllSpaces
+                | NSWindowCollectionBehavior::Stationary
+                | NSWindowCollectionBehavior::FullScreenAuxiliary
+                | NSWindowCollectionBehavior::IgnoresCycle;
+            ns_window.setCollectionBehavior(behavior);
+            // Start click-through so surrounding Menu Bar items remain 100% responsive until hovered.
+            ns_window.setIgnoresMouseEvents(true);
+            ns_window.orderFrontRegardless();
+        });
+    }
+
+    /// Anchor the fixed-size transparent Dynamic Island window horizontally centered and flush
+    /// with the top edge of `geom` (only updates `NSWindow::setFrame` when geometry actually changed).
+    pub fn position_dynamic_island_window(
+        window: &Window,
+        geom: DisplayNotchGeometry,
+        canvas_w: f64,
+        canvas_h: f64,
+    ) {
+        let Some(ns_window) = ns_window_from_gpui(window) else {
+            return;
+        };
+        let raw_ptr = SendableWindowPtr(Retained::into_raw(ns_window) as usize);
+        run_on_main_queue_async(move || {
+            // SAFETY: Reclaims the retained `NSWindow` pointer on the macOS main thread.
+            let Some(ns_window) = (unsafe { Retained::from_raw(raw_ptr.0 as *mut NSWindow) }) else {
+                return;
+            };
+            let target_x = (geom.screen_x + (geom.screen_width - canvas_w) * 0.5).round();
+            // In AppKit bottom-left coordinates, screen top is `screen_y + screen_height`.
+            let target_y = (geom.screen_y + geom.screen_height - canvas_h).round();
+            let cur = ns_window.frame();
+            if (cur.origin.x - target_x).abs() > 0.5
+                || (cur.origin.y - target_y).abs() > 0.5
+                || (cur.size.width - canvas_w).abs() > 0.5
+                || (cur.size.height - canvas_h).abs() > 0.5
+            {
+                let rect = NSRect::new(
+                    NSPoint::new(target_x, target_y),
+                    NSSize::new(canvas_w, canvas_h),
+                );
+                ns_window.setFrame_display(rect, true);
+                ns_window.orderFrontRegardless();
+            }
+        });
+    }
+
+    /// Dynamically toggle click-through on the Dynamic Island overlay window so transparent
+    /// margins never intercept clicks intended for the macOS Menu Bar or underlying windows.
+    pub fn set_window_ignores_mouse_events(window: &Window, ignore: bool) {
+        let Some(ns_window) = ns_window_from_gpui(window) else {
+            return;
+        };
+        ns_window.setIgnoresMouseEvents(ignore);
+    }
+
+    /// Sample global macOS cursor position and pressed button state projected into the
+    /// Dynamic Island window's GPUI top-left coordinate space (`(0, 0)` = top-left of canvas).
+    pub fn sample_island_pointer(window: &Window) -> Option<IslandPointerState> {
+        let ns_window = ns_window_from_gpui(window)?;
+        let win_frame = ns_window.frame();
+        if win_frame.size.width <= 1.0 || win_frame.size.height <= 1.0 {
+            return None;
+        }
+        let cursor = NSEvent::mouseLocation();
+        let rel_x = (cursor.x - win_frame.origin.x) as f32;
+        let rel_y = ((win_frame.origin.y + win_frame.size.height) - cursor.y) as f32;
+        let inside_window = rel_x >= 0.0
+            && rel_x <= win_frame.size.width as f32
+            && rel_y >= 0.0
+            && rel_y <= win_frame.size.height as f32;
+        let mouse_buttons_down = NSEvent::pressedMouseButtons() != 0;
+
+        Some(IslandPointerState {
+            rel_x,
+            rel_y,
+            inside_window,
+            mouse_buttons_down,
+        })
+    }
+
+    /// Hide the main Zeflux window cleanly into the background without quitting the app,
+    /// allowing music playback and the Dynamic Island to continue seamlessly.
+    pub fn hide_main_window(window: &Window) {
+        let Some(ns_window) = ns_window_from_gpui(window) else {
+            return;
+        };
+        let raw_ptr = SendableWindowPtr(Retained::into_raw(ns_window) as usize);
+        run_on_main_queue_async(move || {
+            // SAFETY: Reclaims the retained `NSWindow` pointer on the macOS main thread.
+            if let Some(ns_window) = unsafe { Retained::from_raw(raw_ptr.0 as *mut NSWindow) } {
+                ns_window.orderOut(None);
+            }
+        });
+    }
+
+    /// Restore and bring the main Zeflux window to front cleanly WITHOUT calling
+    /// `makeKeyAndOrderFront:` while inactive (which triggers an upstream GPUI 0.2.2
+    /// recursive `window_state.lock()` deadlock inside `window_did_change_key_status`).
+    pub fn show_main_window(window: &Window) {
+        install_gpui_key_status_deadlock_guard();
+        let Some(ns_window) = ns_window_from_gpui(window) else {
+            return;
+        };
+        let raw_ptr = SendableWindowPtr(Retained::into_raw(ns_window) as usize);
+        run_on_main_queue_async(move || {
+            // SAFETY: Reclaims the retained `NSWindow` pointer on the macOS main thread.
+            let Some(ns_window) = (unsafe { Retained::from_raw(raw_ptr.0 as *mut NSWindow) }) else {
+                return;
+            };
+            if let Some(mtm) = MainThreadMarker::new() {
+                let app = NSApplication::sharedApplication(mtm);
+                app.activate();
+            }
+            if ns_window.isMiniaturized() {
+                ns_window.deminiaturize(None);
+            }
+            ns_window.orderFrontRegardless();
+        });
     }
 
     /// Begin a native macOS window drag using the current `NSApplication` mouse event.
@@ -91,15 +513,52 @@ mod mac {
 
 #[cfg(target_os = "macos")]
 pub use mac::{
-    configure_floating_pip_window, configure_frameless_macos_window, perform_window_drag,
-    trigger_haptic_alignment,
+    configure_dynamic_island_window, configure_floating_pip_window,
+    configure_frameless_macos_window, detect_display_notch_geometry, hide_main_window,
+    perform_window_drag, position_dynamic_island_window, sample_island_pointer,
+    set_window_ignores_mouse_events, show_main_window, trigger_haptic_alignment,
 };
+
+#[cfg(not(target_os = "macos"))]
+pub fn detect_display_notch_geometry(_follow_cursor: bool) -> DisplayNotchGeometry {
+    DisplayNotchGeometry::default()
+}
 
 #[cfg(not(target_os = "macos"))]
 pub fn configure_frameless_macos_window(_window: &Window) {}
 
 #[cfg(not(target_os = "macos"))]
 pub fn configure_floating_pip_window(_window: &Window) {}
+
+#[cfg(not(target_os = "macos"))]
+pub fn configure_dynamic_island_window(_window: &Window) {}
+
+#[cfg(not(target_os = "macos"))]
+pub fn position_dynamic_island_window(
+    _window: &Window,
+    _geom: DisplayNotchGeometry,
+    _canvas_w: f64,
+    _canvas_h: f64,
+) {
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn set_window_ignores_mouse_events(_window: &Window, _ignore: bool) {}
+
+#[cfg(not(target_os = "macos"))]
+pub fn sample_island_pointer(_window: &Window) -> Option<IslandPointerState> {
+    None
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn hide_main_window(window: &Window) {
+    window.minimize_window();
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn show_main_window(window: &Window) {
+    window.activate_window();
+}
 
 #[cfg(not(target_os = "macos"))]
 pub fn perform_window_drag(window: &Window) {

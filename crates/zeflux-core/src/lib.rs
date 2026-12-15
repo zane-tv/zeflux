@@ -26,7 +26,8 @@ pub use model::{
     sort_media_indices_by_search, sort_playlist_indices, sort_subscription_indices,
     AmbientSettings, AppLanguage, AppSettings, Atmosphere, AudioMetrics, ChannelSubscription,
     ChannelVideoSort, Chapter, CommentSort, CustomEqPreset, DownloadKind, DownloadRecord,
-    DownloadStatus, DownloadsSort, DspSettings, EcoRenderPolicy, EqPreset, FeedSort, HistoryEntry,
+    DownloadStatus, DownloadsSort, DspSettings, DynamicIslandDisplayMode, DynamicIslandHoverMode,
+    EcoRenderPolicy, EqPreset, FeedSort, HistoryEntry,
     HistorySort, LibrarySortPrefs, LocalLibrarySort, LyricLine, MediaItem, MediaSource,
     PagedComments, PlaybackMode, PlaybackOrderPrefs, Playlist, PlaylistListSort, PlaylistTrackSort,
     RepeatMode, SearchSort, SponsorCategory, SponsorSegment, StreamFormat, SubscriptionSort,
@@ -41,8 +42,9 @@ pub use store::{
 };
 pub use theme::{
     cubic_bezier_optics, hsla_to_rgb_f32, hsla_to_rgba_f32, lerp_palette, lerp_palette_between,
-    resolve_palette, SpringParams, ZefluxPalette, OPTICS_ATMOSPHERE_MS, SPRING_MORPH,
-    SPRING_SNAPPY,
+    resolve_palette, SpringParams, ZefluxPalette, OPTICS_ATMOSPHERE_MS, SPRING_ISLAND_COLLAPSE,
+    SPRING_ISLAND_CONTENT, SPRING_ISLAND_ELASTIC, SPRING_ISLAND_PEEK, SPRING_ISLAND_REDUCED,
+    SPRING_ISLAND_TAB, SPRING_MORPH, SPRING_SNAPPY,
 };
 pub use tools::{
     bundled_bin_dirs, bundled_bin_dirs_for, is_managed_tool_available, managed_override_bin_dir,

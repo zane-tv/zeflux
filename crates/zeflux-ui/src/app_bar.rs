@@ -112,6 +112,9 @@ pub fn render_app_bar(
     let is_glass = active_atmo == Atmosphere::DarkGlass;
     let atmo_slot = shell.atmo_pill_spring.value.clamp(0.0, 2.0);
     let pip_open = shell.pip_window.is_some();
+    let island_open = shell.settings.dynamic_island_enabled && shell.dynamic_island_window.is_some();
+    let close_hides_to_bg =
+        shell.settings.dynamic_island_enabled && shell.settings.dynamic_island_close_to_background;
     let inspector_open = shell.inspector_open;
     let pal_copy = *palette;
 
@@ -170,6 +173,7 @@ pub fn render_app_bar(
                 .child(render_window_controls(
                     controls_hovered,
                     is_dark,
+                    close_hides_to_bg,
                     s,
                     palette,
                     cx,
@@ -672,7 +676,7 @@ pub fn render_app_bar(
                                 )),
                         ),
                 )
-                // Unified Companion Cluster (PiP P + Inspector I in one hairline pill)
+                // Unified Companion Cluster (Island ⌘⇧I + PiP P + Inspector I in one hairline pill)
                 .child(
                     div()
                         .h(px(28.0))
@@ -685,6 +689,43 @@ pub fn render_app_bar(
                         .flex_row()
                         .items_center()
                         .gap(px(2.0))
+                        .child(
+                            div()
+                                .id("appbar-island-btn")
+                                .h(px(22.0))
+                                .px(px(8.0))
+                                .rounded_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .bg(if island_open {
+                                    palette.cta_fill
+                                } else {
+                                    rgba(0x00000000).into()
+                                })
+                                .text_color(if island_open {
+                                    palette.cta_text
+                                } else {
+                                    palette.text_secondary
+                                })
+                                .hover(|st| {
+                                    if island_open {
+                                        st
+                                    } else {
+                                        st.bg(palette.plate)
+                                    }
+                                })
+                                .tooltip(move |_, cx| {
+                                    zeflux_tooltip(s.tt_dynamic_island, Some("⌘⇧I"), pal_copy, cx)
+                                })
+                                .on_click(cx.listener(|shell, _, _, cx| {
+                                    shell.toggle_dynamic_island(cx);
+                                }))
+                                .child(s.island_pill),
+                        )
                         .child(
                             div()
                                 .id("appbar-pip-btn")
@@ -764,6 +805,7 @@ pub fn render_app_bar(
 fn render_window_controls(
     hovered: bool,
     is_dark: bool,
+    close_hides_to_bg: bool,
     s: crate::i18n::UiStrings,
     palette: &ZefluxPalette,
     cx: &mut Context<ZefluxAppShell>,
@@ -818,11 +860,16 @@ fn render_window_controls(
                 .justify_center()
                 .cursor_pointer()
                 .window_control_area(WindowControlArea::Close)
-                .tooltip(move |_, cx| zeflux_tooltip(s.tt_close, Some("⌘Q"), pal, cx))
-                .on_click(|_, window, cx| {
-                    window.remove_window();
-                    cx.quit();
+                .tooltip(move |_, cx| {
+                    if close_hides_to_bg {
+                        zeflux_tooltip(s.tt_hide_to_island, None, pal, cx)
+                    } else {
+                        zeflux_tooltip(s.tt_close, Some("⌘Q"), pal, cx)
+                    }
                 })
+                .on_click(cx.listener(|shell, _, window, cx| {
+                    shell.handle_main_window_close_button(window, cx);
+                }))
                 .child(
                     div()
                         .w(px(11.0))

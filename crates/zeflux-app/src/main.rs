@@ -20,7 +20,8 @@ use zeflux_core::{
 use zeflux_gpu::{ShaderBenchResult, ShaderEngine};
 use zeflux_media::{benchmark_dsp_and_fft, DspFftBenchmark};
 use zeflux_ui::{
-    configure_frameless_macos_window, register_keybindings, ZefluxAppShell, ZefluxServices,
+    configure_frameless_macos_window, register_keybindings, IslandCommand, ZefluxAppShell,
+    ZefluxServices,
 };
 
 #[derive(Serialize)]
@@ -313,9 +314,21 @@ fn main() -> anyhow::Result<()> {
 
     let services = ZefluxServices::new(runtime, store, app_start);
     let services_for_quit = Arc::clone(&services);
+    let services_for_reopen = Arc::clone(&services);
     let services_for_drop = Arc::clone(&services);
 
-    Application::new().run(move |cx: &mut App| {
+    let app = Application::new();
+    // Clicking the macOS Dock icon while Zeflux is hidden to the Dynamic Island restores the main window cleanly.
+    app.on_reopen(move |_cx| {
+        services_for_reopen
+            .shared_bridge
+            .write()
+            .island_commands
+            .push_back(IslandCommand::FocusMainWindow { open_stage: false });
+        services_for_reopen.island_cmd_notify.notify_one();
+    });
+
+    app.run(move |cx: &mut App| {
         register_keybindings(cx);
 
         // Graceful shutdown hook: kill/reap active ffmpeg & audio workers, drop GPU targets,

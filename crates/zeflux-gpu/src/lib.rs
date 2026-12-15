@@ -3,10 +3,12 @@ pub mod shader_engine;
 pub mod uniforms;
 
 pub use canvas::{
-    eq_curve_hit_test, paint_brand_mark, paint_cinematic_lighting, paint_eq_curve,
-    paint_eq_curve_pro, paint_glass_panel_rim, paint_island_aura_and_rim, paint_mini_bars,
-    paint_mini_orb, paint_mini_orb_with_phase, paint_pulse_visualizer, paint_shader_image,
-    paint_vinyl_halo, paint_waveform_scrubber, paint_waveform_scrubber_with_duration,
+    build_dynamic_island_fill_path, eq_curve_hit_test, paint_brand_mark, paint_cinematic_lighting,
+    paint_download_ring, paint_dynamic_island_shell, paint_dynamic_island_spectrum, paint_eq_curve,
+    paint_eq_curve_pro, paint_glass_panel_rim, paint_island_aura_and_rim, paint_island_hud_bar,
+    paint_mini_bars, paint_mini_orb, paint_mini_orb_with_phase, paint_pulse_visualizer,
+    paint_shader_image, paint_vinyl_halo, paint_waveform_scrubber,
+    paint_waveform_scrubber_with_duration, DynamicIslandShellStyle,
 };
 pub use shader_engine::{
     combined_wgsl_source, preferred_wgpu_backends, replace_render_image_slot,

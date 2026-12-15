@@ -1085,8 +1085,46 @@ impl Default for UserPreferences {
     }
 }
 
+/// Target display selection for the system-wide Dynamic Island overlay.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum DynamicIslandDisplayMode {
+    /// Anchor to the primary display (prefers the built-in MacBook notch display when primary).
+    #[default]
+    Primary,
+    /// Follow the display currently containing the pointer cursor.
+    FollowCursor,
+}
+
+/// Hover expansion trigger sensitivity for the Dynamic Island.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum DynamicIslandHoverMode {
+    /// Expand after a brief 120ms dwell.
+    Fast,
+    /// Expand after a balanced 200ms dwell to avoid accidental Menu Bar triggers.
+    #[default]
+    Balanced,
+    /// Expand after a calm 320ms dwell.
+    Relaxed,
+    /// Never auto-expand on hover; expand only on click, shortcut, or drag-over.
+    ClickOnly,
+}
+
+impl DynamicIslandHoverMode {
+    pub const ALL: [Self; 4] = [Self::Fast, Self::Balanced, Self::Relaxed, Self::ClickOnly];
+
+    /// Returns the hover dwell delay in milliseconds, or `None` for click-only mode.
+    pub fn dwell_ms(self) -> Option<u64> {
+        match self {
+            Self::Fast => Some(120),
+            Self::Balanced => Some(200),
+            Self::Relaxed => Some(320),
+            Self::ClickOnly => None,
+        }
+    }
+}
+
 /// Extended Wave 2 settings for the Floating Settings Modal (`⌘,`), Marquee,
-/// Smart Subscription Inbox, Downloads, and Two-Way Account Sync.
+/// Smart Subscription Inbox, Downloads, Two-Way Account Sync, and Dynamic Island.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AppSettings {
     #[serde(default)]
@@ -1125,6 +1163,16 @@ pub struct AppSettings {
     pub auto_check_updates: bool,
     #[serde(default)]
     pub skipped_update_version: Option<String>,
+    #[serde(default = "default_true")]
+    pub dynamic_island_enabled: bool,
+    #[serde(default)]
+    pub dynamic_island_display: DynamicIslandDisplayMode,
+    #[serde(default)]
+    pub dynamic_island_hover_mode: DynamicIslandHoverMode,
+    #[serde(default = "default_true")]
+    pub dynamic_island_live_activities: bool,
+    #[serde(default = "default_true")]
+    pub dynamic_island_close_to_background: bool,
 }
 
 fn default_marquee_speed() -> f32 {
@@ -1173,6 +1221,11 @@ impl Default for AppSettings {
             cinematic_lighting: true,
             auto_check_updates: true,
             skipped_update_version: None,
+            dynamic_island_enabled: true,
+            dynamic_island_display: DynamicIslandDisplayMode::Primary,
+            dynamic_island_hover_mode: DynamicIslandHoverMode::Balanced,
+            dynamic_island_live_activities: true,
+            dynamic_island_close_to_background: true,
         }
     }
 }
