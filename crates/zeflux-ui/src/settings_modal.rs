@@ -483,37 +483,64 @@ fn render_appearance_pane(
             ),
         ))
         .when(shell.settings.dynamic_island_enabled, |col| {
+            let displays = crate::macos_window::list_connected_displays();
+            let active_disp_mode = shell.settings.dynamic_island_display;
+            let active_disp_name = shell.settings.dynamic_island_display_name.clone();
             col.child(setting_row(
                 s.dynamic_island_display,
-                None,
+                Some(s.dynamic_island_display_hint),
                 palette,
                 div()
                     .flex()
                     .flex_row()
+                    .flex_wrap()
+                    .justify_end()
                     .gap(px(6.0))
                     .child(pill_choice(
                         "set-di-disp-primary",
                         s.dynamic_island_display_primary,
-                        shell.settings.dynamic_island_display == DynamicIslandDisplayMode::Primary,
+                        active_disp_mode == DynamicIslandDisplayMode::Primary,
                         palette,
                         cx.listener(|shell, _, _, cx| {
-                            shell.settings.dynamic_island_display =
-                                DynamicIslandDisplayMode::Primary;
-                            shell.save_app_settings(cx);
+                            shell.set_dynamic_island_display(
+                                DynamicIslandDisplayMode::Primary,
+                                None,
+                                cx,
+                            );
                         }),
                     ))
                     .child(pill_choice(
                         "set-di-disp-cursor",
                         s.dynamic_island_display_cursor,
-                        shell.settings.dynamic_island_display
-                            == DynamicIslandDisplayMode::FollowCursor,
+                        active_disp_mode == DynamicIslandDisplayMode::FollowCursor,
                         palette,
                         cx.listener(|shell, _, _, cx| {
-                            shell.settings.dynamic_island_display =
-                                DynamicIslandDisplayMode::FollowCursor;
-                            shell.save_app_settings(cx);
+                            shell.set_dynamic_island_display(
+                                DynamicIslandDisplayMode::FollowCursor,
+                                None,
+                                cx,
+                            );
                         }),
-                    )),
+                    ))
+                    .children(displays.into_iter().map(|disp| {
+                        let selected = active_disp_mode == DynamicIslandDisplayMode::Specific
+                            && active_disp_name.as_deref() == Some(disp.id_name.as_str());
+                        let id_name = disp.id_name.clone();
+                        let label = disp.display_label;
+                        pill_choice(
+                            SharedString::from(format!("set-di-disp-idx-{}", disp.index)),
+                            label,
+                            selected,
+                            palette,
+                            cx.listener(move |shell, _, _, cx| {
+                                shell.set_dynamic_island_display(
+                                    DynamicIslandDisplayMode::Specific,
+                                    Some(id_name.clone()),
+                                    cx,
+                                );
+                            }),
+                        )
+                    })),
             ))
             .child(setting_row(
                 s.dynamic_island_hover,

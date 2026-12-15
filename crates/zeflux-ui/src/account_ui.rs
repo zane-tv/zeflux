@@ -346,6 +346,56 @@ pub fn render_account_popover(
                         ),
                 )
                 .child(div().w_full().h(px(1.0)).bg(palette.border_hairline))
+                // 1-Click Refresh Active Session Cookies
+                .when(shell.active_account.is_some() && !shell.incognito_mode, |card| {
+                    let expired = shell.is_account_session_expired();
+                    let busy = shell.sign_in_busy;
+                    card.child(
+                        div()
+                            .id("pop-refresh-session")
+                            .h(px(34.0))
+                            .px(px(10.0))
+                            .rounded(px(10.0))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .cursor_pointer()
+                            .hover(|st| st.bg(palette.plate))
+                            .on_click(cx.listener(|shell, _, _, cx| {
+                                shell.account_popover_open = false;
+                                shell.refresh_active_account_session(cx);
+                            }))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(if expired {
+                                        FontWeight::MEDIUM
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(if expired {
+                                        palette.spark_ember
+                                    } else {
+                                        palette.text_primary
+                                    })
+                                    .child(if busy {
+                                        s.refreshing_session
+                                    } else {
+                                        s.refresh_session
+                                    }),
+                            )
+                            .when(expired, |row| {
+                                row.child(
+                                    div()
+                                        .w(px(6.0))
+                                        .h(px(6.0))
+                                        .rounded_full()
+                                        .bg(palette.spark_ember),
+                                )
+                            }),
+                    )
+                })
                 // Add Account / Sign In
                 .child(
                     div()

@@ -497,6 +497,9 @@ pub struct SharedPlaybackState {
     pub lyrics_offset_sec: f64,
     pub queue: Vec<MediaItem>,
     pub queue_index: Option<usize>,
+    pub autoplay_suggestions: Vec<MediaItem>,
+    pub autoplay_enabled: bool,
+    pub autoplay_loading: bool,
     pub downloads: Vec<DownloadRecord>,
     pub repeat_mode: RepeatMode,
     pub shuffle_enabled: bool,
@@ -507,6 +510,7 @@ pub struct SharedPlaybackState {
     pub video_fullscreen_active: bool,
     pub island_enabled: bool,
     pub island_display_mode: DynamicIslandDisplayMode,
+    pub island_display_name: Option<String>,
     pub island_hover_mode: DynamicIslandHoverMode,
     pub island_live_activities: bool,
     pub island_live_activity: Option<QueuedLiveActivity>,
@@ -537,6 +541,9 @@ impl Default for SharedPlaybackState {
             lyrics_offset_sec: 0.0,
             queue: Vec::new(),
             queue_index: None,
+            autoplay_suggestions: Vec::new(),
+            autoplay_enabled: true,
+            autoplay_loading: false,
             downloads: Vec::new(),
             repeat_mode: RepeatMode::Off,
             shuffle_enabled: false,
@@ -547,6 +554,7 @@ impl Default for SharedPlaybackState {
             video_fullscreen_active: false,
             island_enabled: true,
             island_display_mode: DynamicIslandDisplayMode::Primary,
+            island_display_name: None,
             island_hover_mode: DynamicIslandHoverMode::Balanced,
             island_live_activities: true,
             island_live_activity: None,
@@ -942,6 +950,7 @@ impl ZefluxAppShell {
             .flatten()
             .unwrap_or(false);
         services.auth.set_incognito(settings.incognito_mode);
+        services.yt.set_locale_hl(settings.language.code());
         let accounts = services.auth.list_accounts().unwrap_or_default();
         let active_account = services.auth.active_account();
         let incognito_mode = services.auth.is_incognito();
@@ -2954,7 +2963,64 @@ impl ZefluxAppShell {
 
     pub fn set_language(&mut self, lang: AppLanguage, cx: &mut Context<Self>) {
         self.settings.language = lang;
+        self.services.yt.set_locale_hl(lang.code());
         self.save_app_settings(cx);
+    }
+
+    pub fn is_account_session_expired(&self) -> bool {
+        self.active_account.is_some()
+            && !self.incognito_mode
+            && self.services.auth.is_session_expired()
+    }
+
+    /// 1-click refresh of the active YouTube account session:
+    /// - For browser-imported accounts (`Edge`, `Chrome`, `Brave`, `Arc`, `Firefox`): re-extracts
+    ///   fresh rotated cookies from the browser and reloads personalized Watch & Listen feeds.
+    /// - For manual cookie/OAuth accounts: opens the Sign-In modal so the user can re-paste/re-auth.
+    pub fn refresh_active_account_session(&mut self, cx: &mut Context<Self>) {
+        if self.sign_in_busy {
+            return;
+        }
+        let Some(acct) = self.active_account.clone() else {
+            self.open_sign_in_modal(cx);
+            return;
+        };
+        if !matches!(acct.auth_method, zeflux_core::AuthMethod::BrowserSession(_)) {
+            self.open_sign_in_modal(cx);
+            return;
+        }
+
+        self.sign_in_busy = true;
+        self.sign_in_error = None;
+        let msg = self.strings().refreshing_session.to_string();
+        self.set_notice(msg, cx);
+        cx.notify();
+
+        let auth = self.services.auth.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.services.runtime.spawn(async move {
+            let res = auth.refresh_active_session_from_browser().await;
+            let _ = tx.send(res);
+        });
+
+        cx.spawn(async move |this, cx| {
+            if let Ok(result) = rx.await {
+                let _ = this.update(cx, |shell, cx| {
+                    shell.sign_in_busy = false;
+                    match result {
+                        Ok(profile) => {
+                            shell.on_account_authenticated(profile, cx);
+                        }
+                        Err(err) => {
+                            shell.sign_in_error = Some(err.to_string());
+                            shell.set_notice(err.to_string(), cx);
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
     pub fn set_video_quality(&mut self, q: VideoQuality, cx: &mut Context<Self>) {
@@ -3289,6 +3355,7 @@ impl ZefluxAppShell {
             self.inbox_continuation = None;
             self.watch_later_items.clear();
             self.liked_music_items.clear();
+            self.invalidate_auth_scoped_caches(cx);
             if !self.incognito_mode {
                 self.refresh_watch_feed(cx);
                 if self.watch_filter > 0 && self.watch_filter < 4 {
@@ -5782,6 +5849,7 @@ impl ZefluxAppShell {
         if self.autoplay_enabled {
             self.ensure_autoplay_loaded(cx);
         }
+        self.sync_shared_bridge();
         cx.notify();
     }
 
@@ -5854,6 +5922,7 @@ impl ZefluxAppShell {
                     self.ensure_thumbnail(&url, cx);
                 }
                 self.prefetch_next_track();
+                self.sync_shared_bridge();
                 cx.notify();
                 return;
             }
@@ -5863,6 +5932,7 @@ impl ZefluxAppShell {
         let gen_id = self.autoplay_generation;
         self.autoplay_loading = true;
         self.autoplay_loading_more = false;
+        self.sync_shared_bridge();
         self.ensure_tick_loop(cx);
         cx.notify();
 
@@ -5904,6 +5974,7 @@ impl ZefluxAppShell {
                         }
                         shell.prefetch_next_track();
                     }
+                    shell.sync_shared_bridge();
                     cx.notify();
                 });
             }
@@ -5981,6 +6052,7 @@ impl ZefluxAppShell {
                         }
                         shell.prefetch_next_track();
                     }
+                    shell.sync_shared_bridge();
                     cx.notify();
                 });
             }
@@ -7874,6 +7946,9 @@ impl ZefluxAppShell {
         b.lyrics_offset_sec = self.lyrics_offset_sec;
         b.queue = self.queue.clone();
         b.queue_index = self.queue_index;
+        b.autoplay_suggestions = self.autoplay_suggestions.clone();
+        b.autoplay_enabled = self.autoplay_enabled;
+        b.autoplay_loading = self.autoplay_loading;
         b.downloads = self.downloads.clone();
         b.repeat_mode = self.repeat_mode;
         b.shuffle_enabled = self.shuffle_enabled;
@@ -7884,6 +7959,7 @@ impl ZefluxAppShell {
         b.video_fullscreen_active = self.is_video_fullscreen_active();
         b.island_enabled = self.settings.dynamic_island_enabled;
         b.island_display_mode = self.settings.dynamic_island_display;
+        b.island_display_name = self.settings.dynamic_island_display_name.clone();
         b.island_hover_mode = self.settings.dynamic_island_hover_mode;
         b.island_live_activities = self.settings.dynamic_island_live_activities;
     }
@@ -7975,6 +8051,79 @@ impl ZefluxAppShell {
     pub fn toggle_dynamic_island(&mut self, cx: &mut Context<Self>) {
         self.settings.dynamic_island_enabled = !self.settings.dynamic_island_enabled;
         self.save_app_settings(cx);
+    }
+
+    pub fn set_dynamic_island_display(
+        &mut self,
+        mode: DynamicIslandDisplayMode,
+        display_name: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings.dynamic_island_display = mode;
+        self.settings.dynamic_island_display_name = match mode {
+            DynamicIslandDisplayMode::Specific => display_name,
+            DynamicIslandDisplayMode::Primary | DynamicIslandDisplayMode::FollowCursor => None,
+        };
+        self.save_app_settings(cx);
+    }
+
+    pub fn cycle_dynamic_island_display(&mut self, cx: &mut Context<Self>) {
+        let displays = macos_window::list_connected_displays();
+        if displays.len() <= 1 {
+            let next = match self.settings.dynamic_island_display {
+                DynamicIslandDisplayMode::Primary => DynamicIslandDisplayMode::FollowCursor,
+                _ => DynamicIslandDisplayMode::Primary,
+            };
+            self.set_dynamic_island_display(next, None, cx);
+            return;
+        }
+        // Cycle: Display[0] -> Display[1] -> ... -> FollowCursor -> Display[0]
+        match self.settings.dynamic_island_display {
+            DynamicIslandDisplayMode::Primary => {
+                let target = displays.get(1).unwrap_or(&displays[0]);
+                self.set_dynamic_island_display(
+                    DynamicIslandDisplayMode::Specific,
+                    Some(target.id_name.clone()),
+                    cx,
+                );
+            }
+            DynamicIslandDisplayMode::Specific => {
+                let cur_idx = self
+                    .settings
+                    .dynamic_island_display_name
+                    .as_deref()
+                    .and_then(|name| displays.iter().position(|d| d.id_name == name));
+                if let Some(idx) = cur_idx {
+                    if idx + 1 < displays.len() {
+                        let next = &displays[idx + 1];
+                        self.set_dynamic_island_display(
+                            DynamicIslandDisplayMode::Specific,
+                            Some(next.id_name.clone()),
+                            cx,
+                        );
+                    } else {
+                        self.set_dynamic_island_display(
+                            DynamicIslandDisplayMode::FollowCursor,
+                            None,
+                            cx,
+                        );
+                    }
+                } else {
+                    self.set_dynamic_island_display(
+                        DynamicIslandDisplayMode::Specific,
+                        Some(displays[0].id_name.clone()),
+                        cx,
+                    );
+                }
+            }
+            DynamicIslandDisplayMode::FollowCursor => {
+                self.set_dynamic_island_display(
+                    DynamicIslandDisplayMode::Specific,
+                    Some(displays[0].id_name.clone()),
+                    cx,
+                );
+            }
+        }
     }
 
     pub fn restore_main_window(&self, cx: &mut Context<Self>) {
@@ -8122,6 +8271,12 @@ impl ZefluxAppShell {
                         self.play_item(item, mode, true, cx);
                     }
                 }
+                IslandCommand::PlayAutoplayIndex(idx) => {
+                    self.play_autoplay_suggestion(idx, cx);
+                }
+                IslandCommand::ToggleAutoplay => self.toggle_autoplay(cx),
+                IslandCommand::EnsureAutoplayLoaded => self.ensure_autoplay_loaded(cx),
+                IslandCommand::CycleDisplay => self.cycle_dynamic_island_display(cx),
                 IslandCommand::ToggleShuffle => self.toggle_shuffle(cx),
                 IslandCommand::CycleRepeat => self.cycle_repeat_mode(cx),
                 IslandCommand::SetAmbient(amb) => self.apply_ambient(amb, cx),

@@ -55,6 +55,76 @@ pub fn sticky_header_bg(atmosphere_t: f32, glass_t: f32) -> Hsla {
     }
 }
 
+/// Non-intrusive banner shown at the top of Watch & Listen ONLY when YouTube reported
+/// `logged_in == 0` for the signed-in account and automatic refresh could not restore cookies.
+pub fn render_session_expired_banner(
+    shell: &ZefluxAppShell,
+    id_prefix: &'static str,
+    palette: &ZefluxPalette,
+    cx: &mut Context<ZefluxAppShell>,
+) -> impl IntoElement {
+    let s = shell.strings();
+    let busy = shell.sign_in_busy;
+    div()
+        .w_full()
+        .px(px(16.0))
+        .py(px(12.0))
+        .rounded(px(16.0))
+        .bg(palette.panel)
+        .border_1()
+        .border_color(palette.border_strong)
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap(px(12.0))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(220.0))
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette.text_primary)
+                        .child(s.session_expired_title),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(palette.text_secondary)
+                        .child(s.session_expired_hint),
+                ),
+        )
+        .child(
+            div()
+                .id(SharedString::from(format!("{id_prefix}-refresh-session-btn")))
+                .h(px(30.0))
+                .px(px(14.0))
+                .rounded_full()
+                .bg(palette.cta_fill)
+                .text_color(palette.cta_text)
+                .text_size(px(12.0))
+                .font_weight(FontWeight::MEDIUM)
+                .flex()
+                .items_center()
+                .cursor_pointer()
+                .hover(|st| st.opacity(0.88))
+                .on_click(cx.listener(|shell, _, _, cx| {
+                    shell.refresh_active_account_session(cx);
+                }))
+                .child(if busy {
+                    s.refreshing_session
+                } else {
+                    s.refresh_session
+                }),
+        )
+}
+
 /// Floating `36×36` circular frosted-glass Back-to-Top (`↑`) pill anchored cleanly above
 /// the Floating Playback Capsule (or inside a scrollable split pane).
 #[allow(clippy::too_many_arguments)]

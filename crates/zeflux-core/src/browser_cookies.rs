@@ -173,12 +173,35 @@ pub fn read_chromium_cookies_db_with_key(db_path: &Path, aes_key: &[u8; 16]) -> 
         })
         .unwrap_or(0);
 
-    let mut stmt = conn.prepare(
+    // Detect modern Chromium v24+ CHIPS (`top_frame_site_key`) and recency columns so we
+    // exclude third-party partitioned embed iframe cookies and prefer freshly rotated rows.
+    let mut table_cols: HashSet<String> = HashSet::new();
+    if let Ok(mut col_stmt) = conn.prepare("PRAGMA table_info(cookies)") {
+        if let Ok(col_rows) = col_stmt.query_map([], |row| row.get::<_, String>(1)) {
+            for col in col_rows.flatten() {
+                table_cols.insert(col.to_ascii_lowercase());
+            }
+        }
+    }
+    let has_partition_col = table_cols.contains("top_frame_site_key");
+    let order_col = if table_cols.contains("last_update_utc") {
+        " ORDER BY last_update_utc DESC"
+    } else if table_cols.contains("last_access_utc") {
+        " ORDER BY last_access_utc DESC"
+    } else {
+        ""
+    };
+    let partition_clause = if has_partition_col {
+        " AND (top_frame_site_key = '' OR top_frame_site_key IS NULL)"
+    } else {
+        ""
+    };
+    let sql = format!(
         "SELECT host_key, is_secure, path, expires_utc, name, value, encrypted_value
          FROM cookies
-         WHERE host_key LIKE '%youtube.com'
-            OR host_key LIKE '%google.com'",
-    )?;
+         WHERE (host_key LIKE '%youtube.com' OR host_key LIKE '%google.com'){partition_clause}{order_col}"
+    );
+    let mut stmt = conn.prepare(&sql)?;
 
     let mut records = Vec::new();
     let rows = stmt.query_map([], |row| {
@@ -1136,7 +1159,8 @@ fn is_youtube_or_google_host(host: &str) -> bool {
     bare == "youtube.com"
         || bare.ends_with(".youtube.com")
         || bare == "google.com"
-        || bare.ends_with(".google.com")
+        || bare == "accounts.google.com"
+        || bare == "www.google.com"
 }
 
 fn contains_netscape_forbidden_chars(s: &str) -> bool {
@@ -1585,6 +1609,49 @@ mod tests {
         // Safari returns a crisp descriptive guidance error
         let safari_err = extract_native_browser_cookies_netscape("safari").unwrap_err();
         assert!(safari_err.to_string().contains("Safari"));
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn chromium_chips_partitioned_and_unrelated_google_subdomains_excluded() {
+        let tmp_dir = std::env::temp_dir().join(format!("zeflux_chips_test_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let db_path = tmp_dir.join("Cookies");
+        let aes_key = [0u8; 16];
+
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
+                 INSERT INTO meta (key, value) VALUES ('version', '24');
+                 CREATE TABLE cookies (
+                     host_key TEXT NOT NULL,
+                     top_frame_site_key TEXT NOT NULL,
+                     is_secure INTEGER NOT NULL,
+                     path TEXT NOT NULL,
+                     expires_utc INTEGER NOT NULL,
+                     last_update_utc INTEGER NOT NULL,
+                     name TEXT NOT NULL,
+                     value TEXT NOT NULL,
+                     encrypted_value BLOB NOT NULL
+                 );
+                 INSERT INTO cookies VALUES
+                     ('.youtube.com', '', 1, '/', 0, 200, 'VISITOR_INFO1_LIVE', 'first_party_visitor', X''),
+                     ('.youtube.com', 'https://embedded-blog.example', 1, '/', 0, 500, 'VISITOR_INFO1_LIVE', 'third_party_embed_junk', X''),
+                     ('.youtube.com', '', 1, '/', 0, 300, 'SAPISID', 'real_sapisid', X''),
+                     ('mail.google.com', '', 1, '/', 0, 400, 'COMPASS', 'gmail_junk', X''),
+                     ('drive.google.com', '', 1, '/', 0, 400, 'OSID', 'drive_junk', X'');",
+            )
+            .unwrap();
+        }
+
+        let netscape = read_chromium_cookies_db_with_key(&db_path, &aes_key).unwrap();
+        assert!(netscape.contains("first_party_visitor"));
+        assert!(!netscape.contains("third_party_embed_junk"));
+        assert!(netscape.contains("real_sapisid"));
+        assert!(!netscape.contains("gmail_junk"));
+        assert!(!netscape.contains("drive_junk"));
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

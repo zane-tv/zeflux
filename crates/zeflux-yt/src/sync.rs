@@ -3,16 +3,18 @@ use crate::http::{
     is_valid_channel_id, is_valid_playlist_id, read_bounded_json, MAX_RESPONSE_BYTES,
 };
 use crate::innertube::{
-    extract_continuation_token, is_valid_video_id, parse_duration_text, parse_music_response_json,
-    parse_web_response_json, select_best_16_9_thumbnail, UpNextPage,
+    extract_continuation_token, is_response_logged_in, is_valid_video_id, parse_duration_text,
+    parse_music_response_json, parse_web_response_json, select_best_16_9_thumbnail, UpNextPage,
 };
 use crate::text::sanitize_display_text;
 use anyhow::{anyhow, Context, Result};
 use chrono::Utc;
+use parking_lot::RwLock as SyncRwLock;
 use reqwest::header::HeaderMap;
 use reqwest::Client;
 use serde_json::{json, Value};
 use std::collections::HashSet;
+use std::sync::Arc;
 use std::time::Duration;
 use tracing::debug;
 use zeflux_core::{ChannelSubscription, MediaItem};
@@ -846,35 +848,49 @@ fn extract_channel_id(val: &Value) -> Option<String> {
     None
 }
 
+const SYNC_WEB_CLIENT_NAME_ID: &str = "1";
+const SYNC_WEB_CLIENT_VERSION: &str = "2.20260401.00.00";
+const SYNC_WEB_REMIX_CLIENT_NAME_ID: &str = "67";
+const SYNC_WEB_REMIX_CLIENT_VERSION: &str = "1.20260401.01.00";
+
 /// Authenticated YouTube / YouTube Music Two-Way Sync, Auto-Radio & Smart Inbox client.
 #[derive(Clone)]
 pub struct AccountSyncClient {
     http: Client,
+    locale_hl: Arc<SyncRwLock<String>>,
 }
 
 impl AccountSyncClient {
     pub fn new(http: Client) -> Self {
-        Self { http }
+        Self {
+            http,
+            locale_hl: Arc::new(SyncRwLock::new("en".to_string())),
+        }
     }
 
-    fn web_context() -> Value {
+    pub fn set_locale_hl(&self, hl: &str) {
+        let clean = hl.trim();
+        if !clean.is_empty() {
+            *self.locale_hl.write() = clean.to_string();
+        }
+    }
+
+    fn web_context(&self) -> Value {
         json!({
             "client": {
                 "clientName": "WEB",
-                "clientVersion": "2.20251201.00.00",
-                "hl": "en",
-                "gl": "US"
+                "clientVersion": SYNC_WEB_CLIENT_VERSION,
+                "hl": self.locale_hl.read().as_str()
             }
         })
     }
 
-    fn web_remix_context() -> Value {
+    fn web_remix_context(&self) -> Value {
         json!({
             "client": {
                 "clientName": "WEB_REMIX",
-                "clientVersion": "1.20251201.01.00",
-                "hl": "en",
-                "gl": "US"
+                "clientVersion": SYNC_WEB_REMIX_CLIENT_VERSION,
+                "hl": self.locale_hl.read().as_str()
             }
         })
     }
@@ -914,7 +930,7 @@ impl AccountSyncClient {
                     }
                     (
                         json!({
-                            "context": Self::web_remix_context(),
+                            "context": self.web_remix_context(),
                             "videoId": clean_seed,
                             "playlistId": format!("RDAMVM{clean_seed}"),
                             "isAudioOnly": true
@@ -924,7 +940,7 @@ impl AccountSyncClient {
                 } else {
                     (
                         json!({
-                            "context": Self::web_remix_context(),
+                            "context": self.web_remix_context(),
                             "continuation": tok,
                             "isAudioOnly": true
                         }),
@@ -938,7 +954,7 @@ impl AccountSyncClient {
                 }
                 (
                     json!({
-                        "context": Self::web_remix_context(),
+                        "context": self.web_remix_context(),
                         "videoId": seed_vid,
                         "playlistId": format!("RDAMVM{seed_vid}"),
                         "isAudioOnly": true
@@ -948,36 +964,70 @@ impl AccountSyncClient {
             }
         };
 
-        let headers = auth
+        let mut headers = auth
             .map(|a| a.auth_headers_for_origin(YOUTUBE_MUSIC_ORIGIN))
             .unwrap_or_default();
+        let had_auth = !headers.is_empty();
 
-        let resp = self
-            .http
-            .post(YT_MUSIC_NEXT_URL)
-            .header("Origin", YOUTUBE_MUSIC_ORIGIN)
-            .header("Referer", "https://music.youtube.com/")
-            .headers(headers)
-            .json(&body)
-            .send()
-            .await
-            .context("InnerTube WEB_REMIX next radio request failed")?;
+        for attempt in 0..2 {
+            let resp = self
+                .http
+                .post(YT_MUSIC_NEXT_URL)
+                .header("Origin", YOUTUBE_MUSIC_ORIGIN)
+                .header("Referer", "https://music.youtube.com/")
+                .header("X-YouTube-Client-Name", SYNC_WEB_REMIX_CLIENT_NAME_ID)
+                .header("X-YouTube-Client-Version", SYNC_WEB_REMIX_CLIENT_VERSION)
+                .headers(headers.clone())
+                .json(&body)
+                .send()
+                .await
+                .context("InnerTube WEB_REMIX next radio request failed")?;
 
-        if !resp.status().is_success() {
-            return Err(anyhow!(
-                "InnerTube WEB_REMIX next radio returned status {}",
-                resp.status()
+            if !resp.status().is_success() {
+                return Err(anyhow!(
+                    "InnerTube WEB_REMIX next radio returned status {}",
+                    resp.status()
+                ));
+            }
+
+            if let Some(a) = auth {
+                if had_auth {
+                    a.apply_response_set_cookies(YOUTUBE_MUSIC_ORIGIN, resp.headers());
+                }
+            }
+
+            let val: Value = read_bounded_json(resp, MAX_RESPONSE_BYTES)
+                .await
+                .context("InnerTube WEB_REMIX next radio JSON decode failed")?;
+
+            if let Some(a) = auth {
+                if had_auth {
+                    match is_response_logged_in(&val) {
+                        Some(true) => a.set_session_expired(false),
+                        Some(false) if attempt == 0 => {
+                            if matches!(a.try_refresh_active_browser_session().await, Ok(true)) {
+                                headers = a.auth_headers_for_origin(YOUTUBE_MUSIC_ORIGIN);
+                                if !headers.is_empty() {
+                                    continue;
+                                }
+                            } else {
+                                a.set_session_expired(true);
+                            }
+                        }
+                        Some(false) => a.set_session_expired(true),
+                        None => {}
+                    }
+                }
+            }
+
+            return Ok(parse_music_radio_up_next_json(
+                &val,
+                &exclude_id,
+                effective_limit,
             ));
         }
 
-        let val: Value = read_bounded_json(resp, MAX_RESPONSE_BYTES)
-            .await
-            .context("InnerTube WEB_REMIX next radio JSON decode failed")?;
-        Ok(parse_music_radio_up_next_json(
-            &val,
-            &exclude_id,
-            effective_limit,
-        ))
+        unreachable!("fetch_radio_up_next loop always returns")
     }
 
     async fn browse_web_auth(
@@ -986,7 +1036,7 @@ impl AccountSyncClient {
         headers: HeaderMap,
     ) -> Result<Value> {
         let body = json!({
-            "context": Self::web_context(),
+            "context": self.web_context(),
             "browseId": browse_id
         });
         let resp = self
@@ -994,6 +1044,8 @@ impl AccountSyncClient {
             .post(YT_WEB_BROWSE_URL)
             .header("Origin", YOUTUBE_ORIGIN)
             .header("Referer", "https://www.youtube.com/")
+            .header("X-YouTube-Client-Name", SYNC_WEB_CLIENT_NAME_ID)
+            .header("X-YouTube-Client-Version", SYNC_WEB_CLIENT_VERSION)
             .headers(headers)
             .json(&body)
             .send()
@@ -1018,7 +1070,7 @@ impl AccountSyncClient {
         headers: HeaderMap,
     ) -> Result<Value> {
         let body = json!({
-            "context": Self::web_remix_context(),
+            "context": self.web_remix_context(),
             "browseId": browse_id
         });
         let resp = self
@@ -1026,6 +1078,8 @@ impl AccountSyncClient {
             .post(YT_MUSIC_BROWSE_URL)
             .header("Origin", YOUTUBE_MUSIC_ORIGIN)
             .header("Referer", "https://music.youtube.com/")
+            .header("X-YouTube-Client-Name", SYNC_WEB_REMIX_CLIENT_NAME_ID)
+            .header("X-YouTube-Client-Version", SYNC_WEB_REMIX_CLIENT_VERSION)
             .headers(headers)
             .json(&body)
             .send()
@@ -1050,7 +1104,7 @@ impl AccountSyncClient {
         headers: HeaderMap,
     ) -> Result<Value> {
         let body = json!({
-            "context": Self::web_context(),
+            "context": self.web_context(),
             "continuation": continuation
         });
         let resp = self
@@ -1058,6 +1112,8 @@ impl AccountSyncClient {
             .post(YT_WEB_BROWSE_URL)
             .header("Origin", YOUTUBE_ORIGIN)
             .header("Referer", "https://www.youtube.com/")
+            .header("X-YouTube-Client-Name", SYNC_WEB_CLIENT_NAME_ID)
+            .header("X-YouTube-Client-Version", SYNC_WEB_CLIENT_VERSION)
             .headers(headers)
             .json(&body)
             .send()
@@ -1176,7 +1232,7 @@ impl AccountSyncClient {
 
     async fn fetch_guide_auth(&self, headers: HeaderMap) -> Result<Value> {
         let body = json!({
-            "context": Self::web_context()
+            "context": self.web_context()
         });
         let resp = self
             .http
@@ -1242,7 +1298,7 @@ impl AccountSyncClient {
         }
         let endpoint = if liked { YT_LIKE_URL } else { YT_REMOVELIKE_URL };
         let body = json!({
-            "context": Self::web_context(),
+            "context": self.web_context(),
             "target": { "videoId": video_id }
         });
 
@@ -1280,7 +1336,7 @@ impl AccountSyncClient {
             YT_UNSUBSCRIBE_URL
         };
         let body = json!({
-            "context": Self::web_context(),
+            "context": self.web_context(),
             "channelIds": [cid]
         });
 
@@ -1313,7 +1369,7 @@ impl AccountSyncClient {
             return Ok(false);
         }
         let body = json!({
-            "context": Self::web_context(),
+            "context": self.web_context(),
             "playlistId": pid,
             "actions": [{
                 "addedVideoId": video_id,
@@ -1358,7 +1414,7 @@ impl AccountSyncClient {
 
         // Fetch playbackTracking.videostatsWatchtimeUrl via authenticated player endpoint.
         let player_body = json!({
-            "context": Self::web_context(),
+            "context": self.web_context(),
             "videoId": video_id
         });
         let player_resp = self

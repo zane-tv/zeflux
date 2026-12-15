@@ -6,6 +6,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.7.1] — 2026-12-15
+
+### Fixed — Personalized Account Feeds & Session Auto-Refresh
+- **Automatic Rotated Browser Cookie Refresh & `Set-Cookie` Persistence (`zeflux-core`, `zeflux-yt`, `zeflux-ui`):** Inspects YouTube's authoritative `responseContext` `logged_in` signal across Watch, Listen, and Up Next requests, persists rotated `Set-Cookie` headers (`SIDCC`, `__Secure-*PSIDTS`), automatically re-syncs fresh cookies from browser-imported accounts (single-flight with 5-minute cooldown) and retries immediately when Google rotates session cookies, and surfaces a clean 1-click **Refresh Session** banner/action if manual re-sign-in is required.
+- **Clean First-Party Cookie Extraction & Origin Isolation (`browser_cookies.rs`, `auth.rs`):** Filters Chromium v24+ third-party CHIPS embedded iframe cookies (`top_frame_site_key = ''`), isolates `www.youtube.com` vs. `music.youtube.com` cookie headers with root path `/` priority, and excludes unrelated Google app subdomains (`mail`, `drive`, `gemini`, `chat`).
+- **Account-Personalized Watch Filters, Listen Home & Dynamic Locale (`innertube.rs`, `sync.rs`, `state.rs`):** Removed hardcoded `gl: "US"` in favor of the account/IP region and active app language (`hl`), wired `X-YouTube-Client-Name/Version` headers, switched Watch **Music** / **Live** / **Long** tabs to personalized `FEwhat_to_watch` chips, subscriptions, and long-form home filtering when signed in, and upgraded **Listen Home** to follow `FEmusic_home` continuation hops plus Liked Music (`VLLM`) / Watch Music chip before falling back to Explore/Charts.
+
+### Added & Fixed — Dynamic Island Polish
+- **Specific Display Selection & Quick Switcher (`model.rs`, `macos_window.rs`, `settings_modal.rs`, `dynamic_island.rs`):** Added `DynamicIslandDisplayMode::Specific` with connected monitor enumeration (`NSScreen::localizedName` + resolution) in **Settings → Appearance** and a quick **Display Switcher** button on the Dynamic Island header for multi-monitor setups.
+- **Complete Up Next Queue Tab (`state.rs`, `dynamic_island.rs`):** Synced Smart Autoplay (`autoplay_suggestions`, `autoplay_enabled`, `autoplay_loading`) into the Dynamic Island Queue tab with a scrollable 2-section list (**Your Queue** + **Up Next · Autoplay**), clickable rows, and an inline Autoplay toggle.
+- **Persistent Pin Behavior (`dynamic_island.rs`):** Separated explicit `Pin` lock from temporary click-open so a pinned Dynamic Island remains open and fixed even when clicking or focusing outside on other apps.
+- **Conveyor-Belt Track Title Marquee (`marquee.rs`, `dynamic_island.rs`):** Added seamless continuous conveyor-belt marquee scrolling (`render_conveyor_marquee`) across the Compact pill, Expanded Now Playing title/artist, and Track Changed Peek.
+
 ## [0.7.0] — 2026-12-15
 
 ### Added — System-Wide Dynamic Island (Notch Mini-Hub & 120Hz Liquid Elastic Motion)

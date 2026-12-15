@@ -1,14 +1,15 @@
 use crate::i18n::{strings, UiStrings};
 use crate::icons::{render_icon, IconKind};
 use crate::macos_window::{self, DisplayNotchGeometry, IslandPointerState};
-use crate::marquee::{render_marquee, MarqueeConfig};
+use crate::marquee::{render_conveyor_marquee, MarqueeConfig};
 use crate::motion::{SpringRgb, SpringValue, SPRING_INERTIA};
 use crate::state::ZefluxServices;
 use crate::text::clean_clamp;
 use gpui::{
     canvas, div, img, point, prelude::*, px, quad, rgba, size, BorderStyle, Bounds, BoxShadow,
     Context, Corners, Edges, ExternalPaths, FocusHandle, FontWeight, KeyDownEvent, MouseButton,
-    MouseMoveEvent, ObjectFit, Pixels, Render, ScrollWheelEvent, SharedString, Window,
+    MouseMoveEvent, ObjectFit, Pixels, Render, ScrollHandle, ScrollWheelEvent, SharedString,
+    Window,
 };
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
@@ -203,6 +204,10 @@ pub enum IslandCommand {
     TogglePip,
     FocusMainWindow { open_stage: bool },
     PlayQueueIndex(usize),
+    PlayAutoplayIndex(usize),
+    ToggleAutoplay,
+    EnsureAutoplayLoaded,
+    CycleDisplay,
     ToggleShuffle,
     CycleRepeat,
     SetAmbient(AmbientSettings),
@@ -401,6 +406,26 @@ pub fn is_supported_media_path(path: &Path) -> bool {
     )
 }
 
+/// Pure pin / outside-click dismissal rule:
+/// - Explicitly `pinned == true` NEVER dismisses when clicking or focusing outside on other apps.
+/// - Temporarily `click_opened == true` (opened by clicking Compact/Dormant/Peek without pinning)
+///   cleanly dismisses on an outside click.
+#[inline]
+pub fn should_outside_click_dismiss(pinned: bool, click_opened: bool) -> bool {
+    !pinned && click_opened
+}
+
+/// Pure hover-leave collapse rule: collapses Expanded on leave hysteresis ONLY when neither
+/// explicitly `pinned` nor temporarily `click_opened` nor actively dragging a slider.
+#[inline]
+pub fn should_hover_leave_collapse(
+    pinned: bool,
+    click_opened: bool,
+    dragging_control: bool,
+) -> bool {
+    !pinned && !click_opened && !dragging_control
+}
+
 /// Active Peek item held inside `DynamicIslandWindow`.
 #[derive(Clone, Debug)]
 struct ActivePeek {
@@ -415,9 +440,17 @@ pub struct DynamicIslandWindow {
     focus_handle: FocusHandle,
     mode: IslandMode,
     tab: IslandTab,
+    /// Explicitly locked open via the Pin button — stays fixed even when clicking/focusing other apps.
     pinned: bool,
+    /// Temporarily opened by clicking Compact/Dormant/Peek (dismisses on outside click unless pinned).
+    click_opened: bool,
     display_geom: DisplayNotchGeometry,
+    last_display_mode: DynamicIslandDisplayMode,
+    last_display_name: Option<String>,
     last_display_poll: Instant,
+    queue_scroll: ScrollHandle,
+    last_track_id: Option<String>,
+    track_marquee_epoch: Instant,
 
     // Hover dwell, leave hysteresis & DropZone tracking
     pointer_inside_hit: bool,
@@ -461,9 +494,18 @@ pub struct DynamicIslandWindow {
 
 impl DynamicIslandWindow {
     pub fn new(services: Arc<ZefluxServices>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let follow_cursor = services.shared_bridge.read().island_display_mode
-            == DynamicIslandDisplayMode::FollowCursor;
-        let geom = macos_window::detect_display_notch_geometry(follow_cursor);
+        let (init_disp_mode, init_disp_name, init_track_id) = {
+            let b = services.shared_bridge.read();
+            (
+                b.island_display_mode,
+                b.island_display_name.clone(),
+                b.current_item.as_ref().map(|i| i.id.clone()),
+            )
+        };
+        let geom = macos_window::detect_display_notch_geometry(
+            init_disp_mode,
+            init_disp_name.as_deref(),
+        );
         // Defer AppKit `setStyleMask` + `setFrame` out of GPUI's `open_window` borrow to prevent
         // synchronous `windowDidResize:` / `displayLayer:` re-entrancy (`RefCell already borrowed`).
         window.defer(cx, move |window, _| {
@@ -513,8 +555,14 @@ impl DynamicIslandWindow {
             mode: init_mode,
             tab: IslandTab::NowPlaying,
             pinned: false,
+            click_opened: false,
             display_geom: geom,
+            last_display_mode: init_disp_mode,
+            last_display_name: init_disp_name,
             last_display_poll: now,
+            queue_scroll: ScrollHandle::new(),
+            last_track_id: init_track_id,
+            track_marquee_epoch: now,
             pointer_inside_hit: false,
             hover_entered_at: None,
             hover_left_at: None,
@@ -585,6 +633,13 @@ impl DynamicIslandWindow {
             return 8;
         }
         let playing = self.services.media.snapshot().is_playing;
+        let (has_track, marquee_active) = {
+            let b = self.services.shared_bridge.read();
+            (
+                b.current_item.is_some(),
+                b.marquee_enabled && !b.reduced_motion && b.current_item.is_some(),
+            )
+        };
         match self.mode {
             IslandMode::Hidden => 180,
             IslandMode::Dormant => {
@@ -595,7 +650,12 @@ impl DynamicIslandWindow {
                 }
             }
             IslandMode::Compact | IslandMode::Peek => {
-                if playing || self.active_peek.is_some() || self.hover_entered_at.is_some() {
+                if playing
+                    || marquee_active
+                    || self.active_peek.is_some()
+                    || self.hover_entered_at.is_some()
+                    || has_track && self.mode == IslandMode::Peek
+                {
                     16
                 } else {
                     45
@@ -661,6 +721,18 @@ impl DynamicIslandWindow {
                 SPRING_ISLAND_ELASTIC
             };
             self.height_spring.params = self.width_spring.params;
+            if tab == IslandTab::Queue {
+                let needs_autoplay = {
+                    let b = self.services.shared_bridge.read();
+                    b.current_item.is_some()
+                        && b.autoplay_enabled
+                        && b.autoplay_suggestions.is_empty()
+                        && !b.autoplay_loading
+                };
+                if needs_autoplay {
+                    self.push_command(IslandCommand::EnsureAutoplayLoaded);
+                }
+            }
             if !reduced_motion {
                 macos_window::trigger_haptic_alignment();
             }
@@ -669,6 +741,7 @@ impl DynamicIslandWindow {
 
     fn dismiss_expanded(&mut self, is_playing: bool, reduced_motion: bool) {
         self.pinned = false;
+        self.click_opened = false;
         self.hover_entered_at = None;
         self.hover_left_at = None;
         let fallback = if is_playing {
@@ -713,6 +786,7 @@ impl DynamicIslandWindow {
         let (
             enabled,
             display_mode,
+            display_name,
             hover_mode,
             live_activities_enabled,
             reduced_motion,
@@ -721,6 +795,7 @@ impl DynamicIslandWindow {
             new_activity,
             has_active_download,
             toggle_expand_req,
+            current_track_id,
         ) = {
             let mut b = self.services.shared_bridge.write();
             let incoming = b
@@ -736,6 +811,7 @@ impl DynamicIslandWindow {
             (
                 b.island_enabled,
                 b.island_display_mode,
+                b.island_display_name.clone(),
                 b.island_hover_mode,
                 b.island_live_activities,
                 b.reduced_motion,
@@ -744,8 +820,14 @@ impl DynamicIslandWindow {
                 incoming,
                 dl_active,
                 toggle_req,
+                b.current_item.as_ref().map(|i| i.id.clone()),
             )
         };
+
+        if current_track_id != self.last_track_id {
+            self.last_track_id = current_track_id;
+            self.track_marquee_epoch = now;
+        }
 
         let snap = self.services.media.snapshot();
         let is_playing = snap.is_playing || snap.mic_active;
@@ -753,11 +835,19 @@ impl DynamicIslandWindow {
             self.last_playing_at = Some(now);
         }
 
-        // 1. Poll macOS display / notch / fullscreen geometry periodically (~4Hz)
-        if now.duration_since(self.last_display_poll) >= Duration::from_millis(250) {
+        // 1. Poll macOS display / notch / fullscreen geometry immediately on display change or ~4Hz
+        let display_pref_changed =
+            display_mode != self.last_display_mode || display_name != self.last_display_name;
+        if display_pref_changed
+            || now.duration_since(self.last_display_poll) >= Duration::from_millis(250)
+        {
             self.last_display_poll = now;
-            let follow_cursor = display_mode == DynamicIslandDisplayMode::FollowCursor;
-            let next_geom = macos_window::detect_display_notch_geometry(follow_cursor);
+            self.last_display_mode = display_mode;
+            self.last_display_name = display_name.clone();
+            let next_geom = macos_window::detect_display_notch_geometry(
+                display_mode,
+                display_name.as_deref(),
+            );
             if next_geom != self.display_geom {
                 self.display_geom = next_geom;
                 let g = next_geom;
@@ -775,7 +865,10 @@ impl DynamicIslandWindow {
         // 2. Fullscreen / Disabled hard hide gate
         let should_hide = !enabled || app_video_fs || self.display_geom.fullscreen_space_likely;
         if should_hide {
-            self.pinned = false;
+            if !enabled {
+                self.pinned = false;
+                self.click_opened = false;
+            }
             self.hover_entered_at = None;
             self.hover_left_at = None;
             self.active_peek = None;
@@ -785,9 +878,11 @@ impl DynamicIslandWindow {
                 self.was_ignoring_mouse = true;
             }
         } else {
-            // Wake from Hidden cleanly
+            // Wake from Hidden cleanly (restore Expanded if user had explicitly pinned it)
             if self.mode == IslandMode::Hidden {
-                let wake_mode = if is_playing || has_active_download {
+                let wake_mode = if self.pinned {
+                    IslandMode::Expanded
+                } else if is_playing || has_active_download {
                     IslandMode::Compact
                 } else {
                     IslandMode::Dormant
@@ -835,7 +930,7 @@ impl DynamicIslandWindow {
                 if self.mode == IslandMode::Expanded {
                     self.dismiss_expanded(is_playing, reduced_motion);
                 } else {
-                    self.pinned = true;
+                    self.click_opened = true;
                     self.set_mode(IslandMode::Expanded, reduced_motion, true);
                 }
             }
@@ -1009,10 +1104,14 @@ impl DynamicIslandWindow {
             self.external_drag_active = false;
         }
 
-        // Track whether mouse press began outside the island (used for drag detection & outside-click unpin)
+        // Track whether mouse press began outside the island (used for drag detection & outside-click
+        // dismissal of non-pinned click-opened islands). Explicitly `pinned` islands stay locked
+        // open even when clicking or focusing outside on other apps!
         if !in_hit {
-            if ptr.mouse_buttons_down && !self.was_mouse_down_outside && self.pinned {
-                // User clicked another app outside our pinned island -> cleanly unpin without stealing click!
+            if ptr.mouse_buttons_down
+                && !self.was_mouse_down_outside
+                && should_outside_click_dismiss(self.pinned, self.click_opened)
+            {
                 self.dismiss_expanded(is_playing || has_active_download, reduced_motion);
             }
             self.was_mouse_down_outside = ptr.mouse_buttons_down;
@@ -1046,9 +1145,11 @@ impl DynamicIslandWindow {
             } else {
                 self.hover_entered_at = None;
                 if self.mode == IslandMode::Expanded
-                    && !self.pinned
-                    && !self.scrubber_dragging
-                    && !self.volume_dragging
+                    && should_hover_leave_collapse(
+                        self.pinned,
+                        self.click_opened,
+                        self.scrubber_dragging || self.volume_dragging,
+                    )
                 {
                     let left = *self.hover_left_at.get_or_insert(now);
                     if now.duration_since(left) >= Duration::from_millis(LEAVE_HYSTERESIS_MS) {
@@ -1092,9 +1193,11 @@ impl DynamicIslandWindow {
         } else {
             self.hover_entered_at = None;
             if self.mode == IslandMode::Expanded
-                && !self.pinned
-                && !self.scrubber_dragging
-                && !self.volume_dragging
+                && should_hover_leave_collapse(
+                    self.pinned,
+                    self.click_opened,
+                    self.scrubber_dragging || self.volume_dragging,
+                )
             {
                 let left = *self.hover_left_at.get_or_insert(now);
                 if now.duration_since(left) >= Duration::from_millis(LEAVE_HYSTERESIS_MS) {
@@ -1358,7 +1461,7 @@ impl Render for DynamicIslandWindow {
                             .gap(px(6.0))
                             .cursor_pointer()
                             .on_click(cx.listener(move |island, _, _, cx| {
-                                island.pinned = true;
+                                island.click_opened = true;
                                 island.set_mode(IslandMode::Expanded, reduced_motion, true);
                                 cx.notify();
                             }))
@@ -1409,7 +1512,7 @@ impl Render for DynamicIslandWindow {
                                 cx.notify();
                             }))
                             .on_click(cx.listener(move |island, _, _, cx| {
-                                island.pinned = true;
+                                island.click_opened = true;
                                 island.set_mode(IslandMode::Expanded, reduced_motion, true);
                                 cx.notify();
                             }))
@@ -1482,23 +1585,37 @@ impl Render for DynamicIslandWindow {
                                             }),
                                     ),
                             )
-                            // Center (non-physical-notch virtual/detached pill shows sleek mini track title)
+                            // Center (non-physical-notch virtual/detached pill shows sleek conveyor-belt track title)
                             .when(!physical_notch, |row| {
                                 let label = bridge
                                     .current_item
                                     .as_ref()
-                                    .map(|i| clean_clamp(&i.title, 20))
+                                    .map(|i| i.title.clone())
                                     .unwrap_or_else(|| "zeflux".to_string());
+                                let mq_speed = if bridge.marquee_speed_px_sec > 8.0 {
+                                    bridge.marquee_speed_px_sec
+                                } else {
+                                    36.0
+                                };
+                                let mq_animate = bridge.marquee_enabled
+                                    && !reduced_motion
+                                    && bridge.current_item.is_some();
+                                let mq_elapsed = self.track_marquee_epoch.elapsed().as_secs_f32();
                                 row.child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .px(px(8.0))
-                                        .text_size(px(11.0))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(pal.text_primary)
-                                        .overflow_hidden()
-                                        .child(label),
+                                    div().flex_1().min_w_0().px(px(8.0)).child(
+                                        render_conveyor_marquee(MarqueeConfig {
+                                            text: label,
+                                            font_size: px(11.0),
+                                            line_height: px(15.0),
+                                            font_weight: FontWeight::MEDIUM,
+                                            color: pal.text_primary,
+                                            fade_bg: pal.canvas,
+                                            centered_when_fits: true,
+                                            animate: mq_animate,
+                                            elapsed_sec: mq_elapsed,
+                                            speed_px_sec: mq_speed,
+                                        }),
+                                    ),
                                 )
                             })
                             // Right Wing: Real-Time 5-Bar FFT Spectrum (or Download Ring + Sleep dot)
@@ -1937,13 +2054,18 @@ impl DynamicIslandWindow {
                                     .min_w_0()
                                     .flex()
                                     .flex_col()
-                                    .child(
-                                        div()
-                                            .text_size(px(12.5))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(pal_copy.text_primary)
-                                            .child(clean_clamp(title, 30)),
-                                    )
+                                    .child(render_conveyor_marquee(MarqueeConfig {
+                                        text: title.clone(),
+                                        font_size: px(12.5),
+                                        line_height: px(16.0),
+                                        font_weight: FontWeight::MEDIUM,
+                                        color: pal_copy.text_primary,
+                                        fade_bg: pal_copy.canvas,
+                                        centered_when_fits: false,
+                                        animate: !reduced_motion,
+                                        elapsed_sec: peek.started_at.elapsed().as_secs_f32(),
+                                        speed_px_sec: 38.0,
+                                    }))
                                     .child(
                                         div()
                                             .text_size(px(11.0))
@@ -2019,7 +2141,7 @@ impl DynamicIslandWindow {
             .items_center()
             .cursor_pointer()
             .on_click(cx.listener(move |island, _, _, cx| {
-                island.pinned = true;
+                island.click_opened = true;
                 island.set_mode(IslandMode::Expanded, reduced_motion, true);
                 cx.notify();
             }))
@@ -2051,6 +2173,7 @@ impl DynamicIslandWindow {
         let is_pinned = self.pinned;
         let active_dl_count = bridge.downloads.iter().filter(|d| d.status.is_active()).count();
         let sleep_rem = snap.sleep_timer_remaining_sec;
+        let has_multi_displays = macos_window::list_connected_displays().len() > 1;
 
         // Fixed 472px internal container so text NEVER re-wraps mid-spring morph!
         div()
@@ -2197,6 +2320,35 @@ impl DynamicIslandWindow {
                                         .child(format_duration(rem)),
                                 )
                             })
+                            .when(has_multi_displays, |r| {
+                                r.child(
+                                    div()
+                                        .id("island-switch-display-btn")
+                                        .w(px(24.0))
+                                        .h(px(24.0))
+                                        .rounded_full()
+                                        .bg(pal.panel)
+                                        .border_1()
+                                        .border_color(pal.border_hairline)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .hover(|st| st.bg(pal.plate))
+                                        .on_click(cx.listener(move |island, _, _, cx| {
+                                            island.push_command(IslandCommand::CycleDisplay);
+                                            if !reduced_motion {
+                                                macos_window::trigger_haptic_alignment();
+                                            }
+                                            cx.notify();
+                                        }))
+                                        .child(render_icon(
+                                            IconKind::Display,
+                                            px(11.5),
+                                            pal.text_secondary,
+                                        )),
+                                )
+                            })
                             .child(
                                 div()
                                     .id("island-open-dropzone")
@@ -2236,6 +2388,7 @@ impl DynamicIslandWindow {
                                     .cursor_pointer()
                                     .on_click(cx.listener(move |island, _, _, cx| {
                                         island.pinned = !island.pinned;
+                                        island.click_opened = false;
                                         if !reduced_motion {
                                             macos_window::trigger_haptic_alignment();
                                         }
@@ -2364,8 +2517,9 @@ impl DynamicIslandWindow {
         let artist = bridge
             .current_item
             .as_ref()
-            .map(|i| clean_clamp(&i.channel, 34))
+            .map(|i| i.channel.clone())
             .unwrap_or_else(|| s.press_cmd_k.to_string());
+        let marquee_elapsed = self.track_marquee_epoch.elapsed().as_secs_f32();
         let badge = bridge.current_item.as_ref().and_then(|item| {
             if is_video {
                 item.video_stream
@@ -2485,7 +2639,7 @@ impl DynamicIslandWindow {
                             .flex()
                             .flex_col()
                             .gap(px(3.0))
-                            .child(render_marquee(MarqueeConfig {
+                            .child(render_conveyor_marquee(MarqueeConfig {
                                 text: title,
                                 font_size: px(14.0),
                                 line_height: px(18.0),
@@ -2494,24 +2648,35 @@ impl DynamicIslandWindow {
                                 fade_bg: pal.canvas,
                                 centered_when_fits: false,
                                 animate: marquee_animate,
-                                elapsed_sec,
+                                elapsed_sec: marquee_elapsed,
                                 speed_px_sec: marquee_speed,
                             }))
                             .child(
                                 div()
+                                    .w_full()
+                                    .min_w_0()
                                     .flex()
                                     .flex_row()
                                     .items_center()
                                     .gap(px(6.0))
-                                    .child(
-                                        div()
-                                            .text_size(px(12.0))
-                                            .text_color(pal.text_secondary)
-                                            .child(artist),
-                                    )
+                                    .child(div().flex_1().min_w_0().child(
+                                        render_conveyor_marquee(MarqueeConfig {
+                                            text: artist,
+                                            font_size: px(12.0),
+                                            line_height: px(16.0),
+                                            font_weight: FontWeight::NORMAL,
+                                            color: pal.text_secondary,
+                                            fade_bg: pal.canvas,
+                                            centered_when_fits: false,
+                                            animate: marquee_animate,
+                                            elapsed_sec: marquee_elapsed,
+                                            speed_px_sec: (marquee_speed * 0.85).max(20.0),
+                                        }),
+                                    ))
                                     .when_some(badge, |r, b| {
                                         r.child(
                                             div()
+                                                .flex_none()
                                                 .px(px(5.0))
                                                 .py(px(1.0))
                                                 .rounded(px(4.0))
@@ -3077,8 +3242,10 @@ impl DynamicIslandWindow {
         let cur_idx = bridge.queue_index.unwrap_or(0);
         let shuffle_on = bridge.shuffle_enabled;
         let repeat_mode = bridge.repeat_mode;
+        let autoplay_on = bridge.autoplay_enabled;
+        let autoplay_loading = bridge.autoplay_loading;
 
-        let upcoming: Vec<(usize, zeflux_core::MediaItem)> = if bridge.queue.is_empty() {
+        let upcoming_queue: Vec<(usize, zeflux_core::MediaItem)> = if bridge.queue.is_empty() {
             Vec::new()
         } else {
             let start = cur_idx.min(bridge.queue.len().saturating_sub(1));
@@ -3087,20 +3254,32 @@ impl DynamicIslandWindow {
                 .iter()
                 .enumerate()
                 .skip(start)
-                .take(5)
                 .map(|(i, item)| (i, item.clone()))
                 .collect()
         };
+        let autoplay_items: Vec<(usize, zeflux_core::MediaItem)> = if autoplay_on {
+            bridge
+                .autoplay_suggestions
+                .iter()
+                .enumerate()
+                .take(16)
+                .map(|(i, item)| (i, item.clone()))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let total_up_next = upcoming_queue.len() + autoplay_items.len();
 
         div()
             .size_full()
             .flex()
             .flex_col()
             .gap(px(6.0))
-            // Queue controls bar: Up Next count + Shuffle + Repeat
+            // Queue controls bar: Up Next count + Autoplay + Shuffle + Repeat
             .child(
                 div()
                     .w_full()
+                    .flex_none()
                     .flex()
                     .flex_row()
                     .items_center()
@@ -3109,7 +3288,7 @@ impl DynamicIslandWindow {
                         div()
                             .text_size(px(11.0))
                             .text_color(pal.text_muted)
-                            .child(format!("{} ({})", s.up_next, bridge.queue.len())),
+                            .child(format!("{} ({})", s.up_next, total_up_next)),
                     )
                     .child(
                         div()
@@ -3117,6 +3296,28 @@ impl DynamicIslandWindow {
                             .flex_row()
                             .items_center()
                             .gap(px(4.0))
+                            .child(
+                                div()
+                                    .id("island-q-autoplay")
+                                    .h(px(22.0))
+                                    .px(px(8.0))
+                                    .rounded_full()
+                                    .bg(if autoplay_on { pal.cta_fill } else { pal.panel })
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if autoplay_on {
+                                        pal.cta_text
+                                    } else {
+                                        pal.text_secondary
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|island, _, _, _| {
+                                        island.push_command(IslandCommand::ToggleAutoplay);
+                                    }))
+                                    .child(s.autoplay),
+                            )
                             .child(
                                 div()
                                     .id("island-q-shuffle")
@@ -3186,106 +3387,247 @@ impl DynamicIslandWindow {
                             ),
                     ),
             )
-            // Queue rows
-            .child(if upcoming.is_empty() {
-                div()
-                    .flex_1()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_size(px(12.0))
-                    .text_color(pal.text_muted)
-                    .child(s.island_queue_empty)
-                    .into_any_element()
-            } else {
-                div()
-                    .flex_1()
-                    .flex()
-                    .flex_col()
-                    .gap(px(3.0))
-                    .overflow_hidden()
-                    .children(upcoming.into_iter().map(|(idx, item)| {
-                        let is_current = bridge.queue_index == Some(idx);
-                        let art = item
-                            .thumbnail_url
-                            .as_deref()
-                            .and_then(|u| self.services.thumbnails.get_circle(u));
-                        div()
-                            .id(SharedString::from(format!("island-q-row-{idx}")))
-                            .w_full()
-                            .h(px(34.0))
-                            .px(px(7.0))
-                            .rounded(px(10.0))
-                            .bg(if is_current { pal.plate } else { rgba(0x00000000).into() })
-                            .hover(|st| st.bg(pal.panel))
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(8.0))
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |island, _, _, _| {
-                                island.push_command(IslandCommand::PlayQueueIndex(idx));
-                            }))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .child(
-                                        div()
-                                            .w(px(24.0))
-                                            .h(px(24.0))
-                                            .flex_none()
-                                            .rounded_full()
-                                            .overflow_hidden()
-                                            .bg(pal.panel)
-                                            .when_some(art, |d, image| {
-                                                d.child(
-                                                    img(image)
-                                                        .size_full()
+            // Scrollable 2-Section Queue + Smart Autoplay Up Next list
+            .child(
+                if upcoming_queue.is_empty() && autoplay_items.is_empty() && !autoplay_loading {
+                    div()
+                        .flex_1()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(12.0))
+                        .text_color(pal.text_muted)
+                        .child(if !autoplay_on && bridge.current_item.is_some() {
+                            s.autoplay_paused_hint
+                        } else {
+                            s.island_queue_empty
+                        })
+                        .into_any_element()
+                } else {
+                    div()
+                        .id("island-queue-scroll")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .track_scroll(&self.queue_scroll)
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_col()
+                                .gap(px(3.0))
+                                // Section 1: Manual Queue (from current track onward)
+                                .children(upcoming_queue.into_iter().map(|(idx, item)| {
+                                    let is_current = bridge.queue_index == Some(idx);
+                                    let art = item
+                                        .thumbnail_url
+                                        .as_deref()
+                                        .and_then(|u| self.services.thumbnails.get_circle(u));
+                                    div()
+                                        .id(SharedString::from(format!("island-q-row-{idx}")))
+                                        .w_full()
+                                        .h(px(34.0))
+                                        .px(px(7.0))
+                                        .rounded(px(10.0))
+                                        .bg(if is_current {
+                                            pal.plate
+                                        } else {
+                                            rgba(0x00000000).into()
+                                        })
+                                        .hover(|st| st.bg(pal.panel))
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(8.0))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |island, _, _, _| {
+                                            island.push_command(IslandCommand::PlayQueueIndex(idx));
+                                        }))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(8.0))
+                                                .child(
+                                                    div()
+                                                        .w(px(24.0))
+                                                        .h(px(24.0))
+                                                        .flex_none()
                                                         .rounded_full()
-                                                        .object_fit(ObjectFit::Cover),
+                                                        .overflow_hidden()
+                                                        .bg(pal.panel)
+                                                        .when_some(art, |d, image| {
+                                                            d.child(
+                                                                img(image)
+                                                                    .size_full()
+                                                                    .rounded_full()
+                                                                    .object_fit(ObjectFit::Cover),
+                                                            )
+                                                        }),
                                                 )
-                                            }),
-                                    )
-                                    .child(
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .flex()
+                                                        .flex_col()
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(11.5))
+                                                                .font_weight(if is_current {
+                                                                    FontWeight::MEDIUM
+                                                                } else {
+                                                                    FontWeight::NORMAL
+                                                                })
+                                                                .text_color(pal.text_primary)
+                                                                .child(clean_clamp(&item.title, 36)),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(10.0))
+                                                                .text_color(pal.text_muted)
+                                                                .child(clean_clamp(
+                                                                    &item.channel,
+                                                                    30,
+                                                                )),
+                                                        ),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(10.0))
+                                                .text_color(pal.text_muted)
+                                                .child(format_duration(item.duration_sec)),
+                                        )
+                                }))
+                                // Section 2: Smart Autoplay Up Next (Auto-Mix / Watch Next)
+                                .when(!autoplay_items.is_empty() || autoplay_loading, |col| {
+                                    col.child(
                                         div()
-                                            .flex_1()
-                                            .min_w_0()
+                                            .w_full()
+                                            .pt(px(5.0))
+                                            .pb(px(2.0))
+                                            .px(px(6.0))
                                             .flex()
-                                            .flex_col()
-                                            .child(
-                                                div()
-                                                    .text_size(px(11.5))
-                                                    .font_weight(if is_current {
-                                                        FontWeight::MEDIUM
-                                                    } else {
-                                                        FontWeight::NORMAL
-                                                    })
-                                                    .text_color(pal.text_primary)
-                                                    .child(clean_clamp(&item.title, 36)),
-                                            )
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_between()
                                             .child(
                                                 div()
                                                     .text_size(px(10.0))
+                                                    .font_weight(FontWeight::MEDIUM)
                                                     .text_color(pal.text_muted)
-                                                    .child(clean_clamp(&item.channel, 30)),
-                                            ),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(10.0))
-                                    .text_color(pal.text_muted)
-                                    .child(format_duration(item.duration_sec)),
-                            )
-                    }))
-                    .into_any_element()
-            })
+                                                    .child(format!(
+                                                        "{} · {}",
+                                                        s.up_next, s.autoplay
+                                                    )),
+                                            )
+                                            .when(autoplay_loading, |r| {
+                                                r.child(
+                                                    div()
+                                                        .text_size(px(10.0))
+                                                        .text_color(pal.text_muted)
+                                                        .child(s.autoplay_loading),
+                                                )
+                                            }),
+                                    )
+                                    .children(autoplay_items.into_iter().map(
+                                        |(idx, item)| {
+                                            let art = item.thumbnail_url.as_deref().and_then(|u| {
+                                                self.services.thumbnails.get_circle(u)
+                                            });
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "island-ap-row-{idx}"
+                                                )))
+                                                .w_full()
+                                                .h(px(34.0))
+                                                .px(px(7.0))
+                                                .rounded(px(10.0))
+                                                .hover(|st| st.bg(pal.panel))
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap(px(8.0))
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(move |island, _, _, _| {
+                                                    island.push_command(
+                                                        IslandCommand::PlayAutoplayIndex(idx),
+                                                    );
+                                                }))
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .flex()
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .gap(px(8.0))
+                                                        .child(
+                                                            div()
+                                                                .w(px(24.0))
+                                                                .h(px(24.0))
+                                                                .flex_none()
+                                                                .rounded_full()
+                                                                .overflow_hidden()
+                                                                .bg(pal.panel)
+                                                                .when_some(art, |d, image| {
+                                                                    d.child(
+                                                                        img(image)
+                                                                            .size_full()
+                                                                            .rounded_full()
+                                                                            .object_fit(
+                                                                                ObjectFit::Cover,
+                                                                            ),
+                                                                    )
+                                                                }),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .flex_1()
+                                                                .min_w_0()
+                                                                .flex()
+                                                                .flex_col()
+                                                                .child(
+                                                                    div()
+                                                                        .text_size(px(11.5))
+                                                                        .text_color(
+                                                                            pal.text_primary,
+                                                                        )
+                                                                        .child(clean_clamp(
+                                                                            &item.title,
+                                                                            36,
+                                                                        )),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .text_size(px(10.0))
+                                                                        .text_color(pal.text_muted)
+                                                                        .child(clean_clamp(
+                                                                            &item.channel,
+                                                                            30,
+                                                                        )),
+                                                                ),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(10.0))
+                                                        .text_color(pal.text_muted)
+                                                        .child(format_duration(item.duration_sec)),
+                                                )
+                                        },
+                                    ))
+                                }),
+                        )
+                        .into_any_element()
+                },
+            )
     }
 
     fn render_tab_ambient(
@@ -4033,9 +4375,33 @@ mod tests {
         let parsed: zeflux_core::AppSettings = serde_json::from_str(legacy_json).unwrap();
         assert!(parsed.dynamic_island_enabled);
         assert_eq!(parsed.dynamic_island_display, DynamicIslandDisplayMode::Primary);
+        assert_eq!(parsed.dynamic_island_display_name, None);
         assert_eq!(parsed.dynamic_island_hover_mode, DynamicIslandHoverMode::Balanced);
         assert!(parsed.dynamic_island_live_activities);
         assert!(parsed.dynamic_island_close_to_background);
+
+        // Specific monitor round-trip
+        let specific_json = r#"{"dynamic_island_display":"Specific","dynamic_island_display_name":"IP2407SG"}"#;
+        let specific: zeflux_core::AppSettings = serde_json::from_str(specific_json).unwrap();
+        assert_eq!(specific.dynamic_island_display, DynamicIslandDisplayMode::Specific);
+        assert_eq!(specific.dynamic_island_display_name.as_deref(), Some("IP2407SG"));
+    }
+
+    #[test]
+    fn pinned_island_stays_fixed_when_focusing_outside_while_click_opened_dismisses() {
+        // Explicitly pinned -> NEVER dismisses on outside click or hover leave
+        assert!(!should_outside_click_dismiss(true, false));
+        assert!(!should_outside_click_dismiss(true, true));
+        assert!(!should_hover_leave_collapse(true, false, false));
+
+        // Opened by click without pinning -> dismisses on outside click, does NOT collapse on hover leave
+        assert!(should_outside_click_dismiss(false, true));
+        assert!(!should_hover_leave_collapse(false, true, false));
+
+        // Opened by hover only -> collapses on hover leave (unless dragging a control)
+        assert!(!should_outside_click_dismiss(false, false));
+        assert!(should_hover_leave_collapse(false, false, false));
+        assert!(!should_hover_leave_collapse(false, false, true));
     }
 
     #[test]

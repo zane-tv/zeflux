@@ -6,8 +6,8 @@ use crate::text::sanitize_display_text;
 use crate::ytdlp::find_ytdlp_binary;
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::Utc;
-use parking_lot::RwLock;
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue, AUTHORIZATION, COOKIE};
+use parking_lot::{Mutex, RwLock};
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue, AUTHORIZATION, COOKIE, SET_COOKIE};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::process::Command;
 use tracing::{debug, warn};
 use uuid::Uuid;
@@ -185,12 +185,24 @@ pub fn build_innertube_auth_headers(
         HeaderValue::from_static("true"),
     );
 
-    if let Some(cookie_hdr) = secrets
-        .cookie_header
+    // Prefer a clean origin-scoped Cookie header built from `netscape_cookies_txt` (stripping
+    // expired entries, third-party Google subdomains, and cross-origin collisions), falling back
+    // to `secrets.cookie_header` when only a raw header is stored.
+    let origin_cookie_hdr = secrets
+        .netscape_cookies_txt
         .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+        .and_then(|ns| build_cookie_header_for_origin(ns, origin))
+        .filter(|s| !s.is_empty());
+
+    let effective_cookie_hdr = origin_cookie_hdr.as_deref().or_else(|| {
+        secrets
+            .cookie_header
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    });
+
+    if let Some(cookie_hdr) = effective_cookie_hdr {
         if let Ok(val) = HeaderValue::from_str(cookie_hdr) {
             headers.insert(COOKIE, val);
         }
@@ -231,6 +243,105 @@ pub struct ParsedNetscapeCookies {
     pub cookie_count: usize,
 }
 
+/// Core Google/YouTube auth cookie names that may be inherited from `.google.com` ONLY when
+/// absent from `.youtube.com` (never importing unrelated Gmail/Drive/Gemini cookies).
+fn is_core_google_auth_cookie(name: &str) -> bool {
+    matches!(
+        name,
+        "SAPISID"
+            | "__Secure-1PAPISID"
+            | "__Secure-3PAPISID"
+            | "SID"
+            | "__Secure-1PSID"
+            | "__Secure-3PSID"
+            | "HSID"
+            | "SSID"
+            | "APISID"
+            | "SIDCC"
+            | "__Secure-1PSIDCC"
+            | "__Secure-3PSIDCC"
+            | "__Secure-1PSIDTS"
+            | "__Secure-3PSIDTS"
+            | "LOGIN_INFO"
+    )
+}
+
+/// Session/rotation cookie names accepted from YouTube HTTP `Set-Cookie` responses.
+fn is_rotatable_youtube_cookie(name: &str) -> bool {
+    is_core_google_auth_cookie(name)
+        || matches!(name, "PREF" | "VISITOR_INFO1_LIVE" | "YSC" | "SOCS" | "GPS")
+}
+
+/// Build an origin-scoped `Cookie:` header string from a Netscape `cookies.txt` payload:
+/// - `https://www.youtube.com`: prefers `www.youtube.com` > `.youtube.com` (ignores `music.youtube.com`)
+/// - `https://music.youtube.com`: prefers `music.youtube.com` > `.youtube.com`
+/// - Strictly prefers root path `/` over subpaths (`/embed`, etc.), drops expired entries,
+///   and NEVER injects unrelated `mail.google.com` / `drive.google.com` / `gemini.google.com` cookies.
+pub fn build_cookie_header_for_origin(raw: &str, origin: &str) -> Option<String> {
+    let now = Utc::now().timestamp();
+    let is_music = origin.contains("music.youtube.com");
+    let mut selected: HashMap<String, (u8, String)> = HashMap::new();
+
+    for raw_line in raw.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let line = if let Some(rest) = trimmed.strip_prefix("#HttpOnly_") {
+            rest
+        } else if trimmed.starts_with('#') {
+            continue;
+        } else {
+            trimmed
+        };
+        let parts: Vec<&str> = line.split('\t').collect();
+        if parts.len() < 7 {
+            continue;
+        }
+        let domain = parts[0].trim().to_ascii_lowercase();
+        let path = parts[2].trim();
+        let expires: i64 = parts[4].trim().parse().unwrap_or(0);
+        let name = parts[5].trim();
+        let value = parts[6].trim();
+
+        if name.is_empty() || value.is_empty() {
+            continue;
+        }
+        if expires > 0 && expires < now {
+            continue;
+        }
+
+        let Some(base_priority) = domain_priority_for_origin(&domain, name, is_music) else {
+            continue;
+        };
+        // Root path `/` strictly outranks subpath cookies (e.g. `/embed`, `/s/player`).
+        let path_bonus = if path == "/" || path.is_empty() { 10 } else { 0 };
+        let score = base_priority + path_bonus;
+
+        match selected.get(name) {
+            Some((existing_score, _)) if *existing_score >= score => {}
+            _ => {
+                selected.insert(name.to_string(), (score, value.to_string()));
+            }
+        }
+    }
+
+    if selected.is_empty() {
+        return None;
+    }
+
+    let mut pairs: Vec<(&String, &String)> = selected.iter().map(|(k, (_, v))| (k, v)).collect();
+    pairs.sort_by(|a, b| a.0.cmp(b.0));
+
+    Some(
+        pairs
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join("; "),
+    )
+}
+
 /// Parse a Netscape HTTP Cookie File (`cookies.txt`, including `#HttpOnly_` entries),
 /// extracting YouTube/Google cookies, `SAPISID` / `__Secure-3PAPISID`, and a cleaned Netscape
 /// subset safe for encrypted Keychain storage and transient `yt-dlp --cookies` passes.
@@ -238,6 +349,7 @@ pub fn parse_netscape_cookies_txt(raw: &str) -> Result<ParsedNetscapeCookies> {
     let now = Utc::now().timestamp();
     let mut selected: HashMap<String, (u8, String)> = HashMap::new();
     let mut netscape_lines = vec!["# Netscape HTTP Cookie File".to_string()];
+    let mut seen_netscape_keys: HashMap<(String, String, String), usize> = HashMap::new();
 
     for raw_line in raw.lines() {
         let trimmed = raw_line.trim();
@@ -258,6 +370,7 @@ pub fn parse_netscape_cookies_txt(raw: &str) -> Result<ParsedNetscapeCookies> {
         }
 
         let domain = parts[0].trim().to_ascii_lowercase();
+        let path = parts[2].trim();
         let expires: i64 = parts[4].trim().parse().unwrap_or(0);
         let name = parts[5].trim();
         let value = parts[6].trim();
@@ -269,17 +382,28 @@ pub fn parse_netscape_cookies_txt(raw: &str) -> Result<ParsedNetscapeCookies> {
             continue;
         }
 
-        let priority = match domain_priority(&domain) {
-            Some(p) => p,
-            None => continue,
-        };
+        if is_allowed_netscape_domain(&domain, name) {
+            let dedup_key = (domain.clone(), path.to_string(), name.to_string());
+            if let std::collections::hash_map::Entry::Vacant(e) =
+                seen_netscape_keys.entry(dedup_key)
+            {
+                e.insert(netscape_lines.len());
+                netscape_lines.push(trimmed.to_string());
+            }
+        } else {
+            continue;
+        }
 
-        netscape_lines.push(trimmed.to_string());
+        let Some(base_priority) = domain_priority_for_origin(&domain, name, false) else {
+            continue;
+        };
+        let path_bonus = if path == "/" || path.is_empty() { 10 } else { 0 };
+        let score = base_priority + path_bonus;
 
         match selected.get(name) {
-            Some((existing_p, _)) if *existing_p >= priority => {}
+            Some((existing_score, _)) if *existing_score >= score => {}
             _ => {
-                selected.insert(name.to_string(), (priority, value.to_string()));
+                selected.insert(name.to_string(), (score, value.to_string()));
             }
         }
     }
@@ -312,22 +436,177 @@ pub fn parse_netscape_cookies_txt(raw: &str) -> Result<ParsedNetscapeCookies> {
     })
 }
 
-fn domain_priority(domain: &str) -> Option<u8> {
-    if domain == "music.youtube.com" || domain == ".music.youtube.com" {
-        Some(4)
-    } else if domain == "www.youtube.com" || domain == "youtube.com" || domain == ".youtube.com" {
-        Some(3)
-    } else if domain == "google.com" || domain == ".google.com" {
-        Some(2)
-    } else if domain.ends_with(".youtube.com")
-        || domain.ends_with(".google.com")
-        || domain.ends_with(".googleusercontent.com")
+fn is_allowed_netscape_domain(domain: &str, name: &str) -> bool {
+    domain == "music.youtube.com"
+        || domain == ".music.youtube.com"
+        || domain == "www.youtube.com"
+        || domain == "youtube.com"
+        || domain == ".youtube.com"
+        || domain.ends_with(".youtube.com")
         || domain == "youtu.be"
+        || ((domain == "google.com" || domain == ".google.com" || domain == "accounts.google.com")
+            && is_core_google_auth_cookie(name))
+}
+
+fn domain_priority_for_origin(domain: &str, name: &str, for_music: bool) -> Option<u8> {
+    if for_music {
+        if domain == "music.youtube.com" || domain == ".music.youtube.com" {
+            Some(5)
+        } else if domain == ".youtube.com" || domain == "youtube.com" {
+            Some(4)
+        } else if (domain == "google.com" || domain == ".google.com")
+            && is_core_google_auth_cookie(name)
+        {
+            Some(1)
+        } else {
+            None
+        }
+    } else if domain == "www.youtube.com" {
+        Some(5)
+    } else if domain == ".youtube.com" || domain == "youtube.com" {
+        Some(4)
+    } else if (domain == "google.com" || domain == ".google.com")
+        && is_core_google_auth_cookie(name)
     {
         Some(1)
     } else {
         None
     }
+}
+
+/// Merge rotated `Set-Cookie` headers from a YouTube HTTP response into `cookie_header` and
+/// `netscape_cookies_txt`. Returns `(any_updated, auth_cookie_rotated)`.
+pub fn merge_set_cookies_into_secrets(
+    secrets: &mut AuthSecrets,
+    origin: &str,
+    resp_headers: &HeaderMap,
+) -> (bool, bool) {
+    let mut updates: Vec<(String, String, Option<String>)> = Vec::new();
+    for hdr in resp_headers.get_all(SET_COOKIE) {
+        let Ok(raw) = hdr.to_str() else {
+            continue;
+        };
+        let mut parts = raw.split(';');
+        let Some(first) = parts.next() else {
+            continue;
+        };
+        let Some((raw_name, raw_val)) = first.trim().split_once('=') else {
+            continue;
+        };
+        let name = raw_name.trim();
+        let val = raw_val.trim();
+        if name.is_empty() || val.is_empty() || !is_rotatable_youtube_cookie(name) {
+            continue;
+        }
+        // Ignore deletion cookies (`Max-Age=0` or `value=deleted`)
+        let mut deleted = val.eq_ignore_ascii_case("deleted");
+        let mut domain_override: Option<String> = None;
+        for attr in parts {
+            let trimmed = attr.trim();
+            if let Some((k, v)) = trimmed.split_once('=') {
+                if k.trim().eq_ignore_ascii_case("max-age") && v.trim() == "0" {
+                    deleted = true;
+                } else if k.trim().eq_ignore_ascii_case("domain") {
+                    let d = v.trim().to_ascii_lowercase();
+                    if d.ends_with("youtube.com") {
+                        domain_override = Some(d);
+                    }
+                }
+            }
+        }
+        if !deleted {
+            updates.push((name.to_string(), val.to_string(), domain_override));
+        }
+    }
+
+    if updates.is_empty() {
+        return (false, false);
+    }
+
+    let mut any_changed = false;
+    let mut auth_rotated = false;
+    let _ = origin;
+    let default_dom = ".youtube.com";
+
+    // 1. Update flat `cookie_header`
+    let mut pairs: HashMap<String, String> = secrets
+        .cookie_header
+        .as_deref()
+        .unwrap_or("")
+        .split(';')
+        .filter_map(|seg| {
+            let (k, v) = seg.trim().split_once('=')?;
+            let k = k.trim();
+            let v = v.trim();
+            (!k.is_empty() && !v.is_empty()).then(|| (k.to_string(), v.to_string()))
+        })
+        .collect();
+
+    for (name, val, _) in &updates {
+        if pairs.get(name).map(String::as_str) != Some(val.as_str()) {
+            pairs.insert(name.clone(), val.clone());
+            any_changed = true;
+            if is_core_google_auth_cookie(name) {
+                auth_rotated = true;
+            }
+        }
+    }
+
+    if !any_changed {
+        return (false, false);
+    }
+
+    let mut sorted: Vec<(&String, &String)> = pairs.iter().collect();
+    sorted.sort_by(|a, b| a.0.cmp(b.0));
+    secrets.cookie_header = Some(
+        sorted
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join("; "),
+    );
+    if let Some(sap) = pairs
+        .get("SAPISID")
+        .or_else(|| pairs.get("__Secure-3PAPISID"))
+        .or_else(|| pairs.get("__Secure-1PAPISID"))
+    {
+        secrets.sapisid = Some(sap.clone());
+    }
+
+    // 2. Update `netscape_cookies_txt` entries in place (or append if missing)
+    if let Some(ref existing_ns) = secrets.netscape_cookies_txt {
+        let mut lines: Vec<String> = existing_ns.lines().map(str::to_string).collect();
+        for (name, val, dom_opt) in &updates {
+            let dom = dom_opt.as_deref().unwrap_or(default_dom);
+            let new_line = format!("{dom}\tTRUE\t/\tTRUE\t0\t{name}\t{val}");
+            let mut replaced = false;
+            for line in &mut lines {
+                let body = line.trim().strip_prefix("#HttpOnly_").unwrap_or(line.trim());
+                let cols: Vec<&str> = body.split('\t').collect();
+                if cols.len() >= 7
+                    && cols[5].trim() == name.as_str()
+                    && cols[0].trim().to_ascii_lowercase().ends_with("youtube.com")
+                {
+                    let prefix = if line.trim().starts_with("#HttpOnly_") {
+                        "#HttpOnly_"
+                    } else {
+                        ""
+                    };
+                    *line = format!(
+                        "{prefix}{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                        cols[0], cols[1], cols[2], cols[3], cols[4], name, val
+                    );
+                    replaced = true;
+                }
+            }
+            if !replaced {
+                lines.push(new_line);
+            }
+        }
+        secrets.netscape_cookies_txt = Some(lines.join("\n") + "\n");
+    }
+
+    (any_changed, auth_rotated)
 }
 
 const NETSCAPE_COOKIE_HEADER: &str = "# Netscape HTTP Cookie File\n";
@@ -633,12 +912,18 @@ pub struct AuthManager {
     inner: Arc<AuthManagerInner>,
 }
 
+const AUTO_REFRESH_COOLDOWN: Duration = Duration::from_secs(300);
+
 struct AuthManagerInner {
     store: Arc<ZefluxStore>,
     keychain: KeychainStore,
     http: Client,
     incognito: RwLock<bool>,
     cached_secrets: RwLock<HashMap<String, AuthSecrets>>,
+    session_expired: RwLock<bool>,
+    last_auto_refresh: Mutex<Option<Instant>>,
+    last_successful_refresh: Mutex<Option<Instant>>,
+    refresh_lock: tokio::sync::Mutex<()>,
 }
 
 impl std::fmt::Debug for AuthManager {
@@ -669,6 +954,10 @@ impl AuthManager {
                 http,
                 incognito: RwLock::new(initial_incognito),
                 cached_secrets: RwLock::new(HashMap::new()),
+                session_expired: RwLock::new(false),
+                last_auto_refresh: Mutex::new(None),
+                last_successful_refresh: Mutex::new(None),
+                refresh_lock: tokio::sync::Mutex::new(()),
             }),
         }
     }
@@ -695,10 +984,189 @@ impl AuthManager {
     /// Toggle Incognito Mode and persist it in `AppSettings`.
     pub fn set_incognito(&self, enabled: bool) {
         *self.inner.incognito.write() = enabled;
+        if enabled {
+            *self.inner.session_expired.write() = false;
+        }
         if let Ok(mut settings) = self.inner.store.load_app_settings() {
             settings.incognito_mode = enabled;
             let _ = self.inner.store.save_app_settings(&settings);
         }
+    }
+
+    /// Whether YouTube recently rejected the active signed-in session (`logged_in == 0`)
+    /// and automatic cookie refresh could not restore it.
+    pub fn is_session_expired(&self) -> bool {
+        if self.is_incognito() || self.active_account().is_none() {
+            return false;
+        }
+        *self.inner.session_expired.read()
+    }
+
+    /// Update the active session-expired flag (cleared automatically on any `logged_in == 1`
+    /// response, account switch, or fresh sign-in).
+    pub fn set_session_expired(&self, expired: bool) {
+        *self.inner.session_expired.write() = expired;
+    }
+
+    /// Apply any rotated YouTube session `Set-Cookie` headers from an InnerTube response into
+    /// the active account's in-memory cache (and Keychain if critical auth cookies rotated).
+    pub fn apply_response_set_cookies(&self, origin: &str, resp_headers: &HeaderMap) {
+        if self.is_incognito() {
+            return;
+        }
+        let Some(account) = self.active_account() else {
+            return;
+        };
+        let Some(mut secrets) = self.active_secrets() else {
+            return;
+        };
+        let (changed, auth_rotated) =
+            merge_set_cookies_into_secrets(&mut secrets, origin, resp_headers);
+        if !changed {
+            return;
+        }
+        self.inner
+            .cached_secrets
+            .write()
+            .insert(account.keychain_key.clone(), secrets.clone());
+        if auth_rotated {
+            if let Err(err) = self
+                .inner
+                .keychain
+                .save_secrets(&account.keychain_key, &secrets)
+            {
+                debug!("Deferred Keychain persistence for rotated YouTube cookie: {err}");
+            }
+        }
+    }
+
+    /// Attempt a single-flight, cooldown-guarded automatic cookie refresh from the active
+    /// account's browser (`AuthMethod::BrowserSession(browser)`) after YouTube reports
+    /// `logged_in == 0`. Returns `Ok(true)` if fresh cookies were loaded and verified.
+    pub async fn try_refresh_active_browser_session(&self) -> Result<bool> {
+        if self.is_incognito() {
+            return Ok(false);
+        }
+        let _guard = self.inner.refresh_lock.lock().await;
+
+        // If a sibling concurrent request (e.g. Watch + Listen at startup) JUST succeeded
+        // in refreshing the session, immediately report true so the caller retries with fresh headers.
+        if let Some(last_ok) = *self.inner.last_successful_refresh.lock() {
+            if last_ok.elapsed() < Duration::from_secs(20) && !*self.inner.session_expired.read() {
+                return Ok(true);
+            }
+        }
+
+        if let Some(last_try) = *self.inner.last_auto_refresh.lock() {
+            if last_try.elapsed() < AUTO_REFRESH_COOLDOWN {
+                return Ok(false);
+            }
+        }
+
+        let Some(account) = self.active_account() else {
+            return Ok(false);
+        };
+        let browser = match account.auth_method {
+            AuthMethod::BrowserSession(b) => Some(b),
+            _ => self.active_secrets().and_then(|s| s.browser_source),
+        };
+        let Some(browser) = browser else {
+            *self.inner.session_expired.write() = true;
+            return Ok(false);
+        };
+
+        *self.inner.last_auto_refresh.lock() = Some(Instant::now());
+        match self.refresh_account_from_browser_unlocked(&account, browser).await {
+            Ok(Some(_profile)) => {
+                *self.inner.session_expired.write() = false;
+                *self.inner.last_successful_refresh.lock() = Some(Instant::now());
+                Ok(true)
+            }
+            Ok(None) => {
+                *self.inner.session_expired.write() = true;
+                Ok(false)
+            }
+            Err(err) => {
+                warn!(
+                    "Automatic browser cookie refresh from {} failed: {err}",
+                    browser.label()
+                );
+                *self.inner.session_expired.write() = true;
+                Ok(false)
+            }
+        }
+    }
+
+    /// Manually refresh the active account's session cookies from its source browser
+    /// (bypassing the automatic cooldown).
+    pub async fn refresh_active_session_from_browser(&self) -> Result<AccountProfile> {
+        let _guard = self.inner.refresh_lock.lock().await;
+        let account = self
+            .active_account()
+            .ok_or_else(|| anyhow!("No active signed-in YouTube account"))?;
+        let browser = match account.auth_method {
+            AuthMethod::BrowserSession(b) => Some(b),
+            _ => self.active_secrets().and_then(|s| s.browser_source),
+        }
+        .ok_or_else(|| {
+            anyhow!("Active account was not imported from a browser. Please sign in again.")
+        })?;
+
+        *self.inner.last_auto_refresh.lock() = Some(Instant::now());
+        match self.refresh_account_from_browser_unlocked(&account, browser).await? {
+            Some(profile) => {
+                *self.inner.session_expired.write() = false;
+                *self.inner.last_successful_refresh.lock() = Some(Instant::now());
+                Ok(profile)
+            }
+            None => {
+                *self.inner.session_expired.write() = true;
+                bail!(
+                    "{} is currently signed in to a different YouTube account. Switch accounts in {} or sign in again.",
+                    browser.label(),
+                    browser.label()
+                )
+            }
+        }
+    }
+
+    async fn refresh_account_from_browser_unlocked(
+        &self,
+        account: &AccountProfile,
+        browser: BrowserKind,
+    ) -> Result<Option<AccountProfile>> {
+        let raw_cookies = extract_browser_cookies_netscape(browser).await?;
+        let parsed = parse_netscape_cookies_txt(&raw_cookies)?;
+        let secrets = AuthSecrets {
+            cookie_header: Some(parsed.cookie_header),
+            sapisid: parsed.sapisid,
+            netscape_cookies_txt: Some(parsed.filtered_netscape_txt),
+            oauth_access_token: None,
+            oauth_refresh_token: None,
+            oauth_expires_at: None,
+            browser_source: Some(browser),
+        };
+        let identity = self.fetch_account_identity(&secrets).await?;
+
+        // Guard multi-account setups: don't silently overwrite account A with cookies from account B
+        // unless this is the only stored account.
+        let account_count = self.inner.store.list_accounts().map(|v| v.len()).unwrap_or(1);
+        if account_count > 1 {
+            if let (Some(a_cid), Some(b_cid)) =
+                (account.channel_id.as_deref(), identity.channel_id.as_deref())
+            {
+                if a_cid != b_cid {
+                    return Ok(None);
+                }
+            }
+        }
+
+        let profile = self.persist_authenticated_account(
+            identity,
+            secrets,
+            AuthMethod::BrowserSession(browser),
+        )?;
+        Ok(Some(profile))
     }
 
     /// List all stored YouTube accounts (active account first).
@@ -715,6 +1183,9 @@ impl AuthManager {
     /// Switch the active account by `account_id`.
     pub fn switch_account(&self, account_id: &str) -> Result<Option<AccountProfile>> {
         if self.inner.store.set_active_account(account_id)? {
+            *self.inner.session_expired.write() = false;
+            *self.inner.last_auto_refresh.lock() = None;
+            *self.inner.last_successful_refresh.lock() = None;
             self.inner.store.get_active_account()
         } else {
             Ok(None)
@@ -728,6 +1199,9 @@ impl AuthManager {
             let _ = self.inner.keychain.delete_secrets(&acct.keychain_key);
             self.inner.cached_secrets.write().remove(&acct.keychain_key);
         }
+        *self.inner.session_expired.write() = false;
+        *self.inner.last_auto_refresh.lock() = None;
+        *self.inner.last_successful_refresh.lock() = None;
         self.inner.store.delete_account(account_id)
     }
 
@@ -849,9 +1323,8 @@ impl AuthManager {
             "context": {
                 "client": {
                     "clientName": "WEB",
-                    "clientVersion": "2.20251201.00.00",
-                    "hl": "en",
-                    "gl": "US"
+                    "clientVersion": "2.20260401.00.00",
+                    "hl": "en"
                 }
             },
             "deviceTheme": "DEVICE_THEME_SUPPORTED",
@@ -864,6 +1337,8 @@ impl AuthManager {
             .post(ACCOUNT_MENU_URL)
             .header("Origin", YOUTUBE_ORIGIN)
             .header("Referer", "https://www.youtube.com/")
+            .header("X-YouTube-Client-Name", "1")
+            .header("X-YouTube-Client-Version", "2.20260401.00.00")
             .headers(headers)
             .json(&body)
             .send()
@@ -1039,6 +1514,8 @@ impl AuthManager {
         };
 
         self.inner.store.upsert_account(&profile)?;
+        *self.inner.session_expired.write() = false;
+        *self.inner.last_successful_refresh.lock() = Some(Instant::now());
         Ok(profile)
     }
 }
@@ -1990,5 +2467,83 @@ mod tests {
             "Use 1-click Paste Cookie / cURL on Windows.",
         );
         assert!(passthrough.contains("Paste Cookie / cURL"));
+    }
+
+    #[test]
+    fn origin_cookie_header_isolates_domains_prefers_root_path_and_excludes_unrelated_google() {
+        let raw = "\
+# Netscape HTTP Cookie File
+mail.google.com\tFALSE\t/\tTRUE\t0\tCOMPASS\tgmail_junk
+drive.google.com\tFALSE\t/\tTRUE\t0\tOSID\tdrive_junk
+.google.com\tTRUE\t/\tTRUE\t0\tSAPISID\tgoogle_sapisid
+.google.com\tTRUE\t/\tTRUE\t0\tNID\tgoogle_non_auth
+.youtube.com\tTRUE\t/embed\tTRUE\t0\tVISITOR_INFO1_LIVE\tembed_visitor
+.youtube.com\tTRUE\t/\tTRUE\t0\tVISITOR_INFO1_LIVE\troot_visitor
+.youtube.com\tTRUE\t/\tTRUE\t0\tSAPISID\tyt_sapisid
+.youtube.com\tTRUE\t/\tTRUE\t0\tSID\tyt_sid
+music.youtube.com\tFALSE\t/\tTRUE\t0\tPREF\tmusic_pref
+www.youtube.com\tFALSE\t/\tTRUE\t0\tPREF\tweb_pref
+";
+        let web_hdr = build_cookie_header_for_origin(raw, YOUTUBE_ORIGIN).unwrap();
+        assert!(web_hdr.contains("SAPISID=yt_sapisid"));
+        assert!(web_hdr.contains("VISITOR_INFO1_LIVE=root_visitor"));
+        assert!(web_hdr.contains("PREF=web_pref"));
+        assert!(!web_hdr.contains("music_pref"));
+        assert!(!web_hdr.contains("COMPASS"));
+        assert!(!web_hdr.contains("OSID"));
+        assert!(!web_hdr.contains("NID"));
+
+        let music_hdr = build_cookie_header_for_origin(raw, YOUTUBE_MUSIC_ORIGIN).unwrap();
+        assert!(music_hdr.contains("SAPISID=yt_sapisid"));
+        assert!(music_hdr.contains("PREF=music_pref"));
+        assert!(!music_hdr.contains("web_pref"));
+        assert!(!music_hdr.contains("COMPASS"));
+    }
+
+    #[test]
+    fn merges_rotated_set_cookies_into_secrets() {
+        let mut secrets = AuthSecrets {
+            cookie_header: Some("SAPISID=sap1; SIDCC=old_sidcc; __Secure-1PSIDTS=old_ts".into()),
+            sapisid: Some("sap1".into()),
+            netscape_cookies_txt: Some(
+                "# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\tSIDCC\told_sidcc\n.youtube.com\tTRUE\t/\tTRUE\t0\t__Secure-1PSIDTS\told_ts\n"
+                    .into(),
+            ),
+            ..Default::default()
+        };
+        let mut resp = HeaderMap::new();
+        resp.append(
+            SET_COOKIE,
+            HeaderValue::from_static("SIDCC=new_sidcc_999; Domain=.youtube.com; Path=/; Secure"),
+        );
+        resp.append(
+            SET_COOKIE,
+            HeaderValue::from_static("__Secure-1PSIDTS=new_ts_888; Domain=.youtube.com; Path=/; Secure"),
+        );
+        resp.append(
+            SET_COOKIE,
+            HeaderValue::from_static("YSC=deleted; Max-Age=0; Domain=.youtube.com; Path=/"),
+        );
+
+        let (changed, auth_rotated) =
+            merge_set_cookies_into_secrets(&mut secrets, YOUTUBE_ORIGIN, &resp);
+        assert!(changed);
+        assert!(auth_rotated);
+        assert!(secrets
+            .cookie_header
+            .as_deref()
+            .unwrap()
+            .contains("SIDCC=new_sidcc_999"));
+        assert!(secrets
+            .cookie_header
+            .as_deref()
+            .unwrap()
+            .contains("__Secure-1PSIDTS=new_ts_888"));
+        assert!(!secrets.cookie_header.as_deref().unwrap().contains("YSC=deleted"));
+        assert!(secrets
+            .netscape_cookies_txt
+            .as_deref()
+            .unwrap()
+            .contains("SIDCC\tnew_sidcc_999"));
     }
 }

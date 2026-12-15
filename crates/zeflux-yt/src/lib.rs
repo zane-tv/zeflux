@@ -30,9 +30,9 @@ use zeflux_core::{
 };
 
 pub use auth::{
-    build_full_sapisid_authorization, build_innertube_auth_headers, build_sapisidhash,
-    detect_ytdlp_python_interpreter, format_browser_cookie_error,
-    format_native_cookie_fallback_error, parse_account_menu_json,
+    build_cookie_header_for_origin, build_full_sapisid_authorization, build_innertube_auth_headers,
+    build_sapisidhash, detect_ytdlp_python_interpreter, format_browser_cookie_error,
+    format_native_cookie_fallback_error, merge_set_cookies_into_secrets, parse_account_menu_json,
     parse_cookie_header_or_curl_to_netscape, parse_netscape_cookies_txt, parse_shebang_python_line,
     sha1_hex, split_browser_spec, AccountIdentity, AuthManager, DeviceCodePollStatus,
     DeviceCodeSession, OAuthClientConfig, ParsedNetscapeCookies, TempCookieFile,
@@ -57,12 +57,13 @@ pub use http::{
 };
 pub use innertube::{
     apply_channel_sort_fallback, build_gvs_reachability_range, canonical_16_9_thumbnail,
-    extract_channel_sort_tokens, extract_continuation_token, extract_playlist_id,
-    extract_stream_url_expiry, has_playlist_error_alert, is_letterboxed_4_3_thumbnail,
-    is_resolved_media_fresh, is_stream_url_fresh, is_valid_video_id, parse_duration_text,
-    parse_innertube_player_json, parse_view_count, parse_visitor_data_json,
-    parse_watch_next_up_next_json, parse_youtube_playlist_page_json, parse_youtube_url,
-    search_sort_params, select_best_16_9_thumbnail, should_follow_lazy_continuation,
+    extract_channel_sort_tokens, extract_continuation_token, extract_home_filter_chips,
+    extract_playlist_id, extract_stream_url_expiry, has_playlist_error_alert,
+    is_letterboxed_4_3_thumbnail, is_resolved_media_fresh, is_response_logged_in,
+    is_stream_url_fresh, is_valid_video_id, parse_duration_text, parse_innertube_player_json,
+    parse_view_count, parse_visitor_data_json, parse_watch_next_up_next_json,
+    parse_youtube_playlist_page_json, parse_youtube_url, search_sort_params,
+    select_best_16_9_thumbnail, should_follow_lazy_continuation,
     stream_url_needs_reachability_probe, upgrade_thumbnail_url, watch_filter_search_spec,
     ChannelPageData, InnerTubeClient, PagedFeed, ParsedYouTubeUrl, ResolvedPlaylistPage,
     UpNextPage,
@@ -328,7 +329,15 @@ impl ZefluxYt {
     /// Attach or replace the active `AuthManager` (visible immediately across all clones).
     pub fn set_auth(&self, auth: AuthManager) {
         *self.auth.write() = Some(auth);
+        self.innertube.invalidate_home_filter_chips();
         self.invalidate_stream_cache();
+    }
+
+    /// Update the InnerTube `hl` language hint across Watch, Listen, and Sync clients.
+    pub fn set_locale_hl(&self, hl: &str) {
+        self.innertube.set_locale_hl(hl);
+        self.sync.set_locale_hl(hl);
+        self.innertube.invalidate_home_filter_chips();
     }
 
     /// Return the single shared HTTP/2 connection pool used by all `ZefluxYt` sub-clients.
@@ -438,47 +447,45 @@ impl ZefluxYt {
 
     /// Fetch the live Watch Home video feed (personalized `FEwhat_to_watch` when signed in & not Incognito).
     pub async fn fetch_watch_feed(&self) -> Result<Vec<MediaItem>> {
-        let headers = self.auth_headers(YOUTUBE_ORIGIN);
-        self.innertube.fetch_watch_feed_with_headers(&headers).await
+        Ok(self.fetch_watch_feed_paged(None).await?.items)
     }
 
-    /// Paginated Watch Home feed for Infinite Scroll (supports InnerTube continuation + discovery fallback).
+    /// Paginated Watch Home feed for Infinite Scroll (supports InnerTube continuation + automatic
+    /// browser cookie refresh when YouTube reports `logged_in == 0`).
     pub async fn fetch_watch_feed_paged(&self, continuation: Option<&str>) -> Result<PagedFeed> {
-        let headers = self.auth_headers(YOUTUBE_ORIGIN);
+        let auth_mgr = self.auth.read().clone();
         self.innertube
-            .fetch_watch_feed_paged_with_headers(continuation, &headers)
+            .fetch_watch_feed_paged_with_auth(continuation, auth_mgr.as_ref())
             .await
     }
 
     /// Paginated server-backed Watch Filter feed:
     /// - `0` (`All` / `Tất cả`): `fetch_watch_feed_paged(continuation)`
-    /// - `1` (`Music` / `Âm nhạc`): live YouTube Music / official MV video feed (`is_music = true`)
-    /// - `2` (`Live` / `Trực tiếp`): live YouTube broadcasts (`params: "EgJAAQ%3D%3D"`, `is_live = true`)
-    /// - `3` (`Long` / `Video dài`): live long-form videos `> 20 min` (`params: "EgIYAg%3D%3D"`)
+    /// - `1` (`Music` / `Âm nhạc`): account-personalized Watch Music chip / YT Music Home (`is_music = true`)
+    /// - `2` (`Live` / `Trực tiếp`): account-personalized Watch Live chip / subscribed live streams (`is_live = true`)
+    /// - `3` (`Long` / `Video dài`): account-personalized long-form videos (`>= 20 min`) from Watch Home
     pub async fn fetch_watch_filter_feed_paged(
         &self,
         filter_idx: usize,
         continuation: Option<&str>,
     ) -> Result<PagedFeed> {
-        let headers = self.auth_headers(YOUTUBE_ORIGIN);
+        let auth_mgr = self.auth.read().clone();
         self.innertube
-            .fetch_watch_filter_feed_paged_with_headers(filter_idx, continuation, &headers)
+            .fetch_watch_filter_feed_paged_with_auth(filter_idx, continuation, auth_mgr.as_ref())
             .await
     }
 
     /// Fetch the live Listen Home music feed (personalized `FEmusic_home` Supermix/Quick Picks when signed in & not Incognito).
     pub async fn fetch_listen_feed(&self) -> Result<Vec<MediaItem>> {
-        let headers = self.auth_headers(YOUTUBE_MUSIC_ORIGIN);
-        self.innertube
-            .fetch_listen_feed_with_headers(&headers)
-            .await
+        Ok(self.fetch_listen_feed_paged(None).await?.items)
     }
 
-    /// Paginated Listen Home feed for Infinite Scroll (`WEB_REMIX` continuation + music discovery fallback).
+    /// Paginated Listen Home feed for Infinite Scroll (`WEB_REMIX` continuation + automatic
+    /// browser cookie refresh when YouTube Music reports `logged_in == 0`).
     pub async fn fetch_listen_feed_paged(&self, continuation: Option<&str>) -> Result<PagedFeed> {
-        let headers = self.auth_headers(YOUTUBE_MUSIC_ORIGIN);
+        let auth_mgr = self.auth.read().clone();
         self.innertube
-            .fetch_listen_feed_paged_with_headers(continuation, &headers)
+            .fetch_listen_feed_paged_with_auth(continuation, auth_mgr.as_ref())
             .await
     }
 
@@ -871,8 +878,8 @@ impl ZefluxYt {
         limit: usize,
     ) -> Result<UpNextPage> {
         let effective_limit = limit.clamp(1, 50);
+        let auth_mgr = self.auth.read().clone();
         if prefer_music {
-            let auth_mgr = self.auth.read().clone();
             let music_res = self
                 .sync
                 .fetch_radio_up_next(video_id, continuation, effective_limit, auth_mgr.as_ref())
@@ -881,14 +888,13 @@ impl ZefluxYt {
                 Ok(page) if !page.items.is_empty() || continuation.is_some() => return Ok(page),
                 Ok(_) | Err(_) if continuation.is_none() => {
                     // Fallback to Watch Next when a non-music video is played in Audio Studio.
-                    let headers = self.auth_headers(YOUTUBE_ORIGIN);
                     return self
                         .innertube
-                        .fetch_watch_next_up_next_with_headers(
+                        .fetch_watch_next_up_next_with_auth(
                             video_id,
                             None,
                             effective_limit,
-                            &headers,
+                            auth_mgr.as_ref(),
                         )
                         .await;
                 }
@@ -897,13 +903,12 @@ impl ZefluxYt {
             }
         }
 
-        let headers = self.auth_headers(YOUTUBE_ORIGIN);
         self.innertube
-            .fetch_watch_next_up_next_with_headers(
+            .fetch_watch_next_up_next_with_auth(
                 video_id,
                 continuation,
                 effective_limit,
-                &headers,
+                auth_mgr.as_ref(),
             )
             .await
     }
@@ -1381,6 +1386,7 @@ impl ZefluxYt {
         self.sponsor_cache.write().clear();
         self.lyrics_cache.write().clear();
         self.channel_sort_cache.write().clear();
+        self.innertube.invalidate_home_filter_chips();
     }
 
     /// Purge expired / near-expiry entries across stream & metadata caches and shrink map

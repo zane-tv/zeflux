@@ -65,6 +65,7 @@ pub enum IconKind {
     ShieldCheck,
     Shuffle,
     Sort,
+    Display,
 }
 
 /// Render a vector icon at exact `icon_size` pixels in `color`.
@@ -888,6 +889,20 @@ pub fn paint_icon(window: &mut Window, bounds: Bounds<Pixels>, kind: IconKind, c
             b.line_to(pt(0.74, 0.52));
             b.move_to(pt(0.50, 0.52));
             b.line_to(pt(0.50, 0.84));
+            paint_stroke(window, b);
+        }
+        IconKind::Display => {
+            // Minimalist monitor frame + center stand
+            let mut b = PathBuilder::stroke(sw);
+            b.move_to(pt(0.16, 0.22));
+            b.line_to(pt(0.84, 0.22));
+            b.line_to(pt(0.84, 0.66));
+            b.line_to(pt(0.16, 0.66));
+            b.close();
+            b.move_to(pt(0.50, 0.66));
+            b.line_to(pt(0.50, 0.80));
+            b.move_to(pt(0.32, 0.80));
+            b.line_to(pt(0.68, 0.80));
             paint_stroke(window, b);
         }
         IconKind::Send => {

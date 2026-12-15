@@ -239,6 +239,11 @@ pub fn render_watch_view(
                         .flex()
                         .flex_col()
                         .gap(px(28.0))
+                .when(shell.is_account_session_expired(), |col| {
+                    col.child(super::render_session_expired_banner(
+                        shell, "watch", palette, cx,
+                    ))
+                })
                 // Main Feed Body OR Smart Subscription Inbox
                 .child(if active_filter == 4 {
                     render_subscription_inbox_section(shell, inner_w, palette, cx).into_any_element()

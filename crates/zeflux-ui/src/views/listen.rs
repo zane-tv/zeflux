@@ -173,6 +173,11 @@ pub fn render_listen_view(
                         .flex()
                         .flex_col()
                         .gap(px(28.0))
+                .when(shell.is_account_session_expired(), |col| {
+                    col.child(super::render_session_expired_banner(
+                        shell, "listen", palette, cx,
+                    ))
+                })
                 .child(match &shell.listen_feed {
                     FeedState::Loading => render_listen_skeleton(
                         sphere_cols,

@@ -1093,6 +1093,8 @@ pub enum DynamicIslandDisplayMode {
     Primary,
     /// Follow the display currently containing the pointer cursor.
     FollowCursor,
+    /// Anchor to a specific connected display matched by `AppSettings::dynamic_island_display_name`.
+    Specific,
 }
 
 /// Hover expansion trigger sensitivity for the Dynamic Island.
@@ -1168,6 +1170,8 @@ pub struct AppSettings {
     #[serde(default)]
     pub dynamic_island_display: DynamicIslandDisplayMode,
     #[serde(default)]
+    pub dynamic_island_display_name: Option<String>,
+    #[serde(default)]
     pub dynamic_island_hover_mode: DynamicIslandHoverMode,
     #[serde(default = "default_true")]
     pub dynamic_island_live_activities: bool,
@@ -1223,6 +1227,7 @@ impl Default for AppSettings {
             skipped_update_version: None,
             dynamic_island_enabled: true,
             dynamic_island_display: DynamicIslandDisplayMode::Primary,
+            dynamic_island_display_name: None,
             dynamic_island_hover_mode: DynamicIslandHoverMode::Balanced,
             dynamic_island_live_activities: true,
             dynamic_island_close_to_background: true,

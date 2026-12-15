@@ -1,5 +1,42 @@
 #[cfg(not(target_os = "macos"))]
 use gpui::Window;
+#[cfg(not(target_os = "macos"))]
+use zeflux_core::DynamicIslandDisplayMode;
+
+/// Connected monitor summary shown in Settings and the Dynamic Island display switcher.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConnectedDisplayInfo {
+    pub index: usize,
+    /// Stable disambiguated identifier (e.g. `"Color LCD"`, `"IP2407SG"`, `"IP2407SG (2)"`).
+    pub id_name: String,
+    /// Human-readable label with resolution (e.g. `"IP2407SG · 1920×1080"`).
+    pub display_label: String,
+    pub width: u32,
+    pub height: u32,
+    pub has_notch: bool,
+    pub is_primary: bool,
+}
+
+/// Disambiguate identical monitor localized names deterministically (`"Dell"` -> `"Dell"`, `"Dell (2)"`).
+pub fn disambiguate_display_names(raw_names: &[String]) -> Vec<String> {
+    let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut out = Vec::with_capacity(raw_names.len());
+    for raw in raw_names {
+        let base = if raw.trim().is_empty() {
+            "Display".to_string()
+        } else {
+            raw.trim().to_string()
+        };
+        let count = seen.entry(base.clone()).or_insert(0);
+        *count += 1;
+        if *count == 1 {
+            out.push(base);
+        } else {
+            out.push(format!("{base} ({count})"));
+        }
+    }
+    out
+}
 
 /// Measured display and physical notch geometry for positioning and shaping the Dynamic Island.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -51,8 +88,11 @@ pub struct IslandPointerState {
 
 #[cfg(target_os = "macos")]
 mod mac {
-    use super::{DisplayNotchGeometry, IslandPointerState};
+    use super::{
+        disambiguate_display_names, ConnectedDisplayInfo, DisplayNotchGeometry, IslandPointerState,
+    };
     use gpui::Window;
+    use zeflux_core::DynamicIslandDisplayMode;
     use objc2::rc::Retained;
     use objc2::runtime::{AnyClass, AnyObject, Imp, Sel};
     use objc2::{ffi, msg_send, sel, MainThreadMarker};
@@ -268,12 +308,52 @@ mod mac {
         }
     }
 
+    /// Enumerate all connected macOS displays in `NSScreen::screens` order (index 0 = Primary).
+    pub fn list_connected_displays() -> Vec<ConnectedDisplayInfo> {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return Vec::new();
+        };
+        let screens = NSScreen::screens(mtm);
+        let count = screens.count();
+        if count == 0 {
+            return Vec::new();
+        }
+        let mut raw_names = Vec::with_capacity(count);
+        for i in 0..count {
+            let s = screens.objectAtIndex(i);
+            raw_names.push(s.localizedName().to_string());
+        }
+        let ids = disambiguate_display_names(&raw_names);
+        let mut out = Vec::with_capacity(count);
+        for (i, id_name) in ids.into_iter().enumerate() {
+            let s = screens.objectAtIndex(i);
+            let geom = geometry_from_screen(&s, mtm);
+            let w = geom.screen_width.round().max(0.0) as u32;
+            let h = geom.screen_height.round().max(0.0) as u32;
+            let display_label = format!("{id_name} ({w}×{h})");
+            out.push(ConnectedDisplayInfo {
+                index: i,
+                id_name,
+                display_label,
+                width: w,
+                height: h,
+                has_notch: geom.has_notch,
+                is_primary: i == 0,
+            });
+        }
+        out
+    }
+
     /// Detect the target screen and physical notch dimensions on macOS.
     ///
-    /// - When `follow_cursor == true`, picks the `NSScreen` containing `NSEvent::mouseLocation()`.
-    /// - Otherwise picks the primary display (`screens[0]` — macOS screen with origin `(0, 0)`,
-    ///   which holds the primary Menu Bar / built-in notch display).
-    pub fn detect_display_notch_geometry(follow_cursor: bool) -> DisplayNotchGeometry {
+    /// - `FollowCursor`: picks the `NSScreen` containing `NSEvent::mouseLocation()`.
+    /// - `Specific`: matches `target_display_name` against disambiguated `NSScreen::localizedName()`,
+    ///   falling back cleanly to `Primary` if that external monitor is unplugged.
+    /// - `Primary`: picks `screens[0]` (macOS screen with origin `(0, 0)`).
+    pub fn detect_display_notch_geometry(
+        mode: DynamicIslandDisplayMode,
+        target_display_name: Option<&str>,
+    ) -> DisplayNotchGeometry {
         let Some(mtm) = MainThreadMarker::new() else {
             return DisplayNotchGeometry::default();
         };
@@ -285,14 +365,34 @@ mod mac {
                 .unwrap_or_default();
         }
 
-        if follow_cursor {
-            let cursor = NSEvent::mouseLocation();
-            for i in 0..count {
-                let s = screens.objectAtIndex(i);
-                if point_in_rect(cursor, s.frame()) {
-                    return geometry_from_screen(&s, mtm);
+        match mode {
+            DynamicIslandDisplayMode::FollowCursor => {
+                let cursor = NSEvent::mouseLocation();
+                for i in 0..count {
+                    let s = screens.objectAtIndex(i);
+                    if point_in_rect(cursor, s.frame()) {
+                        return geometry_from_screen(&s, mtm);
+                    }
                 }
             }
+            DynamicIslandDisplayMode::Specific => {
+                if let Some(target) = target_display_name.map(str::trim).filter(|s| !s.is_empty()) {
+                    let mut raw_names = Vec::with_capacity(count);
+                    for i in 0..count {
+                        raw_names.push(screens.objectAtIndex(i).localizedName().to_string());
+                    }
+                    let ids = disambiguate_display_names(&raw_names);
+                    if let Some(idx) = ids
+                        .iter()
+                        .position(|id| id == target)
+                        .or_else(|| raw_names.iter().position(|n| n.trim() == target))
+                    {
+                        let chosen = screens.objectAtIndex(idx);
+                        return geometry_from_screen(&chosen, mtm);
+                    }
+                }
+            }
+            DynamicIslandDisplayMode::Primary => {}
         }
 
         // Index 0 in `NSScreen::screens` is always the primary display (with origin `(0, 0)`).
@@ -515,12 +615,21 @@ mod mac {
 pub use mac::{
     configure_dynamic_island_window, configure_floating_pip_window,
     configure_frameless_macos_window, detect_display_notch_geometry, hide_main_window,
-    perform_window_drag, position_dynamic_island_window, sample_island_pointer,
-    set_window_ignores_mouse_events, show_main_window, trigger_haptic_alignment,
+    list_connected_displays, perform_window_drag, position_dynamic_island_window,
+    sample_island_pointer, set_window_ignores_mouse_events, show_main_window,
+    trigger_haptic_alignment,
 };
 
 #[cfg(not(target_os = "macos"))]
-pub fn detect_display_notch_geometry(_follow_cursor: bool) -> DisplayNotchGeometry {
+pub fn list_connected_displays() -> Vec<ConnectedDisplayInfo> {
+    Vec::new()
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn detect_display_notch_geometry(
+    _mode: DynamicIslandDisplayMode,
+    _target_display_name: Option<&str>,
+) -> DisplayNotchGeometry {
     DisplayNotchGeometry::default()
 }
 
@@ -567,3 +676,27 @@ pub fn perform_window_drag(window: &Window) {
 
 #[cfg(not(target_os = "macos"))]
 pub fn trigger_haptic_alignment() {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disambiguates_duplicate_and_blank_display_names() {
+        let names = vec![
+            "Color LCD".to_string(),
+            "IP2407SG".to_string(),
+            "IP2407SG".to_string(),
+            "  ".to_string(),
+        ];
+        assert_eq!(
+            disambiguate_display_names(&names),
+            vec![
+                "Color LCD".to_string(),
+                "IP2407SG".to_string(),
+                "IP2407SG (2)".to_string(),
+                "Display".to_string(),
+            ]
+        );
+    }
+}

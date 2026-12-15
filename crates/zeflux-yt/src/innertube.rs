@@ -1,3 +1,4 @@
+use crate::auth::{AuthManager, YOUTUBE_MUSIC_ORIGIN, YOUTUBE_ORIGIN};
 use crate::download::extract_clen_from_url;
 use crate::http::{
     is_valid_channel_id, read_bounded_json, shared_http_client, MAX_RESPONSE_BYTES,
@@ -5,6 +6,7 @@ use crate::http::{
 use crate::text::sanitize_display_text;
 use crate::ytdlp::{prune_caption_tracks, CaptionTrack, ResolvedMedia, YtDlpResolver};
 use anyhow::{anyhow, Context, Result};
+use parking_lot::RwLock as SyncRwLock;
 use reqwest::header::HeaderMap;
 use reqwest::Client;
 use serde_json::{json, Value};
@@ -40,11 +42,14 @@ const IOS_CLIENT_VERSION: &str = "20.10.4";
 const IOS_USER_AGENT: &str =
     "com.google.ios.youtube/20.10.4 (iPhone17,1; U; CPU iOS 18_3 like Mac OS X; en_US)";
 
+const WEB_CLIENT_NAME_ID: &str = "1";
+const WEB_CLIENT_VERSION: &str = "2.20260401.00.00";
 const WEB_REMIX_CLIENT_NAME_ID: &str = "67";
-const WEB_REMIX_CLIENT_VERSION: &str = "1.20251201.01.00";
+const WEB_REMIX_CLIENT_VERSION: &str = "1.20260401.01.00";
 
 const INNERTUBE_PLAYER_TIMEOUT: Duration = Duration::from_secs(10);
 const VISITOR_DATA_TTL: Duration = Duration::from_secs(30 * 60);
+const HOME_CHIPS_TTL: Duration = Duration::from_secs(15 * 60);
 const GVS_REACHABILITY_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Paginated InnerTube result batch returned by Watch, Listen, and Search infinite scroll.
@@ -377,6 +382,105 @@ pub fn watch_filter_search_spec(
     }
 }
 
+/// Inspect YouTube's authoritative `responseContext` to determine whether the server treated
+/// this request as authenticated (`Some(true)`), logged-out (`Some(false)`), or unknown (`None`).
+pub fn is_response_logged_in(root: &Value) -> Option<bool> {
+    if let Some(arr) = root
+        .pointer("/responseContext/serviceTrackingParams")
+        .and_then(Value::as_array)
+    {
+        for svc in arr {
+            if let Some(params) = svc.get("params").and_then(Value::as_array) {
+                for p in params {
+                    if p.get("key").and_then(Value::as_str) == Some("logged_in") {
+                        match p.get("value").and_then(Value::as_str) {
+                            Some("1") | Some("true") => return Some(true),
+                            Some("0") | Some("false") => return Some(false),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(logged_out) = root
+        .pointer("/responseContext/mainAppWebResponseContext/loggedOut")
+        .and_then(Value::as_bool)
+    {
+        return Some(!logged_out);
+    }
+    None
+}
+
+/// Extract personalized Watch Home filter chip continuation tokens (`1 = Music`, `2 = Live`)
+/// from an authenticated `FEwhat_to_watch` response (`feedFilterChipBarRenderer` /
+/// `chipCloudChipRenderer` and 2026 `chipBarViewModel` / `chipViewModel`).
+pub fn extract_home_filter_chips(root: &Value) -> HashMap<usize, String> {
+    let mut out = HashMap::new();
+    collect_home_filter_chips(root, &mut out);
+    out
+}
+
+fn classify_home_filter_chip(label: &str) -> Option<usize> {
+    let norm = label.trim().to_lowercase();
+    if norm == "music" || norm == "âm nhạc" {
+        Some(1)
+    } else if norm == "live" || norm == "trực tiếp" {
+        Some(2)
+    } else {
+        None
+    }
+}
+
+fn collect_home_filter_chips(val: &Value, out: &mut HashMap<usize, String>) {
+    match val {
+        Value::Object(map) => {
+            if let Some(chip) = map.get("chipCloudChipRenderer") {
+                if let Some(label) = chip.get("text").and_then(extract_text) {
+                    if let Some(filter_idx) = classify_home_filter_chip(&label) {
+                        if let Some(tok) = chip
+                            .pointer("/navigationEndpoint/continuationCommand/token")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            out.entry(filter_idx).or_insert_with(|| tok.to_string());
+                        }
+                    }
+                }
+            }
+            if let Some(chip_vm) = map.get("chipViewModel") {
+                if let Some(label) = chip_vm.get("text").and_then(Value::as_str) {
+                    if let Some(filter_idx) = classify_home_filter_chip(label) {
+                        if let Some(tok) = chip_vm
+                            .pointer("/tapCommand/innertubeCommand/continuationCommand/token")
+                            .or_else(|| {
+                                chip_vm.pointer(
+                                    "/onTap/innertubeCommand/continuationCommand/token",
+                                )
+                            })
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            out.entry(filter_idx).or_insert_with(|| tok.to_string());
+                        }
+                    }
+                }
+            }
+            for child in map.values() {
+                collect_home_filter_chips(child, out);
+            }
+        }
+        Value::Array(arr) => {
+            for child in arr {
+                collect_home_filter_chips(child, out);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Returns `Some(token)` when an InnerTube browse shell came back with `0` items yet carries
 /// a lazy continuation token that should be followed for 1 hop before declaring empty.
 pub fn should_follow_lazy_continuation(page: &PagedFeed) -> Option<&str> {
@@ -649,6 +753,8 @@ struct PlayerClientSpec<'a> {
     client_version: Option<&'a str>,
 }
 
+type HomeFilterChipCache = Arc<SyncRwLock<Option<(HashMap<usize, String>, Instant)>>>;
+
 /// Direct YouTube & YouTube Music InnerTube HTTP client (`VISIONOS`, `ANDROID_VR`, `WEB`,
 /// `WEB_REMIX`, `IOS`) with cached `visitorData`, GVS past-64KB reachability verification, and
 /// optional `yt-dlp` fallback.
@@ -657,6 +763,8 @@ pub struct InnerTubeClient {
     http: Client,
     ytdlp: YtDlpResolver,
     visitor_data_cache: Arc<tokio::sync::RwLock<Option<(String, Instant)>>>,
+    locale_hl: Arc<SyncRwLock<String>>,
+    home_filter_chips: HomeFilterChipCache,
 }
 
 impl Default for InnerTubeClient {
@@ -671,6 +779,8 @@ impl InnerTubeClient {
             http: shared_http_client(),
             ytdlp: YtDlpResolver::new(),
             visitor_data_cache: Arc::new(tokio::sync::RwLock::new(None)),
+            locale_hl: Arc::new(SyncRwLock::new("en".to_string())),
+            home_filter_chips: Arc::new(SyncRwLock::new(None)),
         }
     }
 
@@ -679,7 +789,43 @@ impl InnerTubeClient {
             http,
             ytdlp,
             visitor_data_cache: Arc::new(tokio::sync::RwLock::new(None)),
+            locale_hl: Arc::new(SyncRwLock::new("en".to_string())),
+            home_filter_chips: Arc::new(SyncRwLock::new(None)),
         }
+    }
+
+    /// Update the InnerTube `hl` language hint (e.g. `"vi"` or `"en"`).
+    /// Region (`gl`) is intentionally omitted so YouTube honors the signed-in account's real
+    /// country & preferences (or the user's real IP country when logged out).
+    pub fn set_locale_hl(&self, hl: &str) {
+        let clean = hl.trim();
+        if !clean.is_empty() {
+            *self.locale_hl.write() = clean.to_string();
+        }
+    }
+
+    /// Clear cached personalized Watch Home filter chip tokens (e.g. on account switch / sign-out).
+    pub fn invalidate_home_filter_chips(&self) {
+        *self.home_filter_chips.write() = None;
+    }
+
+    fn current_hl(&self) -> String {
+        self.locale_hl.read().clone()
+    }
+
+    fn cache_home_filter_chips(&self, chips: HashMap<usize, String>) {
+        if !chips.is_empty() {
+            *self.home_filter_chips.write() = Some((chips, Instant::now()));
+        }
+    }
+
+    fn cached_home_filter_chip(&self, filter_idx: usize) -> Option<String> {
+        let guard = self.home_filter_chips.read();
+        let (map, ts) = guard.as_ref()?;
+        if ts.elapsed() >= HOME_CHIPS_TTL {
+            return None;
+        }
+        map.get(&filter_idx).cloned()
     }
 
     /// Fetch (and cache for 30 minutes) a fresh YouTube `visitorData` token from
@@ -694,7 +840,7 @@ impl InnerTubeClient {
             }
         }
 
-        let body = json!({ "context": Self::web_context() });
+        let body = json!({ "context": self.web_context() });
         let fetched = match self
             .http
             .post(YT_VISITOR_ID_URL)
@@ -1048,17 +1194,17 @@ impl InnerTubeClient {
                 },
                 PlayerClientSpec {
                     label: "WEB_REMIX(auth)",
-                    context: Self::inject_visitor_data(Self::web_remix_context(), vd_ref),
+                    context: Self::inject_visitor_data(self.web_remix_context(), vd_ref),
                     user_agent: None,
                     client_name_id: Some(WEB_REMIX_CLIENT_NAME_ID),
                     client_version: Some(WEB_REMIX_CLIENT_VERSION),
                 },
                 PlayerClientSpec {
                     label: "WEB(auth)",
-                    context: Self::inject_visitor_data(Self::web_context(), vd_ref),
+                    context: Self::inject_visitor_data(self.web_context(), vd_ref),
                     user_agent: None,
-                    client_name_id: None,
-                    client_version: None,
+                    client_name_id: Some(WEB_CLIENT_NAME_ID),
+                    client_version: Some(WEB_CLIENT_VERSION),
                 },
             ];
             for spec in auth_attempts {
@@ -1127,26 +1273,184 @@ impl InnerTubeClient {
         }
     }
 
-    fn web_context() -> Value {
+    fn web_context(&self) -> Value {
         json!({
             "client": {
                 "clientName": "WEB",
-                "clientVersion": "2.20251201.00.00",
-                "hl": "en",
-                "gl": "US"
+                "clientVersion": WEB_CLIENT_VERSION,
+                "hl": self.current_hl()
             }
         })
     }
 
-    fn web_remix_context() -> Value {
+    fn web_remix_context(&self) -> Value {
         json!({
             "client": {
                 "clientName": "WEB_REMIX",
-                "clientVersion": "1.20251201.01.00",
-                "hl": "en",
-                "gl": "US"
+                "clientVersion": WEB_REMIX_CLIENT_VERSION,
+                "hl": self.current_hl()
             }
         })
+    }
+
+    /// Execute a `WEB` InnerTube POST with `AuthManager` session-health monitoring:
+    /// applies rotated `Set-Cookie` headers, checks YouTube's `logged_in` signal, and if the
+    /// active browser session rotated/expired (`logged_in == false`), automatically refreshes
+    /// cookies once via `try_refresh_active_browser_session()` and retries the request!
+    async fn post_web_json_with_auth(
+        &self,
+        url: &str,
+        referer: &str,
+        body: &Value,
+        auth: Option<&AuthManager>,
+    ) -> Result<(Value, Option<bool>)> {
+        let mut headers = auth
+            .map(|a| a.auth_headers_for_origin(YOUTUBE_ORIGIN))
+            .unwrap_or_default();
+        let had_auth = !headers.is_empty();
+
+        for attempt in 0..2 {
+            let resp = self
+                .http
+                .post(url)
+                .header("Origin", YOUTUBE_ORIGIN)
+                .header("Referer", referer)
+                .header("X-YouTube-Client-Name", WEB_CLIENT_NAME_ID)
+                .header("X-YouTube-Client-Version", WEB_CLIENT_VERSION)
+                .headers(headers.clone())
+                .json(body)
+                .send()
+                .await
+                .with_context(|| format!("InnerTube WEB POST {url} failed"))?;
+
+            if !resp.status().is_success() {
+                return Err(anyhow!(
+                    "InnerTube WEB POST returned status {}",
+                    resp.status()
+                ));
+            }
+
+            if let Some(a) = auth {
+                if had_auth {
+                    a.apply_response_set_cookies(YOUTUBE_ORIGIN, resp.headers());
+                }
+            }
+
+            let val: Value = read_bounded_json(resp, MAX_RESPONSE_BYTES)
+                .await
+                .context("InnerTube WEB JSON decode failed")?;
+            let logged_in = is_response_logged_in(&val);
+
+            if let Some(a) = auth {
+                if had_auth {
+                    match logged_in {
+                        Some(true) => {
+                            a.set_session_expired(false);
+                            return Ok((val, logged_in));
+                        }
+                        Some(false) if attempt == 0 => {
+                            debug!("InnerTube WEB reported logged_in=0; attempting automatic browser cookie refresh");
+                            if matches!(a.try_refresh_active_browser_session().await, Ok(true)) {
+                                self.invalidate_home_filter_chips();
+                                headers = a.auth_headers_for_origin(YOUTUBE_ORIGIN);
+                                if !headers.is_empty() {
+                                    continue;
+                                }
+                            } else {
+                                a.set_session_expired(true);
+                            }
+                        }
+                        Some(false) => {
+                            a.set_session_expired(true);
+                        }
+                        None => {}
+                    }
+                }
+            }
+
+            return Ok((val, logged_in));
+        }
+
+        unreachable!("post_web_json_with_auth loop always returns")
+    }
+
+    /// Execute a `WEB_REMIX` (`music.youtube.com`) InnerTube POST with `AuthManager`
+    /// session-health monitoring, `Set-Cookie` rotation persistence, and 1 automatic retry
+    /// after browser cookie refresh if YouTube Music reports `logged_in == false`.
+    async fn post_music_json_with_auth(
+        &self,
+        url: &str,
+        body: &Value,
+        auth: Option<&AuthManager>,
+    ) -> Result<(Value, Option<bool>)> {
+        let mut headers = auth
+            .map(|a| a.auth_headers_for_origin(YOUTUBE_MUSIC_ORIGIN))
+            .unwrap_or_default();
+        let had_auth = !headers.is_empty();
+
+        for attempt in 0..2 {
+            let resp = self
+                .http
+                .post(url)
+                .header("Origin", YOUTUBE_MUSIC_ORIGIN)
+                .header("Referer", "https://music.youtube.com/")
+                .header("X-YouTube-Client-Name", WEB_REMIX_CLIENT_NAME_ID)
+                .header("X-YouTube-Client-Version", WEB_REMIX_CLIENT_VERSION)
+                .headers(headers.clone())
+                .json(body)
+                .send()
+                .await
+                .with_context(|| format!("InnerTube WEB_REMIX POST {url} failed"))?;
+
+            if !resp.status().is_success() {
+                return Err(anyhow!(
+                    "InnerTube WEB_REMIX POST returned status {}",
+                    resp.status()
+                ));
+            }
+
+            if let Some(a) = auth {
+                if had_auth {
+                    a.apply_response_set_cookies(YOUTUBE_MUSIC_ORIGIN, resp.headers());
+                }
+            }
+
+            let val: Value = read_bounded_json(resp, MAX_RESPONSE_BYTES)
+                .await
+                .context("InnerTube WEB_REMIX JSON decode failed")?;
+            let logged_in = is_response_logged_in(&val);
+
+            if let Some(a) = auth {
+                if had_auth {
+                    match logged_in {
+                        Some(true) => {
+                            a.set_session_expired(false);
+                            return Ok((val, logged_in));
+                        }
+                        Some(false) if attempt == 0 => {
+                            debug!("InnerTube WEB_REMIX reported logged_in=0; attempting automatic browser cookie refresh");
+                            if matches!(a.try_refresh_active_browser_session().await, Ok(true)) {
+                                self.invalidate_home_filter_chips();
+                                headers = a.auth_headers_for_origin(YOUTUBE_MUSIC_ORIGIN);
+                                if !headers.is_empty() {
+                                    continue;
+                                }
+                            } else {
+                                a.set_session_expired(true);
+                            }
+                        }
+                        Some(false) => {
+                            a.set_session_expired(true);
+                        }
+                        None => {}
+                    }
+                }
+            }
+
+            return Ok((val, logged_in));
+        }
+
+        unreachable!("post_music_json_with_auth loop always returns")
     }
 
     /// Real-time YouTube or YouTube Music search.
@@ -1298,7 +1602,7 @@ impl InnerTubeClient {
         auth_headers: &HeaderMap,
     ) -> Result<PagedFeed> {
         let body = json!({
-            "context": Self::web_context(),
+            "context": self.web_context(),
             "query": query,
             "params": params
         });
@@ -1336,7 +1640,7 @@ impl InnerTubeClient {
         auth_headers: &HeaderMap,
     ) -> Result<PagedFeed> {
         let body = json!({
-            "context": Self::web_context(),
+            "context": self.web_context(),
             "continuation": token
         });
         let resp = self
@@ -1371,7 +1675,7 @@ impl InnerTubeClient {
         auth_headers: &HeaderMap,
     ) -> Result<Value> {
         let mut body = json!({
-            "context": Self::web_context(),
+            "context": self.web_context(),
             "browseId": browse_id
         });
         if let Some(p) = params {
@@ -1383,6 +1687,8 @@ impl InnerTubeClient {
             .post(YT_WEB_BROWSE_URL)
             .header("Origin", "https://www.youtube.com")
             .header("Referer", "https://www.youtube.com/")
+            .header("X-YouTube-Client-Name", WEB_CLIENT_NAME_ID)
+            .header("X-YouTube-Client-Version", WEB_CLIENT_VERSION)
             .headers(auth_headers.clone())
             .json(&body)
             .send()
@@ -1658,7 +1964,7 @@ impl InnerTubeClient {
         auth_headers: &HeaderMap,
     ) -> Result<PagedFeed> {
         let body = json!({
-            "context": Self::web_context(),
+            "context": self.web_context(),
             "continuation": token
         });
         let resp = self
@@ -1693,7 +1999,7 @@ impl InnerTubeClient {
     ) -> Result<PagedFeed> {
         // First request with YouTube Music Songs filter (`EgWKAQIIAWoKEAMQBBAJEAoQBQ%3D%3D`).
         let body = json!({
-            "context": Self::web_remix_context(),
+            "context": self.web_remix_context(),
             "query": query,
             "params": "EgWKAQIIAWoKEAMQBBAJEAoQBQ%3D%3D"
         });
@@ -1725,7 +2031,7 @@ impl InnerTubeClient {
         // If the strict Songs filter yields too few hits, retry unfiltered YouTube Music search.
         if items.is_empty() {
             let fallback_body = json!({
-                "context": Self::web_remix_context(),
+                "context": self.web_remix_context(),
                 "query": query
             });
             if let Ok(r2) = self
@@ -1759,7 +2065,7 @@ impl InnerTubeClient {
         auth_headers: &HeaderMap,
     ) -> Result<PagedFeed> {
         let body = json!({
-            "context": Self::web_remix_context(),
+            "context": self.web_remix_context(),
             "continuation": token
         });
         let resp = self
@@ -1793,7 +2099,7 @@ impl InnerTubeClient {
         auth_headers: &HeaderMap,
     ) -> Result<PagedFeed> {
         let body = json!({
-            "context": Self::web_remix_context(),
+            "context": self.web_remix_context(),
             "browseId": browse_id
         });
 
@@ -1802,6 +2108,8 @@ impl InnerTubeClient {
             .post(YT_MUSIC_BROWSE_URL)
             .header("Origin", "https://music.youtube.com")
             .header("Referer", "https://music.youtube.com/")
+            .header("X-YouTube-Client-Name", WEB_REMIX_CLIENT_NAME_ID)
+            .header("X-YouTube-Client-Version", WEB_REMIX_CLIENT_VERSION)
             .headers(auth_headers.clone())
             .json(&body)
             .send()
@@ -1830,7 +2138,7 @@ impl InnerTubeClient {
         auth_headers: &HeaderMap,
     ) -> Result<PagedFeed> {
         let body = json!({
-            "context": Self::web_remix_context(),
+            "context": self.web_remix_context(),
             "continuation": token
         });
         let resp = self
@@ -1858,6 +2166,63 @@ impl InnerTubeClient {
         })
     }
 
+    /// Authenticated Watch Next Up Next recommendations with automatic browser cookie refresh
+    /// and `Set-Cookie` rotation persistence if YouTube reports `logged_in == 0`.
+    pub async fn fetch_watch_next_up_next_with_auth(
+        &self,
+        video_id: &str,
+        continuation: Option<&str>,
+        limit: usize,
+        auth: Option<&AuthManager>,
+    ) -> Result<UpNextPage> {
+        let effective_limit = limit.clamp(1, 50);
+        let seed_vid = video_id.trim();
+
+        let (body, referer) = match continuation.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(tok) => {
+                if let Some(next_seed) = tok.strip_prefix("seed:") {
+                    let clean_seed = next_seed.trim();
+                    if !is_valid_video_id(clean_seed) {
+                        return Ok(UpNextPage::default());
+                    }
+                    (
+                        json!({
+                            "context": self.web_context(),
+                            "videoId": clean_seed
+                        }),
+                        format!("https://www.youtube.com/watch?v={clean_seed}"),
+                    )
+                } else {
+                    (
+                        json!({
+                            "context": self.web_context(),
+                            "continuation": tok
+                        }),
+                        "https://www.youtube.com/".to_string(),
+                    )
+                }
+            }
+            None => {
+                if !is_valid_video_id(seed_vid) {
+                    return Ok(UpNextPage::default());
+                }
+                (
+                    json!({
+                        "context": self.web_context(),
+                        "videoId": seed_vid
+                    }),
+                    format!("https://www.youtube.com/watch?v={seed_vid}"),
+                )
+            }
+        };
+
+        let (val, _) = self
+            .post_web_json_with_auth(YT_WEB_NEXT_URL, &referer, &body, auth)
+            .await
+            .context("InnerTube WEB /next Up Next request failed")?;
+        Ok(parse_watch_next_up_next_json(&val, seed_vid, effective_limit))
+    }
+
     /// Fetch Watch Next related video recommendations (`POST /youtubei/v1/next` with `videoId`
     /// or `continuation`), parsing both modern 2026 `lockupViewModel` and legacy
     /// `compactVideoRenderer` items plus trailing `continuationItemRenderer` for infinite scroll.
@@ -1880,7 +2245,7 @@ impl InnerTubeClient {
                     }
                     (
                         json!({
-                            "context": Self::web_context(),
+                            "context": self.web_context(),
                             "videoId": clean_seed
                         }),
                         format!("https://www.youtube.com/watch?v={clean_seed}"),
@@ -1888,7 +2253,7 @@ impl InnerTubeClient {
                 } else {
                     (
                         json!({
-                            "context": Self::web_context(),
+                            "context": self.web_context(),
                             "continuation": tok
                         }),
                         "https://www.youtube.com/".to_string(),
@@ -1901,7 +2266,7 @@ impl InnerTubeClient {
                 }
                 (
                     json!({
-                        "context": Self::web_context(),
+                        "context": self.web_context(),
                         "videoId": seed_vid
                     }),
                     format!("https://www.youtube.com/watch?v={seed_vid}"),
@@ -1914,6 +2279,8 @@ impl InnerTubeClient {
             .post(YT_WEB_NEXT_URL)
             .header("Origin", "https://www.youtube.com")
             .header("Referer", &referer)
+            .header("X-YouTube-Client-Name", WEB_CLIENT_NAME_ID)
+            .header("X-YouTube-Client-Version", WEB_CLIENT_VERSION)
             .headers(auth_headers.clone())
             .json(&body)
             .send()
@@ -2006,7 +2373,7 @@ impl InnerTubeClient {
                 let val_res = match next_cont.as_deref() {
                     Some(tok) => {
                         let body = json!({
-                            "context": Self::web_context(),
+                            "context": self.web_context(),
                             "continuation": tok
                         });
                         self.post_web_browse_raw(&body, active_headers).await
@@ -2080,14 +2447,14 @@ impl InnerTubeClient {
                 let val_res = match next_cont.as_deref() {
                     Some(tok) => {
                         let body = json!({
-                            "context": Self::web_remix_context(),
+                            "context": self.web_remix_context(),
                             "continuation": tok
                         });
                         self.post_music_browse_raw(&body, active_headers).await
                     }
                     None if hops_used == 0 => {
                         let body = json!({
-                            "context": Self::web_remix_context(),
+                            "context": self.web_remix_context(),
                             "browseId": format!("VL{playlist_id}")
                         });
                         self.post_music_browse_raw(&body, active_headers).await
@@ -2269,6 +2636,586 @@ impl InnerTubeClient {
         read_bounded_json(resp, MAX_RESPONSE_BYTES)
             .await
             .context("InnerTube WEB_REMIX browse JSON decode failed")
+    }
+
+    async fn browse_web_with_auth(
+        &self,
+        browse_id: &str,
+        auth: Option<&AuthManager>,
+    ) -> Result<(PagedFeed, Option<bool>, Value)> {
+        let body = json!({
+            "context": self.web_context(),
+            "browseId": browse_id
+        });
+        let (val, logged_in) = self
+            .post_web_json_with_auth(
+                YT_WEB_BROWSE_URL,
+                "https://www.youtube.com/",
+                &body,
+                auth,
+            )
+            .await
+            .with_context(|| format!("InnerTube WEB browse {browse_id} failed"))?;
+        let feed = PagedFeed {
+            items: parse_web_response_json(&val),
+            continuation: extract_continuation_token(&val),
+        };
+        Ok((feed, logged_in, val))
+    }
+
+    async fn browse_web_continuation_with_auth(
+        &self,
+        token: &str,
+        auth: Option<&AuthManager>,
+    ) -> Result<(PagedFeed, Option<bool>)> {
+        let body = json!({
+            "context": self.web_context(),
+            "continuation": token
+        });
+        let (val, logged_in) = self
+            .post_web_json_with_auth(
+                YT_WEB_BROWSE_URL,
+                "https://www.youtube.com/",
+                &body,
+                auth,
+            )
+            .await
+            .context("InnerTube WEB browse continuation failed")?;
+        Ok((
+            PagedFeed {
+                items: parse_web_response_json(&val),
+                continuation: extract_continuation_token(&val),
+            },
+            logged_in,
+        ))
+    }
+
+    async fn browse_web_with_hop_and_auth(
+        &self,
+        browse_id: &str,
+        auth: Option<&AuthManager>,
+    ) -> Result<(PagedFeed, Option<bool>, Value)> {
+        let (page, logged_in, val) = self.browse_web_with_auth(browse_id, auth).await?;
+        if browse_id == "FEwhat_to_watch" && logged_in != Some(false) {
+            let chips = extract_home_filter_chips(&val);
+            self.cache_home_filter_chips(chips);
+        }
+        if let Some(tok) = should_follow_lazy_continuation(&page) {
+            debug!(
+                "InnerTube WEB browse {browse_id} returned empty shell with continuation; following 1 lazy hop"
+            );
+            if let Ok((hopped, hop_logged_in)) =
+                self.browse_web_continuation_with_auth(tok, auth).await
+            {
+                if !hopped.items.is_empty() {
+                    return Ok((hopped, hop_logged_in.or(logged_in), val));
+                }
+            }
+        }
+        Ok((page, logged_in, val))
+    }
+
+    async fn browse_music_with_auth(
+        &self,
+        browse_id: &str,
+        auth: Option<&AuthManager>,
+    ) -> Result<(PagedFeed, Option<bool>)> {
+        let body = json!({
+            "context": self.web_remix_context(),
+            "browseId": browse_id
+        });
+        let (val, logged_in) = self
+            .post_music_json_with_auth(YT_MUSIC_BROWSE_URL, &body, auth)
+            .await
+            .with_context(|| format!("InnerTube WEB_REMIX browse {browse_id} failed"))?;
+        Ok((
+            PagedFeed {
+                items: parse_music_response_json(&val),
+                continuation: extract_continuation_token(&val),
+            },
+            logged_in,
+        ))
+    }
+
+    async fn browse_music_continuation_with_auth(
+        &self,
+        token: &str,
+        auth: Option<&AuthManager>,
+    ) -> Result<(PagedFeed, Option<bool>)> {
+        let body = json!({
+            "context": self.web_remix_context(),
+            "continuation": token
+        });
+        let (val, logged_in) = self
+            .post_music_json_with_auth(YT_MUSIC_BROWSE_URL, &body, auth)
+            .await
+            .context("InnerTube WEB_REMIX browse continuation failed")?;
+        Ok((
+            PagedFeed {
+                items: parse_music_response_json(&val),
+                continuation: extract_continuation_token(&val),
+            },
+            logged_in,
+        ))
+    }
+
+    /// Account-aware Watch Home feed with automatic browser cookie refresh if YouTube reports
+    /// `logged_in == 0`, caching Watch Home filter chips (`Music`, `Live`) for personalized tabs.
+    pub async fn fetch_watch_feed_paged_with_auth(
+        &self,
+        continuation: Option<&str>,
+        auth: Option<&AuthManager>,
+    ) -> Result<PagedFeed> {
+        let has_auth_session = auth
+            .is_some_and(|a| !a.is_incognito() && !a.auth_headers_for_origin(YOUTUBE_ORIGIN).is_empty());
+
+        if let Some(tok) = continuation.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(raw) = tok.strip_prefix("browse:") {
+                let (page, logged_in) = self.browse_web_continuation_with_auth(raw, auth).await?;
+                if !page.items.is_empty() {
+                    return Ok(PagedFeed {
+                        items: page.items,
+                        continuation: page.continuation.map(|t| format!("browse:{t}")).or_else(
+                            || {
+                                if has_auth_session && logged_in != Some(false) {
+                                    None
+                                } else {
+                                    Some("watch_page:1".to_string())
+                                }
+                            },
+                        ),
+                    });
+                }
+                if has_auth_session && logged_in != Some(false) {
+                    return Ok(PagedFeed::default());
+                }
+                let empty = HeaderMap::new();
+                return self.fetch_watch_discovery_page(1, &empty).await;
+            }
+            let headers = auth
+                .map(|a| a.auth_headers_for_origin(YOUTUBE_ORIGIN))
+                .unwrap_or_default();
+            return self
+                .fetch_watch_feed_paged_with_headers(Some(tok), &headers)
+                .await;
+        }
+
+        if has_auth_session {
+            match self
+                .browse_web_with_hop_and_auth("FEwhat_to_watch", auth)
+                .await
+            {
+                Ok((home, logged_in, _)) if !home.items.is_empty() && logged_in != Some(false) => {
+                    return Ok(PagedFeed {
+                        items: home.items.into_iter().take(24).collect(),
+                        continuation: home.continuation.map(|t| format!("browse:{t}")),
+                    });
+                }
+                Ok(_) => {
+                    debug!("Authenticated FEwhat_to_watch returned 0 playable videos; falling back to FEsubscriptions");
+                }
+                Err(err) => {
+                    debug!("Authenticated FEwhat_to_watch failed ({err}); falling back to FEsubscriptions");
+                }
+            }
+
+            match self
+                .browse_web_with_hop_and_auth("FEsubscriptions", auth)
+                .await
+            {
+                Ok((subs, logged_in, _)) if !subs.items.is_empty() && logged_in != Some(false) => {
+                    return Ok(PagedFeed {
+                        items: subs.items.into_iter().take(24).collect(),
+                        continuation: subs.continuation.map(|t| format!("browse:{t}")),
+                    });
+                }
+                Ok(_) => {
+                    debug!("Authenticated FEsubscriptions returned 0 videos; falling back to live Watch discovery");
+                }
+                Err(err) => {
+                    debug!("Authenticated FEsubscriptions failed ({err}); falling back to live Watch discovery");
+                }
+            }
+        }
+
+        let empty = HeaderMap::new();
+        self.fetch_watch_feed_paged_with_headers(None, &empty).await
+    }
+
+    /// Account-personalized Watch Filter feed (`0 = All`, `1 = Music`, `2 = Live`, `3 = Long`):
+    /// - When signed in, uses the user's real `FEwhat_to_watch` personalized chip tokens (`Music` /
+    ///   `Live`), personalized `FEmusic_home`, `FEsubscriptions` live streams, and long-form
+    ///   filtering of the user's own `FEwhat_to_watch` BEFORE ever falling back to generic search!
+    pub async fn fetch_watch_filter_feed_paged_with_auth(
+        &self,
+        filter_idx: usize,
+        continuation: Option<&str>,
+        auth: Option<&AuthManager>,
+    ) -> Result<PagedFeed> {
+        if filter_idx == 0 || filter_idx > 3 {
+            return self
+                .fetch_watch_feed_paged_with_auth(continuation, auth)
+                .await;
+        }
+
+        let tag_items = |items: &mut [MediaItem]| match filter_idx {
+            1 => {
+                for item in items.iter_mut() {
+                    item.is_music = true;
+                }
+            }
+            2 => {
+                for item in items.iter_mut() {
+                    item.is_live = true;
+                }
+            }
+            _ => {}
+        };
+
+        // Handle personalized filter continuations (`fchip:` / `flong:` / `fmusic:`)
+        if let Some(tok) = continuation.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(rest) = tok.strip_prefix("fchip:") {
+                if let Some((idx_s, raw_tok)) = rest.split_once(':') {
+                    let fidx = idx_s.parse::<usize>().unwrap_or(filter_idx);
+                    if let Ok((mut page, logged_in)) =
+                        self.browse_web_continuation_with_auth(raw_tok, auth).await
+                    {
+                        if !page.items.is_empty() && logged_in != Some(false) {
+                            tag_items(&mut page.items);
+                            return Ok(PagedFeed {
+                                items: page.items,
+                                continuation: page
+                                    .continuation
+                                    .map(|t| format!("fchip:{fidx}:{t}")),
+                            });
+                        }
+                    }
+                    return Ok(PagedFeed::default());
+                }
+            }
+            if let Some(raw_tok) = tok.strip_prefix("fmusic:") {
+                if let Ok(mut page) = self
+                    .fetch_listen_feed_paged_with_auth(Some(raw_tok), auth)
+                    .await
+                {
+                    tag_items(&mut page.items);
+                    return Ok(PagedFeed {
+                        items: page.items,
+                        continuation: page.continuation.map(|t| format!("fmusic:{t}")),
+                    });
+                }
+                return Ok(PagedFeed::default());
+            }
+            if let Some(raw_tok) = tok.strip_prefix("flong:") {
+                return self.collect_personalized_long_watch_page(Some(raw_tok), auth).await;
+            }
+            let headers = auth
+                .map(|a| a.auth_headers_for_origin(YOUTUBE_ORIGIN))
+                .unwrap_or_default();
+            return self
+                .fetch_watch_filter_feed_paged_with_headers(filter_idx, Some(tok), &headers)
+                .await;
+        }
+
+        let has_auth_session = auth
+            .is_some_and(|a| !a.is_incognito() && !a.auth_headers_for_origin(YOUTUBE_ORIGIN).is_empty());
+
+        if has_auth_session {
+            match filter_idx {
+                1 | 2 => {
+                    // 1. Ensure we have cached Watch Home personalized chip tokens (`Music` / `Live`).
+                    let mut chip_tok = self.cached_home_filter_chip(filter_idx);
+                    let mut home_items_fallback = Vec::new();
+                    let mut home_logged_in = None;
+                    if chip_tok.is_none() {
+                        if let Ok((home_page, li, _)) = self
+                            .browse_web_with_hop_and_auth("FEwhat_to_watch", auth)
+                            .await
+                        {
+                            home_logged_in = li;
+                            home_items_fallback = home_page.items;
+                            chip_tok = self.cached_home_filter_chip(filter_idx);
+                        }
+                    }
+
+                    if let Some(tok) = chip_tok {
+                        if let Ok((mut page, li)) =
+                            self.browse_web_continuation_with_auth(&tok, auth).await
+                        {
+                            if !page.items.is_empty() && li != Some(false) {
+                                tag_items(&mut page.items);
+                                return Ok(PagedFeed {
+                                    items: page.items.into_iter().take(24).collect(),
+                                    continuation: page
+                                        .continuation
+                                        .map(|t| format!("fchip:{filter_idx}:{t}")),
+                                });
+                            }
+                        }
+                    }
+
+                    if home_logged_in != Some(false) {
+                        if filter_idx == 1 {
+                            // Music tab fallback when chip absent: user's personalized YouTube Music Home!
+                            if let Ok(mut music_page) =
+                                self.fetch_listen_feed_paged_with_auth(None, auth).await
+                            {
+                                let session_still_valid = auth.is_none_or(|a| !a.is_session_expired());
+                                if !music_page.items.is_empty() && session_still_valid {
+                                    tag_items(&mut music_page.items);
+                                    return Ok(PagedFeed {
+                                        items: music_page.items,
+                                        continuation: music_page
+                                            .continuation
+                                            .map(|t| format!("fmusic:{t}")),
+                                    });
+                                }
+                            }
+                        } else if filter_idx == 2 {
+                            // Live tab fallback: gather live broadcasts from user's subscriptions + Watch Home
+                            let mut live_items = Vec::new();
+                            let mut seen = HashSet::new();
+                            if let Ok((subs, li, _)) = self
+                                .browse_web_with_hop_and_auth("FEsubscriptions", auth)
+                                .await
+                            {
+                                if li != Some(false) {
+                                    for mut item in subs.items {
+                                        if item.is_live && seen.insert(item.id.clone()) {
+                                            item.is_live = true;
+                                            live_items.push(item);
+                                        }
+                                    }
+                                }
+                            }
+                            for mut item in home_items_fallback {
+                                if item.is_live && seen.insert(item.id.clone()) {
+                                    item.is_live = true;
+                                    live_items.push(item);
+                                }
+                            }
+                            if live_items.len() >= 4 {
+                                return Ok(PagedFeed {
+                                    items: live_items,
+                                    continuation: None,
+                                });
+                            }
+                        }
+                    }
+                }
+                3 => {
+                    if let Ok(long_page) = self.collect_personalized_long_watch_page(None, auth).await
+                    {
+                        if !long_page.items.is_empty() {
+                            return Ok(long_page);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let headers = auth
+            .map(|a| a.auth_headers_for_origin(YOUTUBE_ORIGIN))
+            .unwrap_or_default();
+        self.fetch_watch_filter_feed_paged_with_headers(filter_idx, None, &headers)
+            .await
+    }
+
+    async fn collect_personalized_long_watch_page(
+        &self,
+        start_cont: Option<&str>,
+        auth: Option<&AuthManager>,
+    ) -> Result<PagedFeed> {
+        let mut strict_long = Vec::new(); // >= 20 min
+        let mut medium_long = Vec::new(); // >= 10 min
+        let mut seen = HashSet::new();
+        let mut next_cont = start_cont.map(ToString::to_string);
+
+        for hop in 0..3 {
+            let (page, logged_in) = match next_cont.as_deref() {
+                Some(tok) => self.browse_web_continuation_with_auth(tok, auth).await?,
+                None if hop == 0 => {
+                    let (p, li, _) = self
+                        .browse_web_with_hop_and_auth("FEwhat_to_watch", auth)
+                        .await?;
+                    (p, li)
+                }
+                None => break,
+            };
+            if logged_in == Some(false) {
+                return Ok(PagedFeed::default());
+            }
+            next_cont = page.continuation;
+            for item in page.items {
+                if item.is_live || !seen.insert(item.id.clone()) {
+                    continue;
+                }
+                if item.duration_sec >= 1200.0 {
+                    strict_long.push(item);
+                } else if item.duration_sec >= 600.0 {
+                    medium_long.push(item);
+                }
+            }
+            if strict_long.len() >= 12 || next_cont.is_none() {
+                break;
+            }
+        }
+
+        let mut items = strict_long;
+        if items.len() < 6 {
+            for item in medium_long {
+                if items.len() >= 12 {
+                    break;
+                }
+                items.push(item);
+            }
+        }
+
+        Ok(PagedFeed {
+            items,
+            continuation: next_cont.map(|t| format!("flong:{t}")),
+        })
+    }
+
+    /// Account-personalized Listen Home feed (`FEmusic_home`) with automatic browser cookie
+    /// refresh if YouTube Music reports `logged_in == 0`, multi-hop Quick Picks / Listen Again
+    /// collection, and Liked Music (`VLLM`) / Watch Music chip supplement BEFORE ever falling
+    /// back to generic `FEmusic_explore` / `FEmusic_charts`.
+    pub async fn fetch_listen_feed_paged_with_auth(
+        &self,
+        continuation: Option<&str>,
+        auth: Option<&AuthManager>,
+    ) -> Result<PagedFeed> {
+        let has_auth_session = auth.is_some_and(|a| {
+            !a.is_incognito() && !a.auth_headers_for_origin(YOUTUBE_MUSIC_ORIGIN).is_empty()
+        });
+
+        if let Some(tok) = continuation.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(raw) = tok.strip_prefix("music_browse:") {
+                if let Ok((page, logged_in)) =
+                    self.browse_music_continuation_with_auth(raw, auth).await
+                {
+                    if !page.items.is_empty() && (!has_auth_session || logged_in != Some(false)) {
+                        return Ok(PagedFeed {
+                            items: page.items,
+                            continuation: page.continuation.map(|t| format!("music_browse:{t}")).or_else(
+                                || {
+                                    if has_auth_session && logged_in != Some(false) {
+                                        None
+                                    } else {
+                                        Some("listen_page:0".to_string())
+                                    }
+                                },
+                            ),
+                        });
+                    }
+                }
+                if has_auth_session {
+                    return Ok(PagedFeed::default());
+                }
+                let empty = HeaderMap::new();
+                return self.fetch_listen_discovery_page(0, &empty).await;
+            }
+            let headers = auth
+                .map(|a| a.auth_headers_for_origin(YOUTUBE_MUSIC_ORIGIN))
+                .unwrap_or_default();
+            return self
+                .fetch_listen_feed_paged_with_headers(Some(tok), &headers)
+                .await;
+        }
+
+        let mut combined = Vec::new();
+        let mut seen = HashSet::new();
+        let mut browse_cont: Option<String> = None;
+        let mut authenticated_ok = false;
+
+        if has_auth_session {
+            if let Ok((home, logged_in)) = self.browse_music_with_auth("FEmusic_home", auth).await {
+                if logged_in != Some(false) {
+                    authenticated_ok = true;
+                    browse_cont = home.continuation;
+                    for item in home.items {
+                        if seen.insert(item.id.clone()) {
+                            combined.push(item);
+                        }
+                    }
+
+                    // Follow 1 continuation hop on FEmusic_home if page 1 shelves were mostly
+                    // playlists/albums so Quick Picks + Listen Again fill a rich personalized page.
+                    if combined.len() < 16 {
+                        if let Some(hop_tok) = browse_cont.clone() {
+                            if let Ok((hop, hop_li)) = self
+                                .browse_music_continuation_with_auth(&hop_tok, auth)
+                                .await
+                            {
+                                if hop_li != Some(false) {
+                                    browse_cont = hop.continuation;
+                                    for item in hop.items {
+                                        if seen.insert(item.id.clone()) {
+                                            combined.push(item);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // If user mostly listens to music on youtube.com (sparse music.youtube.com history),
+            // supplement with their real Liked Music (`VLLM`) + Watch Home Music chip BEFORE charts!
+            if authenticated_ok && combined.len() < 8 {
+                if let Ok((liked, li)) = self.browse_music_with_auth("VLLM", auth).await {
+                    if li != Some(false) {
+                        for item in liked.items {
+                            if seen.insert(item.id.clone()) {
+                                combined.push(item);
+                            }
+                        }
+                    }
+                }
+            }
+            if authenticated_ok && combined.len() < 8 {
+                let mut music_chip = self.cached_home_filter_chip(1);
+                if music_chip.is_none() {
+                    if let Ok((_, li, _)) = self
+                        .browse_web_with_hop_and_auth("FEwhat_to_watch", auth)
+                        .await
+                    {
+                        if li != Some(false) {
+                            music_chip = self.cached_home_filter_chip(1);
+                        }
+                    }
+                }
+                if let Some(tok) = music_chip {
+                    if let Ok((chip_page, li)) =
+                        self.browse_web_continuation_with_auth(&tok, auth).await
+                    {
+                        if li != Some(false) {
+                            for mut item in chip_page.items {
+                                item.is_music = true;
+                                if seen.insert(item.id.clone()) {
+                                    combined.push(item);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if authenticated_ok && !combined.is_empty() {
+                combined.truncate(24);
+                return Ok(PagedFeed {
+                    items: combined,
+                    continuation: browse_cont.map(|t| format!("music_browse:{t}")),
+                });
+            }
+        }
+
+        // Anonymous / expired-session fallback (clean empty headers so stale cookies never poison)
+        let empty = HeaderMap::new();
+        self.fetch_listen_feed_paged_with_headers(None, &empty).await
     }
 
     /// Fetch a live YouTube video Watch Home feed directly from InnerTube (with `yt-dlp` fallback).
@@ -3903,7 +4850,8 @@ fn extract_music_two_row_item(r: &Value) -> Option<MediaItem> {
         .or_else(|| {
             r.pointer("/thumbnailOverlay/musicItemThumbnailOverlayRenderer/content/musicPlayButtonRenderer/playNavigationEndpoint/watchEndpoint/videoId")
                 .and_then(Value::as_str)
-        })?;
+        })
+        .or_else(|| find_first_watch_video_id(r))?;
 
     if !is_valid_video_id(video_id) {
         return None;
@@ -5582,6 +6530,64 @@ mod tests {
             watch_filter_search_spec(3, 0).map(|(_, p)| p),
             Some("EgIYAg%3D%3D")
         );
+    }
+
+    #[test]
+    fn detects_response_logged_in_status_and_extracts_home_filter_chips() {
+        let logged_in_resp = json!({
+            "responseContext": {
+                "serviceTrackingParams": [
+                    { "service": "GFEEDBACK", "params": [{ "key": "logged_in", "value": "1" }] }
+                ]
+            },
+            "header": {
+                "feedFilterChipBarRenderer": {
+                    "contents": [
+                        {
+                            "chipCloudChipRenderer": {
+                                "text": { "runs": [{ "text": "Tất cả" }] }
+                            }
+                        },
+                        {
+                            "chipCloudChipRenderer": {
+                                "text": { "runs": [{ "text": "Âm nhạc" }] },
+                                "navigationEndpoint": {
+                                    "continuationCommand": { "token": "tok_music_vi" }
+                                }
+                            }
+                        },
+                        {
+                            "chipCloudChipRenderer": {
+                                "text": { "runs": [{ "text": "Trực tiếp" }] },
+                                "navigationEndpoint": {
+                                    "continuationCommand": { "token": "tok_live_vi" }
+                                }
+                            }
+                        }
+                    ]
+                }
+            }
+        });
+        assert_eq!(is_response_logged_in(&logged_in_resp), Some(true));
+        let chips = extract_home_filter_chips(&logged_in_resp);
+        assert_eq!(chips.get(&1).map(String::as_str), Some("tok_music_vi"));
+        assert_eq!(chips.get(&2).map(String::as_str), Some("tok_live_vi"));
+
+        let logged_out_resp = json!({
+            "responseContext": {
+                "serviceTrackingParams": [
+                    { "service": "GFEEDBACK", "params": [{ "key": "logged_in", "value": "0" }] }
+                ]
+            }
+        });
+        assert_eq!(is_response_logged_in(&logged_out_resp), Some(false));
+
+        let fallback_logged_out = json!({
+            "responseContext": {
+                "mainAppWebResponseContext": { "loggedOut": true }
+            }
+        });
+        assert_eq!(is_response_logged_in(&fallback_logged_out), Some(false));
     }
 
     #[test]

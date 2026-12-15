@@ -183,6 +183,135 @@ pub fn render_marquee(cfg: MarqueeConfig) -> impl IntoElement {
         )
 }
 
+/// Brief hold before a continuous conveyor-belt marquee starts gliding leftward (seconds).
+pub const CONVEYOR_START_PAUSE_SEC: f32 = 0.85;
+/// Visual gap between repeated copies on the conveyor belt (pixels).
+pub const CONVEYOR_GAP_PX: f32 = 42.0;
+
+/// Compute the continuous leftward offset (`0.0..loop_span_px`) for a seamless conveyor-belt
+/// marquee ("chạy băng chuyền"):
+/// - `[0.0, 0.85s]`: brief hold at `0.0` so the opening words are instantly legible
+/// - `> 0.85s`: smooth continuous wraparound glide modulo `loop_span_px` (`text_w + gap`)
+pub fn compute_conveyor_offset(elapsed_sec: f32, loop_span_px: f32, speed_px_sec: f32) -> f32 {
+    if loop_span_px <= 1.0 || !elapsed_sec.is_finite() {
+        return 0.0;
+    }
+    let t = elapsed_sec.max(0.0);
+    if t <= CONVEYOR_START_PAUSE_SEC {
+        return 0.0;
+    }
+    let speed = speed_px_sec.clamp(12.0, 120.0);
+    let moved = (t - CONVEYOR_START_PAUSE_SEC) * speed;
+    moved.rem_euclid(loop_span_px)
+}
+
+/// Paint a seamless continuous conveyor-belt single-line marquee ("chạy băng chuyền").
+///
+/// - Measures exact Retina text width with `window.text_system().shape_line(...)` (100% accurate
+///   for Vietnamese diacritics, CJK, and proportional fonts).
+/// - When text fits cleanly within `bounds`, renders static with zero scroll and zero fade mask.
+/// - When text overflows and `animate == true`, renders two seamless copies separated by
+///   `CONVEYOR_GAP_PX` gliding continuously leftward with feathered left & right edge fades!
+pub fn render_conveyor_marquee(cfg: MarqueeConfig) -> impl IntoElement {
+    let clean = sanitize_ui_text(&cfg.text);
+    let height = cfg.line_height;
+
+    div()
+        .w_full()
+        .min_w_0()
+        .h(height)
+        .overflow_hidden()
+        .child(
+            canvas(
+                |_, _, _| {},
+                move |bounds, _, window, cx| {
+                    if clean.is_empty() || f32::from(bounds.size.width) <= 4.0 {
+                        return;
+                    }
+
+                    let mut font = window.text_style().font();
+                    font.weight = cfg.font_weight;
+
+                    let run = TextRun {
+                        len: clean.len(),
+                        font,
+                        color: cfg.color,
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    };
+
+                    let shaped = window.text_system().shape_line(
+                        SharedString::from(clean.clone()),
+                        cfg.font_size,
+                        &[run],
+                        None,
+                    );
+
+                    let container_w = f32::from(bounds.size.width);
+                    let text_w = f32::from(shaped.width);
+                    let oy = f32::from(bounds.origin.y)
+                        + ((f32::from(bounds.size.height) - f32::from(cfg.line_height)) * 0.5)
+                            .max(0.0);
+
+                    if text_w <= container_w + 1.0 {
+                        let ox = if cfg.centered_when_fits {
+                            f32::from(bounds.origin.x) + (container_w - text_w) * 0.5
+                        } else {
+                            f32::from(bounds.origin.x)
+                        };
+                        let _ = shaped.paint(point(px(ox), px(oy)), cfg.line_height, window, cx);
+                        return;
+                    }
+
+                    let loop_span = text_w + CONVEYOR_GAP_PX;
+                    let offset = if cfg.animate {
+                        compute_conveyor_offset(cfg.elapsed_sec, loop_span, cfg.speed_px_sec)
+                    } else {
+                        0.0
+                    };
+
+                    let origin_x = f32::from(bounds.origin.x);
+                    let x1 = origin_x - offset;
+                    let x2 = x1 + loop_span;
+                    let fade_w = (EDGE_FADE_PX * 0.85).min(container_w * 0.22);
+                    let left_strength = if cfg.animate && cfg.elapsed_sec > CONVEYOR_START_PAUSE_SEC {
+                        ((cfg.elapsed_sec - CONVEYOR_START_PAUSE_SEC) / 0.35).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+
+                    window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                        let _ = shaped.paint(point(px(x1), px(oy)), cfg.line_height, window, cx);
+                        if cfg.animate && x2 < origin_x + container_w {
+                            let _ = shaped.paint(
+                                point(px(x2), px(oy)),
+                                cfg.line_height,
+                                window,
+                                cx,
+                            );
+                        }
+
+                        if left_strength > 0.02 && cfg.fade_bg.a > 0.05 {
+                            paint_edge_fade(
+                                window,
+                                bounds,
+                                fade_w,
+                                cfg.fade_bg,
+                                left_strength,
+                                true,
+                            );
+                        }
+                        if cfg.fade_bg.a > 0.05 {
+                            paint_edge_fade(window, bounds, fade_w, cfg.fade_bg, 1.0, false);
+                        }
+                    });
+                },
+            )
+            .size_full(),
+        )
+}
+
 fn paint_edge_fade(
     window: &mut gpui::Window,
     bounds: Bounds<Pixels>,
@@ -238,5 +367,26 @@ mod tests {
 
         let zero_overflow = compute_marquee_offset(4.0, 0.0, speed);
         assert_eq!(zero_overflow, 0.0);
+    }
+
+    #[test]
+    fn conveyor_marquee_holds_briefly_then_loops_continuously() {
+        let span = 200.0;
+        let speed = 40.0; // 5.0s per full revolution
+
+        assert_eq!(compute_conveyor_offset(0.0, span, speed), 0.0);
+        assert_eq!(
+            compute_conveyor_offset(CONVEYOR_START_PAUSE_SEC - 0.05, span, speed),
+            0.0
+        );
+
+        let mid = compute_conveyor_offset(CONVEYOR_START_PAUSE_SEC + 2.5, span, speed);
+        assert!((mid - 100.0).abs() < 0.01, "expected 100.0, got {mid}");
+
+        // Wraps seamlessly after one complete span without jumping back to pause
+        let wrapped = compute_conveyor_offset(CONVEYOR_START_PAUSE_SEC + 5.5, span, speed);
+        assert!((wrapped - 20.0).abs() < 0.01, "expected 20.0 after wrap, got {wrapped}");
+
+        assert_eq!(compute_conveyor_offset(3.0, 0.0, speed), 0.0);
     }
 }
