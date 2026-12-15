@@ -77,6 +77,13 @@ impl Default for DisplayNotchGeometry {
     }
 }
 
+/// Snapshot of text/URLs and local file paths read directly from the OS pasteboard.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SystemClipboardSnapshot {
+    pub texts: Vec<String>,
+    pub file_paths: Vec<std::path::PathBuf>,
+}
+
 /// Global pointer state projected into the Dynamic Island window's top-left GPUI coordinates.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct IslandPointerState {
@@ -90,6 +97,7 @@ pub struct IslandPointerState {
 mod mac {
     use super::{
         disambiguate_display_names, ConnectedDisplayInfo, DisplayNotchGeometry, IslandPointerState,
+        SystemClipboardSnapshot,
     };
     use gpui::Window;
     use zeflux_core::DynamicIslandDisplayMode;
@@ -98,12 +106,14 @@ mod mac {
     use objc2::{ffi, msg_send, sel, MainThreadMarker};
     use objc2_app_kit::{
         NSApplication, NSColor, NSEvent, NSHapticFeedbackManager, NSHapticFeedbackPattern,
-        NSHapticFeedbackPerformanceTime, NSHapticFeedbackPerformer, NSMenu, NSScreen, NSView,
+        NSHapticFeedbackPerformanceTime, NSHapticFeedbackPerformer, NSMenu, NSPasteboard,
+        NSPasteboardTypeFileURL, NSPasteboardTypeString, NSPasteboardTypeURL, NSScreen, NSView,
         NSWindow, NSWindowButton, NSWindowCollectionBehavior, NSWindowStyleMask,
     };
-    use objc2_foundation::{NSPoint, NSRect, NSSize, NSString, NSUserDefaults};
+    use objc2_foundation::{NSPoint, NSRect, NSSize, NSString, NSUserDefaults, NSURL};
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use std::ffi::{c_void, CStr};
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicPtr, Ordering};
     use std::sync::Once;
 
@@ -609,15 +619,87 @@ mod mac {
             NSHapticFeedbackPerformanceTime::Now,
         );
     }
+
+    /// Monotonic macOS pasteboard generation counter (`NSPasteboard::changeCount`) so
+    /// Dynamic Island DropZone can detect new copies at 0% CPU cost.
+    pub fn clipboard_change_count() -> Option<isize> {
+        let pb = NSPasteboard::generalPasteboard();
+        Some(pb.changeCount())
+    }
+
+    /// Read plain text, URLs (`public.url`), and copied Finder file URLs (`public.file-url`)
+    /// directly from `NSPasteboard::generalPasteboard()`.
+    ///
+    /// Upstream `gpui 0.2.2`'s `cx.read_from_clipboard()` only inspects `"public.utf8-plain-text"`,
+    /// missing URL-only browser copies and Finder file copies.
+    pub fn read_system_clipboard() -> SystemClipboardSnapshot {
+        let pb = NSPasteboard::generalPasteboard();
+        let mut out = SystemClipboardSnapshot::default();
+        // SAFETY: AppKit global pasteboard type constants are immutable static `NSString`s.
+        let (ty_url, ty_str, ty_file) = unsafe {
+            (
+                NSPasteboardTypeURL,
+                NSPasteboardTypeString,
+                NSPasteboardTypeFileURL,
+            )
+        };
+
+        let push_text = |texts: &mut Vec<String>, s: String| {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() && !texts.iter().any(|existing| existing == trimmed) {
+                texts.push(trimmed.to_string());
+            }
+        };
+        let push_file = |files: &mut Vec<PathBuf>, raw_url: &NSString| {
+            if let Some(url) = NSURL::URLWithString(raw_url) {
+                let resolved = url.filePathURL().unwrap_or(url);
+                if let Some(path_ns) = resolved.path() {
+                    let p = PathBuf::from(path_ns.to_string());
+                    if !p.as_os_str().is_empty() && !files.contains(&p) {
+                        files.push(p);
+                    }
+                }
+            }
+        };
+
+        if let Some(items) = pb.pasteboardItems() {
+            let count = items.count();
+            for i in 0..count {
+                let item = items.objectAtIndex(i);
+                if let Some(u) = item.stringForType(ty_url) {
+                    push_text(&mut out.texts, u.to_string());
+                }
+                if let Some(s) = item.stringForType(ty_str) {
+                    push_text(&mut out.texts, s.to_string());
+                }
+                if let Some(f) = item.stringForType(ty_file) {
+                    push_file(&mut out.file_paths, &f);
+                }
+            }
+        }
+
+        // Top-level fallbacks for legacy pasteboard writers that don't populate `pasteboardItems`
+        if let Some(u) = pb.stringForType(ty_url) {
+            push_text(&mut out.texts, u.to_string());
+        }
+        if let Some(s) = pb.stringForType(ty_str) {
+            push_text(&mut out.texts, s.to_string());
+        }
+        if let Some(f) = pb.stringForType(ty_file) {
+            push_file(&mut out.file_paths, &f);
+        }
+
+        out
+    }
 }
 
 #[cfg(target_os = "macos")]
 pub use mac::{
-    configure_dynamic_island_window, configure_floating_pip_window,
+    clipboard_change_count, configure_dynamic_island_window, configure_floating_pip_window,
     configure_frameless_macos_window, detect_display_notch_geometry, hide_main_window,
     list_connected_displays, perform_window_drag, position_dynamic_island_window,
-    sample_island_pointer, set_window_ignores_mouse_events, show_main_window,
-    trigger_haptic_alignment,
+    read_system_clipboard, sample_island_pointer, set_window_ignores_mouse_events,
+    show_main_window, trigger_haptic_alignment,
 };
 
 #[cfg(not(target_os = "macos"))]
@@ -676,6 +758,16 @@ pub fn perform_window_drag(window: &Window) {
 
 #[cfg(not(target_os = "macos"))]
 pub fn trigger_haptic_alignment() {}
+
+#[cfg(not(target_os = "macos"))]
+pub fn clipboard_change_count() -> Option<isize> {
+    None
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn read_system_clipboard() -> SystemClipboardSnapshot {
+    SystemClipboardSnapshot::default()
+}
 
 #[cfg(test)]
 mod tests {

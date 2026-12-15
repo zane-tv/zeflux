@@ -305,12 +305,34 @@ fn render_appearance_pane(
     let is_light = shell.preferred_atmosphere == Atmosphere::EditorialLight;
     let is_cinema = shell.preferred_atmosphere == Atmosphere::ObsidianCinema;
     let is_glass = shell.preferred_atmosphere == Atmosphere::DarkGlass;
-    let marquee_speeds: [f32; 4] = [24.0, 36.0, 52.0, 68.0];
-    let eco_opts: [(EcoRenderPolicy, &str); 3] = [
-        (EcoRenderPolicy::Full120Fps, "120Hz"),
-        (EcoRenderPolicy::Balanced60Fps, "60Hz"),
-        (EcoRenderPolicy::Eco30Fps, "30Hz Eco"),
-    ];
+    let marquee_speeds: [(f32, &str); 4] = if shell.settings.language == AppLanguage::Vi {
+        [
+            (24.0, "Chậm"),
+            (36.0, "Vừa"),
+            (52.0, "Nhanh"),
+            (68.0, "Rất nhanh"),
+        ]
+    } else {
+        [
+            (24.0, "Slow"),
+            (36.0, "Medium"),
+            (52.0, "Fast"),
+            (68.0, "Brisk"),
+        ]
+    };
+    let eco_opts: [(EcoRenderPolicy, &str); 3] = if shell.settings.language == AppLanguage::Vi {
+        [
+            (EcoRenderPolicy::Full120Fps, "120Hz"),
+            (EcoRenderPolicy::Balanced60Fps, "60Hz"),
+            (EcoRenderPolicy::Eco30Fps, "Tiết kiệm pin"),
+        ]
+    } else {
+        [
+            (EcoRenderPolicy::Full120Fps, "120Hz"),
+            (EcoRenderPolicy::Balanced60Fps, "60Hz"),
+            (EcoRenderPolicy::Eco30Fps, "30Hz Eco"),
+        ]
+    };
 
     div()
         .w_full()
@@ -383,6 +405,7 @@ fn render_appearance_pane(
             toggle_pill(
                 "set-cinematic-lighting",
                 shell.settings.cinematic_lighting,
+                &s,
                 palette,
                 cx.listener(|shell, _, _, cx| {
                     shell.settings.cinematic_lighting = !shell.settings.cinematic_lighting;
@@ -398,6 +421,7 @@ fn render_appearance_pane(
             toggle_pill(
                 "set-auto-cinema",
                 shell.settings.auto_cinema_on_video,
+                &s,
                 palette,
                 cx.listener(|shell, _, _, cx| {
                     shell.settings.auto_cinema_on_video = !shell.settings.auto_cinema_on_video;
@@ -413,6 +437,7 @@ fn render_appearance_pane(
             toggle_pill(
                 "set-marquee-toggle",
                 shell.settings.marquee_enabled,
+                &s,
                 palette,
                 cx.listener(|shell, _, _, cx| {
                     shell.settings.marquee_enabled = !shell.settings.marquee_enabled;
@@ -429,12 +454,13 @@ fn render_appearance_pane(
                 div()
                     .flex()
                     .flex_row()
+                    .flex_wrap()
                     .gap(px(6.0))
-                    .children(marquee_speeds.into_iter().map(|spd| {
+                    .children(marquee_speeds.into_iter().map(|(spd, lbl)| {
                         let active = (shell.settings.marquee_speed_px_sec - spd).abs() < 4.0;
                         pill_choice(
                             SharedString::from(format!("set-mq-spd-{}", spd as u32)),
-                            format!("{} px/s", spd as u32),
+                            lbl,
                             active,
                             palette,
                             cx.listener(move |shell, _, _, cx| {
@@ -453,10 +479,11 @@ fn render_appearance_pane(
             div()
                 .flex()
                 .flex_row()
+                .flex_wrap()
                 .gap(px(6.0))
                 .children(eco_opts.into_iter().map(|(policy, lbl)| {
                     pill_choice(
-                        SharedString::from(format!("set-eco-{lbl}")),
+                        SharedString::from(format!("set-eco-{policy:?}")),
                         lbl,
                         shell.eco_policy == policy,
                         palette,
@@ -476,6 +503,7 @@ fn render_appearance_pane(
             toggle_pill(
                 "set-dynamic-island-toggle",
                 shell.settings.dynamic_island_enabled,
+                &s,
                 palette,
                 cx.listener(|shell, _, _, cx| {
                     shell.toggle_dynamic_island(cx);
@@ -486,15 +514,15 @@ fn render_appearance_pane(
             let displays = crate::macos_window::list_connected_displays();
             let active_disp_mode = shell.settings.dynamic_island_display;
             let active_disp_name = shell.settings.dynamic_island_display_name.clone();
-            col.child(setting_row(
+            col.child(setting_row_stacked(
                 s.dynamic_island_display,
                 Some(s.dynamic_island_display_hint),
                 palette,
                 div()
+                    .w_full()
                     .flex()
                     .flex_row()
                     .flex_wrap()
-                    .justify_end()
                     .gap(px(6.0))
                     .child(pill_choice(
                         "set-di-disp-primary",
@@ -542,13 +570,15 @@ fn render_appearance_pane(
                         )
                     })),
             ))
-            .child(setting_row(
+            .child(setting_row_stacked(
                 s.dynamic_island_hover,
                 None,
                 palette,
                 div()
+                    .w_full()
                     .flex()
                     .flex_row()
+                    .flex_wrap()
                     .gap(px(6.0))
                     .children(DynamicIslandHoverMode::ALL.into_iter().map(|mode| {
                         let lbl = match mode {
@@ -576,6 +606,7 @@ fn render_appearance_pane(
                 toggle_pill(
                     "set-di-live-activities",
                     shell.settings.dynamic_island_live_activities,
+                    &s,
                     palette,
                     cx.listener(|shell, _, _, cx| {
                         shell.settings.dynamic_island_live_activities =
@@ -591,6 +622,7 @@ fn render_appearance_pane(
                 toggle_pill(
                     "set-di-close-bg",
                     shell.settings.dynamic_island_close_to_background,
+                    &s,
                     palette,
                     cx.listener(|shell, _, _, cx| {
                         shell.settings.dynamic_island_close_to_background =
@@ -601,13 +633,15 @@ fn render_appearance_pane(
             ))
         })
         // Default Visualizer
-        .child(setting_row(
+        .child(setting_row_stacked(
             s.default_visualizer,
             None,
             palette,
             div()
+                .w_full()
                 .flex()
                 .flex_row()
+                .flex_wrap()
                 .gap(px(6.0))
                 .children(VisualizerMode::ALL.into_iter().map(|mode| {
                     pill_choice(
@@ -822,6 +856,7 @@ fn render_updates_section(
                 .child(toggle_pill(
                     "set-auto-check-updates",
                     shell.settings.auto_check_updates,
+                    &s,
                     palette,
                     cx.listener(|shell, _, _, cx| {
                         shell.settings.auto_check_updates = !shell.settings.auto_check_updates;
@@ -892,13 +927,15 @@ fn render_playback_pane(
         .flex_col()
         .gap(px(14.0))
         // Video Quality
-        .child(setting_row(
+        .child(setting_row_stacked(
             s.video_quality,
             None,
             palette,
             div()
+                .w_full()
                 .flex()
                 .flex_row()
+                .flex_wrap()
                 .gap(px(6.0))
                 .children(VideoQuality::ALL.into_iter().map(|q| {
                     pill_choice(
@@ -930,8 +967,11 @@ fn render_playback_pane(
                         .flex_row()
                         .items_center()
                         .justify_between()
+                        .gap(px(12.0))
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
                                 .text_size(px(13.0))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(palette.text_primary)
@@ -940,6 +980,7 @@ fn render_playback_pane(
                         .child(toggle_pill(
                             "set-sb-master",
                             shell.sponsorblock_enabled,
+                            &s,
                             palette,
                             cx.listener(|shell, _, _, cx| {
                                 shell.sponsorblock_enabled = !shell.sponsorblock_enabled;
@@ -956,9 +997,18 @@ fn render_playback_pane(
                         .gap(px(6.0))
                         .children(sb_cats.into_iter().map(|cat| {
                             let active = shell.settings.sponsorblock_categories.contains(&cat);
+                            let cat_lbl = match cat {
+                                SponsorCategory::Sponsor => s.sponsor_cat_sponsor,
+                                SponsorCategory::Intro => s.sponsor_cat_intro,
+                                SponsorCategory::Outro => s.sponsor_cat_outro,
+                                SponsorCategory::SelfPromo => s.sponsor_cat_selfpromo,
+                                SponsorCategory::Interaction => s.sponsor_cat_interaction,
+                                SponsorCategory::MusicOfftopic => s.sponsor_cat_music_offtopic,
+                                _ => cat.label(),
+                            };
                             pill_choice(
                                 SharedString::from(format!("set-sb-cat-{cat:?}")),
-                                cat.label(),
+                                cat_lbl,
                                 active,
                                 palette,
                                 cx.listener(move |shell, _, _, cx| {
@@ -976,6 +1026,7 @@ fn render_playback_pane(
             div()
                 .flex()
                 .flex_row()
+                .flex_wrap()
                 .gap(px(6.0))
                 .children(grace_opts.into_iter().map(|sec| {
                     let lbl = if sec == 0 {
@@ -1003,10 +1054,11 @@ fn render_playback_pane(
             div()
                 .flex()
                 .flex_row()
+                .flex_wrap()
                 .gap(px(6.0))
                 .children(xfade_opts.into_iter().map(|sec| {
                     let lbl = if sec <= 0.1 {
-                        "Off".to_string()
+                        s.autoplay_off.to_string()
                     } else {
                         format!("{:.0}s", sec)
                     };
@@ -1031,6 +1083,7 @@ fn render_playback_pane(
             toggle_pill(
                 "set-lufs-toggle",
                 dsp.lufs_normalize,
+                &s,
                 palette,
                 cx.listener(|shell, _, _, cx| {
                     let mut next = shell.snapshot.dsp.clone();
@@ -1625,6 +1678,7 @@ fn render_accounts_pane(
             toggle_pill(
                 "set-incognito-toggle",
                 shell.incognito_mode,
+                &s,
                 palette,
                 cx.listener(|shell, _, _, cx| shell.toggle_incognito(cx)),
             ),
@@ -1637,6 +1691,7 @@ fn render_accounts_pane(
             toggle_pill(
                 "set-sync-hist",
                 shell.settings.two_way_sync_history,
+                &s,
                 palette,
                 cx.listener(|shell, _, _, cx| {
                     shell.settings.two_way_sync_history = !shell.settings.two_way_sync_history;
@@ -1652,6 +1707,7 @@ fn render_accounts_pane(
             toggle_pill(
                 "set-sync-likes",
                 shell.settings.two_way_sync_likes,
+                &s,
                 palette,
                 cx.listener(|shell, _, _, cx| {
                     shell.settings.two_way_sync_likes = !shell.settings.two_way_sync_likes;
@@ -1667,6 +1723,7 @@ fn render_accounts_pane(
             toggle_pill(
                 "set-filter-shorts",
                 shell.settings.filter_shorts,
+                &s,
                 palette,
                 cx.listener(|shell, _, _, cx| {
                     shell.settings.filter_shorts = !shell.settings.filter_shorts;
@@ -1683,22 +1740,22 @@ fn render_shortcuts_pane(
 ) -> impl IntoElement {
     let s = shell.strings();
     let shortcuts: [(&str, &str); 16] = [
-        ("⌘K / /", "Search & Command Palette"),
-        ("⌘,", "Settings"),
-        ("⌘⇧I", "Toggle Dynamic Island"),
-        ("Space", "Play / Pause"),
-        ("M", "Morph Video ↔ Audio"),
-        ("R", "Cycle Repeat (Off / All / One)"),
-        ("S", "Toggle Shuffle"),
-        ("V", "Cycle Visualizer"),
-        ("L", "Cycle Atmosphere (Light / Cinema / Glass)"),
-        ("I", "Toggle Inspector"),
-        ("P", "Toggle Floating PiP"),
-        ("F", "Fullscreen"),
-        ("← / →", "Seek ±10s"),
-        ("↑ / ↓", "Volume"),
-        ("⌘\\", "Toggle Sidebar"),
-        ("Z", "Undo SponsorBlock Skip"),
+        ("⌘K / /", s.sc_search),
+        ("⌘,", s.sc_settings),
+        ("⌘⇧I", s.sc_dynamic_island),
+        ("Space", s.sc_play_pause),
+        ("M", s.sc_switch_mode),
+        ("R", s.sc_repeat),
+        ("S", s.sc_shuffle),
+        ("V", s.sc_visualizer),
+        ("L", s.sc_theme),
+        ("I", s.sc_inspector),
+        ("P", s.sc_pip),
+        ("F", s.sc_fullscreen),
+        ("← / →", s.sc_seek),
+        ("↑ / ↓", s.sc_volume),
+        ("⌘\\", s.sc_sidebar),
+        ("Z", s.sc_undo_skip),
     ];
 
     div()
@@ -2212,12 +2269,58 @@ fn setting_row(
         .border_color(palette.border_hairline)
         .flex()
         .flex_row()
+        .flex_wrap()
         .items_center()
         .justify_between()
-        .gap(px(14.0))
+        .gap(px(12.0))
         .child(
             div()
                 .flex_1()
+                .min_w(px(170.0))
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette.text_primary)
+                        .child(title.to_string()),
+                )
+                .when_some(hint, |col, h| {
+                    col.child(
+                        div()
+                            .text_size(px(11.5))
+                            .line_height(px(16.0))
+                            .text_color(palette.text_muted)
+                            .child(h.to_string()),
+                    )
+                }),
+        )
+        .child(div().flex_none().child(control))
+}
+
+/// Stacked Settings card (full-width header + hint on top, wrapping pill controls below)
+/// so multi-choice controls like connected displays or quality tiers never crush the label text.
+fn setting_row_stacked(
+    title: &str,
+    hint: Option<&str>,
+    palette: &ZefluxPalette,
+    control: impl IntoElement,
+) -> impl IntoElement {
+    div()
+        .w_full()
+        .p(px(14.0))
+        .rounded(px(16.0))
+        .bg(palette.panel)
+        .border_1()
+        .border_color(palette.border_hairline)
+        .flex()
+        .flex_col()
+        .gap(px(10.0))
+        .child(
+            div()
+                .w_full()
                 .min_w_0()
                 .flex()
                 .flex_col()
@@ -2233,12 +2336,13 @@ fn setting_row(
                     col.child(
                         div()
                             .text_size(px(11.5))
+                            .line_height(px(16.0))
                             .text_color(palette.text_muted)
                             .child(h.to_string()),
                     )
                 }),
         )
-        .child(div().flex_none().child(control))
+        .child(control)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2362,6 +2466,7 @@ fn pill_choice(
         })
         .text_size(px(11.5))
         .font_weight(FontWeight::MEDIUM)
+        .whitespace_nowrap()
         .flex()
         .items_center()
         .cursor_pointer()
@@ -2373,6 +2478,7 @@ fn pill_choice(
 fn toggle_pill(
     id: &'static str,
     on: bool,
+    s: &crate::i18n::UiStrings,
     palette: &ZefluxPalette,
     on_click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
 ) -> impl IntoElement {
@@ -2389,9 +2495,10 @@ fn toggle_pill(
         })
         .text_size(px(11.5))
         .font_weight(FontWeight::MEDIUM)
+        .whitespace_nowrap()
         .flex()
         .items_center()
         .cursor_pointer()
         .on_click(on_click)
-        .child(if on { "On" } else { "Off" })
+        .child(if on { s.autoplay_on } else { s.autoplay_off })
 }

@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.7.1"
+version = "0.7.2"
 edition = "2021"
 rust-version = "1.89"
 license = "MIT"
@@ -58,6 +58,8 @@ objc2-app-kit = { version = "0.3", features = [
     "NSImage",
     "NSMenu",
     "NSPanel",
+    "NSPasteboard",
+    "NSPasteboardItem",
     "NSResponder",
     "NSRunningApplication",
     "NSScreen",
@@ -76,6 +78,7 @@ objc2-foundation = { version = "0.3", features = [
     "NSObject",
     "NSProcessInfo",
     "NSString",
+    "NSURL",
     "NSUserDefaults",
 ] }
 rfd = "0.15"

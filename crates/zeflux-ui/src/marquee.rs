@@ -71,6 +71,14 @@ pub struct MarqueeConfig {
     pub speed_px_sec: f32,
 }
 
+/// Ensure the marquee clip rect never collapses to `0px` height when Taffy resolves
+/// a block-level child's percentage height inside a `flex_1().min_h_0()` container.
+#[inline]
+pub fn effective_marquee_clip_bounds(bounds: Bounds<Pixels>, line_height: Pixels) -> Bounds<Pixels> {
+    let h = f32::from(bounds.size.height).max(f32::from(line_height));
+    Bounds::new(bounds.origin, size(bounds.size.width, px(h)))
+}
+
 /// Paint a crisp single-line GPU-driven Editorial Pause-Glide Marquee.
 ///
 /// - Measures exact Retina text width using `window.text_system().shape_line(...)` (100% accurate
@@ -85,6 +93,7 @@ pub fn render_marquee(cfg: MarqueeConfig) -> impl IntoElement {
     let height = cfg.line_height;
 
     div()
+        .flex()
         .w_full()
         .min_w_0()
         .h(height)
@@ -97,6 +106,7 @@ pub fn render_marquee(cfg: MarqueeConfig) -> impl IntoElement {
                         return;
                     }
 
+                    let clip_bounds = effective_marquee_clip_bounds(bounds, cfg.line_height);
                     let mut font = window.text_style().font();
                     font.weight = cfg.font_weight;
 
@@ -116,18 +126,18 @@ pub fn render_marquee(cfg: MarqueeConfig) -> impl IntoElement {
                         None,
                     );
 
-                    let container_w = f32::from(bounds.size.width);
+                    let container_w = f32::from(clip_bounds.size.width);
                     let text_w = f32::from(shaped.width);
-                    let oy = f32::from(bounds.origin.y)
-                        + ((f32::from(bounds.size.height) - f32::from(cfg.line_height)) * 0.5)
+                    let oy = f32::from(clip_bounds.origin.y)
+                        + ((f32::from(clip_bounds.size.height) - f32::from(cfg.line_height)) * 0.5)
                             .max(0.0);
 
                     if text_w <= container_w + 1.0 {
                         // Fits cleanly: zero scroll, zero fade mask!
                         let ox = if cfg.centered_when_fits {
-                            f32::from(bounds.origin.x) + (container_w - text_w) * 0.5
+                            f32::from(clip_bounds.origin.x) + (container_w - text_w) * 0.5
                         } else {
-                            f32::from(bounds.origin.x)
+                            f32::from(clip_bounds.origin.x)
                         };
                         let _ = shaped.paint(point(px(ox), px(oy)), cfg.line_height, window, cx);
                         return;
@@ -141,12 +151,12 @@ pub fn render_marquee(cfg: MarqueeConfig) -> impl IntoElement {
                         0.0
                     };
 
-                    let paint_x = f32::from(bounds.origin.x) - offset;
+                    let paint_x = f32::from(clip_bounds.origin.x) - offset;
                     let fade_w = EDGE_FADE_PX.min(container_w * 0.22);
                     let left_strength = (offset / 16.0).clamp(0.0, 1.0);
                     let right_strength = ((overflow_px - offset) / 16.0).clamp(0.0, 1.0);
 
-                    window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                    window.with_content_mask(Some(ContentMask { bounds: clip_bounds }), |window| {
                         let _ = shaped.paint(
                             point(px(paint_x), px(oy)),
                             cfg.line_height,
@@ -158,7 +168,7 @@ pub fn render_marquee(cfg: MarqueeConfig) -> impl IntoElement {
                         if left_strength > 0.02 && cfg.fade_bg.a > 0.05 {
                             paint_edge_fade(
                                 window,
-                                bounds,
+                                clip_bounds,
                                 fade_w,
                                 cfg.fade_bg,
                                 left_strength,
@@ -169,7 +179,7 @@ pub fn render_marquee(cfg: MarqueeConfig) -> impl IntoElement {
                         if right_strength > 0.02 && cfg.fade_bg.a > 0.05 {
                             paint_edge_fade(
                                 window,
-                                bounds,
+                                clip_bounds,
                                 fade_w,
                                 cfg.fade_bg,
                                 right_strength,
@@ -179,7 +189,8 @@ pub fn render_marquee(cfg: MarqueeConfig) -> impl IntoElement {
                     });
                 },
             )
-            .size_full(),
+            .w_full()
+            .h(height),
         )
 }
 
@@ -217,6 +228,7 @@ pub fn render_conveyor_marquee(cfg: MarqueeConfig) -> impl IntoElement {
     let height = cfg.line_height;
 
     div()
+        .flex()
         .w_full()
         .min_w_0()
         .h(height)
@@ -229,6 +241,7 @@ pub fn render_conveyor_marquee(cfg: MarqueeConfig) -> impl IntoElement {
                         return;
                     }
 
+                    let clip_bounds = effective_marquee_clip_bounds(bounds, cfg.line_height);
                     let mut font = window.text_style().font();
                     font.weight = cfg.font_weight;
 
@@ -248,17 +261,17 @@ pub fn render_conveyor_marquee(cfg: MarqueeConfig) -> impl IntoElement {
                         None,
                     );
 
-                    let container_w = f32::from(bounds.size.width);
+                    let container_w = f32::from(clip_bounds.size.width);
                     let text_w = f32::from(shaped.width);
-                    let oy = f32::from(bounds.origin.y)
-                        + ((f32::from(bounds.size.height) - f32::from(cfg.line_height)) * 0.5)
+                    let oy = f32::from(clip_bounds.origin.y)
+                        + ((f32::from(clip_bounds.size.height) - f32::from(cfg.line_height)) * 0.5)
                             .max(0.0);
 
                     if text_w <= container_w + 1.0 {
                         let ox = if cfg.centered_when_fits {
-                            f32::from(bounds.origin.x) + (container_w - text_w) * 0.5
+                            f32::from(clip_bounds.origin.x) + (container_w - text_w) * 0.5
                         } else {
-                            f32::from(bounds.origin.x)
+                            f32::from(clip_bounds.origin.x)
                         };
                         let _ = shaped.paint(point(px(ox), px(oy)), cfg.line_height, window, cx);
                         return;
@@ -271,7 +284,7 @@ pub fn render_conveyor_marquee(cfg: MarqueeConfig) -> impl IntoElement {
                         0.0
                     };
 
-                    let origin_x = f32::from(bounds.origin.x);
+                    let origin_x = f32::from(clip_bounds.origin.x);
                     let x1 = origin_x - offset;
                     let x2 = x1 + loop_span;
                     let fade_w = (EDGE_FADE_PX * 0.85).min(container_w * 0.22);
@@ -281,7 +294,7 @@ pub fn render_conveyor_marquee(cfg: MarqueeConfig) -> impl IntoElement {
                         0.0
                     };
 
-                    window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                    window.with_content_mask(Some(ContentMask { bounds: clip_bounds }), |window| {
                         let _ = shaped.paint(point(px(x1), px(oy)), cfg.line_height, window, cx);
                         if cfg.animate && x2 < origin_x + container_w {
                             let _ = shaped.paint(
@@ -295,7 +308,7 @@ pub fn render_conveyor_marquee(cfg: MarqueeConfig) -> impl IntoElement {
                         if left_strength > 0.02 && cfg.fade_bg.a > 0.05 {
                             paint_edge_fade(
                                 window,
-                                bounds,
+                                clip_bounds,
                                 fade_w,
                                 cfg.fade_bg,
                                 left_strength,
@@ -303,12 +316,13 @@ pub fn render_conveyor_marquee(cfg: MarqueeConfig) -> impl IntoElement {
                             );
                         }
                         if cfg.fade_bg.a > 0.05 {
-                            paint_edge_fade(window, bounds, fade_w, cfg.fade_bg, 1.0, false);
+                            paint_edge_fade(window, clip_bounds, fade_w, cfg.fade_bg, 1.0, false);
                         }
                     });
                 },
             )
-            .size_full(),
+            .w_full()
+            .h(height),
         )
 }
 
@@ -388,5 +402,17 @@ mod tests {
         assert!((wrapped - 20.0).abs() < 0.01, "expected 20.0 after wrap, got {wrapped}");
 
         assert_eq!(compute_conveyor_offset(3.0, 0.0, speed), 0.0);
+    }
+
+    #[test]
+    fn clip_bounds_never_collapses_to_zero_height() {
+        let collapsed = Bounds::new(point(px(120.0), px(55.5)), size(px(330.0), px(0.0)));
+        let fixed = effective_marquee_clip_bounds(collapsed, px(18.0));
+        assert_eq!(fixed.origin, collapsed.origin);
+        assert_eq!(fixed.size.width, px(330.0));
+        assert_eq!(fixed.size.height, px(18.0));
+
+        let taller = Bounds::new(point(px(10.0), px(20.0)), size(px(200.0), px(24.0)));
+        assert_eq!(effective_marquee_clip_bounds(taller, px(18.0)).size.height, px(24.0));
     }
 }

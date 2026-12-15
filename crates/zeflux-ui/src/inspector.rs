@@ -3076,7 +3076,11 @@ fn render_chapters_tab(
                                         .text_size(px(12.5))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(palette.text_primary)
-                                        .child("SponsorBlock"),
+                                        .child(if shell.settings.language == zeflux_core::AppLanguage::Vi {
+                                            "Tự bỏ qua quảng cáo"
+                                        } else {
+                                            "Auto-Skip Ads"
+                                        }),
                                 ),
                         )
                         .child(

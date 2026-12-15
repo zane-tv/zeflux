@@ -27,7 +27,7 @@ use zeflux_gpu::{
     paint_dynamic_island_spectrum, paint_island_hud_bar, paint_vinyl_halo,
     paint_waveform_scrubber_with_duration, DynamicIslandShellStyle,
 };
-use zeflux_yt::parse_youtube_url;
+use zeflux_yt::{extract_playlist_id, parse_youtube_url};
 
 /// Fixed transparent GPUI overlay canvas dimensions (no OS window resize per animation frame).
 pub const ISLAND_CANVAS_W: f32 = 540.0;
@@ -219,6 +219,7 @@ pub enum IslandCommand {
     RevealDownload(String),
     DropExternalPaths { paths: Vec<PathBuf>, enqueue_only: bool },
     DropUrl { url: String, enqueue_only: bool },
+    PickLocalFiles { enqueue_only: bool },
 }
 
 /// Target geometry computed purely from `(mode, tab, notch_geometry, scroll_swell)`.
@@ -334,7 +335,7 @@ pub fn compute_island_target_geometry(
         }
         IslandMode::DropZone => IslandTargetGeometry {
             width: 448.0,
-            height: if physical_notch { 178.0 } else { 164.0 },
+            height: if physical_notch { 196.0 } else { 182.0 },
             ear_radius: if attached { 15.0 } else { 0.0 },
             corner_radius: if attached { 26.0 } else { 24.0 },
             top_offset,
@@ -406,6 +407,139 @@ pub fn is_supported_media_path(path: &Path) -> bool {
     )
 }
 
+/// Validated media payload extracted from the OS clipboard for Dynamic Island DropZone paste.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClipboardDropPayload {
+    YouTubeUrl(String),
+    LocalPaths(Vec<PathBuf>),
+}
+
+fn normalize_youtube_url_candidate(raw: &str) -> Option<String> {
+    let trimmed = raw
+        .trim()
+        .trim_matches(['<', '>', '"', '\'', '(', ')', '[', ']'])
+        .trim_end_matches(['.', ',', ';', ':', '!', '?', ')', ']', '}']);
+    if trimmed.is_empty() {
+        return None;
+    }
+    if parse_youtube_url(trimmed).is_some() {
+        if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+            return Some(trimmed.to_string());
+        }
+        return Some(format!("https://{trimmed}"));
+    }
+    None
+}
+
+fn decode_percent_path(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            ) {
+                out.push(((hi << 4) | lo) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn parse_pasted_local_media_path(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim().trim_matches(['"', '\'', '<', '>']);
+    if trimmed.is_empty() {
+        return None;
+    }
+    let path_str = if let Some(rest) = trimmed.strip_prefix("file://localhost/") {
+        format!("/{}", decode_percent_path(rest))
+    } else if let Some(rest) = trimmed.strip_prefix("file:///") {
+        format!("/{}", decode_percent_path(rest))
+    } else if trimmed.starts_with('/') || trimmed.starts_with("~/") {
+        trimmed.to_string()
+    } else {
+        return None;
+    };
+    let path = if let Some(rel) = path_str.strip_prefix("~/") {
+        std::env::var_os("HOME").map(PathBuf::from)?.join(rel)
+    } else {
+        PathBuf::from(path_str)
+    };
+    if is_supported_media_path(&path) && path.exists() {
+        Some(path)
+    } else {
+        None
+    }
+}
+
+/// Extract a playable YouTube URL (even inside multi-word share text, newlines, or brackets)
+/// or copied local audio/video file paths from clipboard texts & Finder file URLs.
+pub fn extract_drop_payload_from_clipboard(
+    texts: &[String],
+    file_paths: &[PathBuf],
+) -> Option<ClipboardDropPayload> {
+    // 1. Check copied Finder files & .webloc/.url bookmarks first
+    let mut media_paths = Vec::new();
+    for p in file_paths {
+        if let Some(url) = extract_youtube_url_from_bookmark_file(p) {
+            return Some(ClipboardDropPayload::YouTubeUrl(url));
+        }
+        if is_supported_media_path(p) || p.is_dir() {
+            media_paths.push(p.clone());
+        }
+    }
+    if !media_paths.is_empty() {
+        return Some(ClipboardDropPayload::LocalPaths(media_paths));
+    }
+
+    // 2. Scan clipboard strings for direct or embedded YouTube / YouTube Music URLs
+    for text in texts {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(url) = normalize_youtube_url_candidate(trimmed) {
+            return Some(ClipboardDropPayload::YouTubeUrl(url));
+        }
+        for token in trimmed.split(|c: char| {
+            c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\'' | '(' | ')' | '[' | ']')
+        }) {
+            if let Some(url) = normalize_youtube_url_candidate(token) {
+                return Some(ClipboardDropPayload::YouTubeUrl(url));
+            }
+        }
+        // Bare YouTube playlist ID (`PL...`, `OLAK5uy_...`, etc.)
+        if let Some(pid) = extract_playlist_id(trimmed) {
+            return Some(ClipboardDropPayload::YouTubeUrl(format!(
+                "https://www.youtube.com/playlist?list={pid}"
+            )));
+        }
+    }
+
+    // 3. Fallback: pasted local audio/video paths (`file:///...` or `/path/to/song.flac`)
+    let mut text_paths = Vec::new();
+    for text in texts {
+        for line in text.lines() {
+            if let Some(p) = parse_pasted_local_media_path(line) {
+                if !text_paths.contains(&p) {
+                    text_paths.push(p);
+                }
+            }
+        }
+    }
+    if !text_paths.is_empty() {
+        return Some(ClipboardDropPayload::LocalPaths(text_paths));
+    }
+
+    None
+}
+
 /// Pure pin / outside-click dismissal rule:
 /// - Explicitly `pinned == true` NEVER dismisses when clicking or focusing outside on other apps.
 /// - Temporarily `click_opened == true` (opened by clicking Compact/Dormant/Peek without pinning)
@@ -460,6 +594,10 @@ pub struct DynamicIslandWindow {
     was_mouse_down_outside: bool,
     drop_target_enqueue: bool,
     external_drag_active: bool,
+    drop_opened_by_click: bool,
+    drop_feedback: Option<(String, bool, Instant)>,
+    drop_clipboard_change_count: Option<isize>,
+    drop_clipboard_preview: Option<ClipboardDropPayload>,
 
     // Playback & Live Activity tracking
     active_peek: Option<ActivePeek>,
@@ -570,6 +708,10 @@ impl DynamicIslandWindow {
             was_mouse_down_outside: false,
             drop_target_enqueue: false,
             external_drag_active: false,
+            drop_opened_by_click: false,
+            drop_feedback: None,
+            drop_clipboard_change_count: None,
+            drop_clipboard_preview: None,
             active_peek: None,
             last_seen_activity_seq: 0,
             last_playing_at: None,
@@ -835,6 +977,21 @@ impl DynamicIslandWindow {
             self.last_playing_at = Some(now);
         }
 
+        if self.mode == IslandMode::DropZone {
+            if let Some((_, _, shown_at)) = &self.drop_feedback {
+                if now.duration_since(*shown_at) >= Duration::from_secs(3) {
+                    self.drop_feedback = None;
+                }
+            }
+            let cur_cc = macos_window::clipboard_change_count();
+            if cur_cc.is_none() || cur_cc != self.drop_clipboard_change_count {
+                self.drop_clipboard_change_count = cur_cc;
+                self.drop_clipboard_preview = self.read_clipboard_payload(cx);
+            }
+        } else if self.drop_feedback.is_some() {
+            self.drop_feedback = None;
+        }
+
         // 1. Poll macOS display / notch / fullscreen geometry immediately on display change or ~4Hz
         let display_pref_changed =
             display_mode != self.last_display_mode || display_name != self.last_display_name;
@@ -1086,13 +1243,16 @@ impl DynamicIslandWindow {
         }
         if self.external_drag_active && ptr.mouse_buttons_down && in_drop_approach {
             if self.mode != IslandMode::DropZone {
+                self.drop_opened_by_click = false;
                 self.set_mode(IslandMode::DropZone, reduced_motion, true);
             }
             self.drop_target_enqueue = ptr.rel_x >= ISLAND_CANVAS_W * 0.5;
         } else if self.mode == IslandMode::DropZone && !ptr.mouse_buttons_down {
-            // Released or drag cancelled outside
+            // Released or drag cancelled outside (keep click-opened DropZone steady so the user
+            // can copy a link in their browser and move back to paste!)
+            let was_drag = self.external_drag_active;
             self.external_drag_active = false;
-            if !in_hit {
+            if was_drag && !self.drop_opened_by_click && !in_hit {
                 let fallback = if is_playing || has_active_download {
                     IslandMode::Compact
                 } else {
@@ -1244,20 +1404,71 @@ impl DynamicIslandWindow {
             }
         }
         self.external_drag_active = false;
+        self.drop_opened_by_click = false;
+        self.drop_feedback = None;
         self.set_mode(IslandMode::Compact, reduced_motion, false);
     }
 
-    fn paste_clipboard_url(&mut self, enqueue_only: bool, reduced_motion: bool, cx: &mut Context<Self>) {
+    fn read_clipboard_payload(&self, cx: &Context<Self>) -> Option<ClipboardDropPayload> {
+        let mut sys = macos_window::read_system_clipboard();
         if let Some(item) = cx.read_from_clipboard() {
             if let Some(text) = item.text() {
                 let trimmed = text.trim();
-                if parse_youtube_url(trimmed).is_some() {
-                    self.push_command(IslandCommand::DropUrl {
-                        url: trimmed.to_string(),
-                        enqueue_only,
-                    });
-                    self.set_mode(IslandMode::Compact, reduced_motion, true);
+                if !trimmed.is_empty() && !sys.texts.iter().any(|t| t == trimmed) {
+                    sys.texts.push(trimmed.to_string());
                 }
+            }
+        }
+        extract_drop_payload_from_clipboard(&sys.texts, &sys.file_paths)
+    }
+
+    fn refresh_drop_clipboard_preview(&mut self, cx: &Context<Self>) {
+        self.drop_clipboard_change_count = macos_window::clipboard_change_count();
+        self.drop_clipboard_preview = self.read_clipboard_payload(cx);
+    }
+
+    fn paste_clipboard_url(&mut self, enqueue_only: bool, reduced_motion: bool, cx: &mut Context<Self>) {
+        let payload = self.read_clipboard_payload(cx);
+        self.drop_clipboard_preview = payload.clone();
+        self.drop_clipboard_change_count = macos_window::clipboard_change_count();
+
+        match payload {
+            Some(ClipboardDropPayload::YouTubeUrl(url)) => {
+                self.push_command(IslandCommand::DropUrl { url, enqueue_only });
+                self.drop_feedback = None;
+                self.drop_opened_by_click = false;
+                let next_mode = if self.pinned {
+                    IslandMode::Expanded
+                } else {
+                    IslandMode::Compact
+                };
+                self.set_mode(next_mode, reduced_motion, true);
+                cx.notify();
+            }
+            Some(ClipboardDropPayload::LocalPaths(paths)) => {
+                self.push_command(IslandCommand::DropExternalPaths {
+                    paths,
+                    enqueue_only,
+                });
+                self.drop_feedback = None;
+                self.drop_opened_by_click = false;
+                let next_mode = if self.pinned {
+                    IslandMode::Expanded
+                } else {
+                    IslandMode::Compact
+                };
+                self.set_mode(next_mode, reduced_motion, true);
+                cx.notify();
+            }
+            None => {
+                let lang = self.services.shared_bridge.read().app_language;
+                let s = strings(lang);
+                self.drop_feedback = Some((
+                    s.island_drop_invalid_clipboard.to_string(),
+                    true,
+                    Instant::now(),
+                ));
+                cx.notify();
             }
         }
     }
@@ -1382,10 +1593,18 @@ impl Render for DynamicIslandWindow {
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(move |island, ev: &KeyDownEvent, _, cx| {
                 if ev.keystroke.key == "escape" {
+                    island.drop_opened_by_click = false;
+                    island.drop_feedback = None;
                     island.dismiss_expanded(is_playing, reduced_motion);
                     cx.notify();
                 } else if ev.keystroke.key == "space" && island.mode == IslandMode::Expanded {
                     island.push_command(IslandCommand::TogglePlayPause);
+                } else if (ev.keystroke.modifiers.platform || ev.keystroke.modifiers.control)
+                    && ev.keystroke.key.eq_ignore_ascii_case("v")
+                    && matches!(island.mode, IslandMode::DropZone | IslandMode::Expanded)
+                {
+                    let enqueue = island.mode == IslandMode::DropZone && island.drop_target_enqueue;
+                    island.paste_clipboard_url(enqueue, reduced_motion, cx);
                 }
             }))
             // Layer 1: Hardware-Obsidian Bezier Shell + Concave Ears + Specular Rim + Glow
@@ -1817,7 +2036,7 @@ impl DynamicIslandWindow {
                                                 div()
                                                     .text_size(px(10.5))
                                                     .text_color(pal_copy.text_muted)
-                                                    .child(format!("-{secs}s · SponsorBlock")),
+                                                    .child(format!("-{secs}s · {}", s.island_skipped)),
                                             ),
                                     ),
                             )
@@ -2363,8 +2582,12 @@ impl DynamicIslandWindow {
                                     .justify_center()
                                     .cursor_pointer()
                                     .hover(|st| st.bg(pal.plate))
-                                    .on_click(cx.listener(move |island, _, _, cx| {
+                                    .on_click(cx.listener(move |island, _, window, cx| {
+                                        island.drop_opened_by_click = true;
+                                        island.drop_feedback = None;
+                                        island.refresh_drop_clipboard_preview(cx);
                                         island.set_mode(IslandMode::DropZone, reduced_motion, true);
+                                        window.focus(&island.focus_handle);
                                         cx.notify();
                                     }))
                                     .child(render_icon(
@@ -3181,7 +3404,8 @@ impl DynamicIslandWindow {
                             .text_size(px(10.5))
                             .text_color(pal.text_muted)
                             .child(format!(
-                                "Sync {:+.1}s · {}",
+                                "{} {:+.1}s · {}",
+                                s.island_lyrics_sync_prefix,
                                 bridge.lyrics_offset_sec,
                                 s.island_click_lyric_seek
                             )),
@@ -3845,7 +4069,7 @@ impl DynamicIslandWindow {
                             .gap(px(4.0))
                             .children(
                                 [
-                                    (None, "Off"),
+                                    (None, s.island_sleep_off),
                                     (Some(15), "15m"),
                                     (Some(30), "30m"),
                                     (Some(45), "45m"),
@@ -4072,6 +4296,12 @@ impl DynamicIslandWindow {
     ) -> impl IntoElement {
         let top_safe = if notch_attached { 18.0 } else { 12.0 };
         let enqueue_hl = self.drop_target_enqueue;
+        let feedback = self.drop_feedback.clone();
+        let ready_status = match &self.drop_clipboard_preview {
+            Some(ClipboardDropPayload::YouTubeUrl(_)) => Some((s.island_drop_ready_url, true)),
+            Some(ClipboardDropPayload::LocalPaths(_)) => Some((s.island_drop_ready_files, true)),
+            None => None,
+        };
 
         div()
             .id("island-dropzone-layer")
@@ -4084,8 +4314,8 @@ impl DynamicIslandWindow {
             .flex()
             .flex_col()
             .justify_between()
-            .gap(px(10.0))
-            // Header row
+            .gap(px(8.0))
+            // Header row: title + Browse local file + Cancel
             .child(
                 div()
                     .w_full()
@@ -4093,37 +4323,137 @@ impl DynamicIslandWindow {
                     .flex_row()
                     .items_center()
                     .justify_between()
+                    .gap(px(8.0))
                     .child(
                         div()
-                            .text_size(px(12.0))
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(11.5))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(pal.text_primary)
-                            .child(s.island_drop_title),
+                            .child(clean_clamp(s.island_drop_title, 48)),
                     )
                     .child(
                         div()
-                            .id("island-drop-close")
-                            .h(px(22.0))
-                            .px(px(8.0))
-                            .rounded_full()
-                            .bg(pal.panel)
-                            .text_size(px(10.5))
-                            .text_color(pal.text_secondary)
+                            .flex_none()
                             .flex()
+                            .flex_row()
                             .items_center()
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |island, _, _, cx| {
-                                island.set_mode(IslandMode::Expanded, reduced_motion, false);
-                                cx.notify();
-                            }))
-                            .child(s.cancel),
+                            .gap(px(5.0))
+                            .child(
+                                div()
+                                    .id("island-drop-browse")
+                                    .h(px(22.0))
+                                    .px(px(8.0))
+                                    .rounded_full()
+                                    .bg(pal.panel)
+                                    .border_1()
+                                    .border_color(pal.border_hairline)
+                                    .text_size(px(10.0))
+                                    .text_color(pal.text_secondary)
+                                    .whitespace_nowrap()
+                                    .flex()
+                                    .items_center()
+                                    .cursor_pointer()
+                                    .hover(|st| st.bg(pal.plate).text_color(pal.text_primary))
+                                    .on_click(cx.listener(move |island, _, _, cx| {
+                                        let enqueue = island.drop_target_enqueue;
+                                        island.push_command(IslandCommand::PickLocalFiles {
+                                            enqueue_only: enqueue,
+                                        });
+                                        island.drop_opened_by_click = false;
+                                        island.set_mode(IslandMode::Compact, reduced_motion, true);
+                                        cx.notify();
+                                    }))
+                                    .child(s.island_drop_choose_file),
+                            )
+                            .child(
+                                div()
+                                    .id("island-drop-close")
+                                    .h(px(22.0))
+                                    .px(px(8.0))
+                                    .rounded_full()
+                                    .bg(pal.panel)
+                                    .text_size(px(10.5))
+                                    .text_color(pal.text_secondary)
+                                    .whitespace_nowrap()
+                                    .flex()
+                                    .items_center()
+                                    .cursor_pointer()
+                                    .hover(|st| st.bg(pal.plate))
+                                    .on_click(cx.listener(move |island, _, _, cx| {
+                                        island.drop_opened_by_click = false;
+                                        island.drop_feedback = None;
+                                        island.set_mode(IslandMode::Expanded, reduced_motion, false);
+                                        cx.notify();
+                                    }))
+                                    .child(s.cancel),
+                            ),
                     ),
             )
+            // Live Clipboard Status / Error Feedback Pill
+            .when_some(feedback, |col, (msg, is_err, _)| {
+                col.child(
+                    div()
+                        .w_full()
+                        .px(px(10.0))
+                        .py(px(4.0))
+                        .rounded(px(9.0))
+                        .bg(if is_err { rgba(0xff470422) } else { rgba(0x12a57424) })
+                        .border_1()
+                        .border_color(if is_err {
+                            pal.spark_ember
+                        } else {
+                            pal.semantic_sponsor
+                        })
+                        .text_size(px(10.5))
+                        .text_color(if is_err {
+                            pal.text_primary
+                        } else {
+                            pal.semantic_sponsor
+                        })
+                        .child(clean_clamp(&msg, 72)),
+                )
+            })
+            .when(self.drop_feedback.is_none(), |col| {
+                col.when_some(ready_status, |c, (msg, _)| {
+                    c.child(
+                        div()
+                            .w_full()
+                            .px(px(10.0))
+                            .py(px(3.5))
+                            .rounded(px(9.0))
+                            .bg(rgba(0x12a5741f))
+                            .border_1()
+                            .border_color(rgba(0x12a57455))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .w(px(6.0))
+                                    .h(px(6.0))
+                                    .rounded_full()
+                                    .bg(pal.semantic_sponsor),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(10.5))
+                                    .text_color(pal.text_secondary)
+                                    .child(clean_clamp(msg, 66)),
+                            ),
+                    )
+                })
+            })
             // Two Drop Targets side-by-side: Play Now vs. Add to Queue
             .child(
                 div()
                     .flex_1()
                     .w_full()
+                    .min_h_0()
                     .flex()
                     .flex_row()
                     .gap(px(10.0))
@@ -4145,7 +4475,7 @@ impl DynamicIslandWindow {
                             .flex_col()
                             .items_center()
                             .justify_center()
-                            .gap(px(5.0))
+                            .gap(px(4.0))
                             .cursor_pointer()
                             .on_hover(cx.listener(|island, over: &bool, _, cx| {
                                 if *over {
@@ -4160,7 +4490,7 @@ impl DynamicIslandWindow {
                             .on_click(cx.listener(move |island, _, _, cx| {
                                 island.paste_clipboard_url(false, reduced_motion, cx);
                             }))
-                            .child(render_icon(IconKind::Play, px(18.0), pal.text_primary))
+                            .child(render_icon(IconKind::Play, px(17.0), pal.text_primary))
                             .child(
                                 div()
                                     .text_size(px(12.0))
@@ -4193,7 +4523,7 @@ impl DynamicIslandWindow {
                             .flex_col()
                             .items_center()
                             .justify_center()
-                            .gap(px(5.0))
+                            .gap(px(4.0))
                             .cursor_pointer()
                             .on_hover(cx.listener(|island, over: &bool, _, cx| {
                                 if *over {
@@ -4208,7 +4538,7 @@ impl DynamicIslandWindow {
                             .on_click(cx.listener(move |island, _, _, cx| {
                                 island.paste_clipboard_url(true, reduced_motion, cx);
                             }))
-                            .child(render_icon(IconKind::QueueAdd, px(18.0), pal.text_primary))
+                            .child(render_icon(IconKind::QueueAdd, px(17.0), pal.text_primary))
                             .child(
                                 div()
                                     .text_size(px(12.0))
@@ -4409,5 +4739,71 @@ mod tests {
         assert!(zeflux_gpu::build_dynamic_island_fill_path(100.0, 0.0, 294.0, 36.0, 11.0, 17.0, true).is_some());
         assert!(zeflux_gpu::build_dynamic_island_fill_path(100.0, 28.0, 472.0, 216.0, 0.0, 26.0, false).is_some());
         assert!(zeflux_gpu::build_dynamic_island_fill_path(0.0, 0.0, 2.0, 2.0, 0.0, 4.0, true).is_none());
+    }
+
+    #[test]
+    fn clipboard_extractor_handles_share_text_bare_urls_playlists_and_files() {
+        // Direct YouTube URL with whitespace/newline
+        let direct = extract_drop_payload_from_clipboard(
+            &["  https://www.youtube.com/watch?v=dQw4w9WgXcQ\n".to_string()],
+            &[],
+        );
+        assert_eq!(
+            direct,
+            Some(ClipboardDropPayload::YouTubeUrl(
+                "https://www.youtube.com/watch?v=dQw4w9WgXcQ".to_string()
+            ))
+        );
+
+        // Embedded inside Vietnamese share text with trailing punctuation
+        let share = extract_drop_payload_from_clipboard(
+            &["Nghe bài này hay lắm: https://youtu.be/dQw4w9WgXcQ?si=abc123!".to_string()],
+            &[],
+        );
+        assert_eq!(
+            share,
+            Some(ClipboardDropPayload::YouTubeUrl(
+                "https://youtu.be/dQw4w9WgXcQ?si=abc123".to_string()
+            ))
+        );
+
+        // Bare domain without https://
+        let bare = extract_drop_payload_from_clipboard(
+            &["music.youtube.com/watch?v=dQw4w9WgXcQ".to_string()],
+            &[],
+        );
+        assert_eq!(
+            bare,
+            Some(ClipboardDropPayload::YouTubeUrl(
+                "https://music.youtube.com/watch?v=dQw4w9WgXcQ".to_string()
+            ))
+        );
+
+        // Bare playlist ID
+        let pl = extract_drop_payload_from_clipboard(&["PL1234567890abcdef".to_string()], &[]);
+        assert_eq!(
+            pl,
+            Some(ClipboardDropPayload::YouTubeUrl(
+                "https://www.youtube.com/playlist?list=PL1234567890abcdef".to_string()
+            ))
+        );
+
+        // Finder copied audio file
+        let files = extract_drop_payload_from_clipboard(
+            &["song.flac".to_string()],
+            &[PathBuf::from("/tmp/song.flac")],
+        );
+        assert_eq!(
+            files,
+            Some(ClipboardDropPayload::LocalPaths(vec![PathBuf::from(
+                "/tmp/song.flac"
+            )]))
+        );
+
+        // Non-YouTube text -> None
+        assert_eq!(
+            extract_drop_payload_from_clipboard(&["xin chào thế giới".to_string()], &[]),
+            None
+        );
     }
 }

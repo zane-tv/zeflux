@@ -3074,7 +3074,12 @@ impl ZefluxAppShell {
         self.autoplay_cache.clear();
         self.autoplay_cache_order.clear();
         self.db_size_bytes = self.services.store.db_size_bytes();
-        self.set_notice("Cache cleared", cx);
+        let msg = if self.settings.language == AppLanguage::Vi {
+            "Đã xóa dữ liệu tạm"
+        } else {
+            "Cache cleared"
+        };
+        self.set_notice(msg, cx);
     }
 
     // -------------------------------------------------------------------------
@@ -3314,7 +3319,12 @@ impl ZefluxAppShell {
         self.device_code_session = None;
         self.device_code_status = None;
         self.prefetch_pinned_thumbnails(cx);
-        self.set_notice(format!("Signed in as {name}"), cx);
+        let msg = if self.settings.language == AppLanguage::Vi {
+            format!("Đã đăng nhập: {name}")
+        } else {
+            format!("Signed in as {name}")
+        };
+        self.set_notice(msg, cx);
         // Clear any stale anonymous feeds immediately before refreshing authenticated feeds (#126)
         self.clear_watch_filter_caches();
         self.watch_feed = FeedState::Loading;
@@ -3345,7 +3355,12 @@ impl ZefluxAppShell {
             self.active_account = Some(profile);
             self.account_popover_open = false;
             self.prefetch_pinned_thumbnails(cx);
-            self.set_notice(format!("Switched to {name}"), cx);
+            let msg = if self.settings.language == AppLanguage::Vi {
+                format!("Đã chuyển sang {name}")
+            } else {
+                format!("Switched to {name}")
+            };
+            self.set_notice(msg, cx);
             self.clear_watch_filter_caches();
             self.watch_feed = FeedState::Loading;
             self.watch_continuation = None;
@@ -3383,7 +3398,12 @@ impl ZefluxAppShell {
         self.remote_playlists.clear();
         self.invalidate_auth_scoped_caches(cx);
         self.prefetch_pinned_thumbnails(cx);
-        self.set_notice("Signed out", cx);
+        let msg = if self.settings.language == AppLanguage::Vi {
+            "Đã đăng xuất"
+        } else {
+            "Signed out"
+        };
+        self.set_notice(msg, cx);
         self.refresh_watch_feed(cx);
         if self.watch_filter > 0 && self.watch_filter < 4 {
             self.refresh_watch_filter_feed(self.watch_filter, cx);
@@ -3404,14 +3424,18 @@ impl ZefluxAppShell {
         self.inbox_items.clear();
         self.inbox_continuation = None;
         self.invalidate_auth_scoped_caches(cx);
-        self.set_notice(
+        let msg = if self.settings.language == AppLanguage::Vi {
             if next {
-                "Incognito enabled"
+                "Đã bật chế độ ẩn danh"
             } else {
-                "Incognito disabled"
-            },
-            cx,
-        );
+                "Đã tắt chế độ ẩn danh"
+            }
+        } else if next {
+            "Incognito enabled"
+        } else {
+            "Incognito disabled"
+        };
+        self.set_notice(msg, cx);
         self.refresh_watch_feed(cx);
         if self.watch_filter > 0 && self.watch_filter < 4 {
             self.refresh_watch_filter_feed(self.watch_filter, cx);
@@ -3660,7 +3684,14 @@ impl ZefluxAppShell {
             self.liked_video_ids.insert(vid.clone());
             true
         };
-        self.set_notice(if now_liked { "Liked" } else { "Removed like" }, cx);
+        let msg = if self.settings.language == AppLanguage::Vi {
+            if now_liked { "Đã thích" } else { "Đã bỏ thích" }
+        } else if now_liked {
+            "Liked"
+        } else {
+            "Removed like"
+        };
+        self.set_notice(msg, cx);
         if self.active_account.is_some()
             && !self.incognito_mode
             && self.settings.two_way_sync_likes
@@ -4744,7 +4775,12 @@ impl ZefluxAppShell {
                             shell.local_items.push(item);
                         }
                     }
-                    shell.set_notice(format!("Added {count} local items"), cx);
+                    let msg = if shell.settings.language == AppLanguage::Vi {
+                        format!("Đã thêm {count} file từ máy")
+                    } else {
+                        format!("Added {count} local items")
+                    };
+                    shell.set_notice(msg, cx);
                     cx.notify();
                 });
             }
@@ -4763,7 +4799,8 @@ impl ZefluxAppShell {
                 }
             }
             self.queue.push(item);
-            self.set_notice("Added to queue", cx);
+            let msg = self.strings().added_to_queue;
+            self.set_notice(msg, cx);
             if self.current_item.is_some() {
                 self.prefetch_next_track();
             }
@@ -4807,7 +4844,12 @@ impl ZefluxAppShell {
         if self.current_item.is_some() {
             self.prefetch_next_track();
         }
-        self.set_notice("Playing next", cx);
+        let next_msg = if self.settings.language == AppLanguage::Vi {
+            "Sẽ phát tiếp theo"
+        } else {
+            "Playing next"
+        };
+        self.set_notice(next_msg, cx);
         cx.notify();
     }
 
@@ -5630,7 +5672,12 @@ impl ZefluxAppShell {
                 if !self.watch_later_items.iter().any(|w| w.id == item.id) {
                     self.watch_later_items.insert(0, item.clone());
                 }
-                self.set_notice("Saved to Watch Later", cx);
+                let msg = if self.settings.language == AppLanguage::Vi {
+                    "Đã lưu vào Xem sau"
+                } else {
+                    "Saved to Watch Later"
+                };
+                self.set_notice(msg, cx);
                 cx.notify();
                 return;
             }
@@ -5651,7 +5698,12 @@ impl ZefluxAppShell {
         if let Some(pid) = pl_id {
             let _ = self.services.store.add_to_playlist(&pid, item);
             self.playlists = self.services.store.list_playlists().unwrap_or_default();
-            self.set_notice("Saved to Watch Later", cx);
+            let msg = if self.settings.language == AppLanguage::Vi {
+                "Đã lưu vào Xem sau"
+            } else {
+                "Saved to Watch Later"
+            };
+            self.set_notice(msg, cx);
         }
         cx.notify();
     }
@@ -5659,7 +5711,12 @@ impl ZefluxAppShell {
     pub fn delete_history_entry(&mut self, media_id: &str, cx: &mut Context<Self>) {
         let _ = self.services.store.delete_history_item(media_id);
         self.history.retain(|h| h.item.id != media_id);
-        self.set_notice("Removed from history", cx);
+        let msg = if self.settings.language == AppLanguage::Vi {
+            "Đã xóa khỏi lịch sử"
+        } else {
+            "Removed from history"
+        };
+        self.set_notice(msg, cx);
         cx.notify();
     }
 
@@ -6229,7 +6286,12 @@ impl ZefluxAppShell {
             return;
         }
         if mode == PlaybackMode::CinemaVideo && !self.snapshot.has_video {
-            self.set_notice("Audio only track", cx);
+            let msg = if self.settings.language == AppLanguage::Vi {
+                "Bài này chỉ có âm thanh"
+            } else {
+                "Audio only track"
+            };
+            self.set_notice(msg, cx);
             return;
         }
         if mode != PlaybackMode::CinemaVideo && self.video_fullscreen {
@@ -6261,8 +6323,8 @@ impl ZefluxAppShell {
                 PlaybackMode::AudioStudio => IslandHudIcon::ModeAudio,
             },
             label: match mode {
-                PlaybackMode::CinemaVideo => "Cinema Video".to_string(),
-                PlaybackMode::AudioStudio => "Audio Studio".to_string(),
+                PlaybackMode::CinemaVideo => self.strings().video.to_string(),
+                PlaybackMode::AudioStudio => self.strings().audio.to_string(),
             },
             value_01: None,
             value_text: "M".to_string(),
@@ -6735,7 +6797,12 @@ impl ZefluxAppShell {
         self.snapshot = self.services.media.snapshot();
         if active {
             self.paused_since = None;
-            self.set_notice("Mic input active", cx);
+            let msg = if self.settings.language == AppLanguage::Vi {
+                "Đang bật thu âm từ Micro"
+            } else {
+                "Mic input active"
+            };
+            self.set_notice(msg, cx);
         }
         cx.notify();
     }
@@ -8213,26 +8280,149 @@ impl ZefluxAppShell {
         .detach();
     }
 
+    pub fn pick_local_files_from_island(&mut self, enqueue_only: bool, cx: &mut Context<Self>) {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            let files = rfd::FileDialog::new()
+                .add_filter(
+                    "Media",
+                    &["mp3", "flac", "wav", "m4a", "ogg", "aac", "opus", "mp4", "mkv", "mov", "webm"],
+                )
+                .pick_files();
+            let _ = tx.send(files);
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Some(paths)) = rx.await {
+                if !paths.is_empty() {
+                    let _ = this.update(cx, |shell, cx| {
+                        shell.open_dropped_local_paths(paths, enqueue_only, cx);
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
     pub fn open_dropped_youtube_url(
         &mut self,
         url: String,
         enqueue_only: bool,
         cx: &mut Context<Self>,
     ) {
+        let Some(parsed) = parse_youtube_url(&url) else {
+            return;
+        };
+
         if !enqueue_only {
-            self.play_youtube_url(&url, PlaybackMode::AudioStudio, cx);
+            let preferred = if parsed.is_music || self.playback_mode == PlaybackMode::AudioStudio {
+                PlaybackMode::AudioStudio
+            } else {
+                PlaybackMode::CinemaVideo
+            };
+            self.play_youtube_url(&url, preferred, cx);
             return;
         }
-        if let Some(parsed) = parse_youtube_url(&url) {
-            if let Some(vid) = parsed.video_id {
-                let mut item = MediaItem::from_youtube(vid, "YouTube Track", "YouTube");
-                item.is_music = parsed.is_music;
-                self.enqueue_item(item, cx);
-                self.sync_shared_bridge();
-                return;
-            }
+
+        // Enqueue a single video and backfill its real title/channel/thumbnail asynchronously.
+        if let Some(vid) = parsed.video_id {
+            let placeholder_title = if self.settings.language == AppLanguage::Vi {
+                "Đang tải thông tin bài…"
+            } else {
+                "Loading track…"
+            };
+            let mut item = MediaItem::from_youtube(vid.clone(), placeholder_title, "YouTube");
+            item.is_music = parsed.is_music;
+            item.thumbnail_url = Some(format!("https://i.ytimg.com/vi/{vid}/hqdefault.jpg"));
+            self.enqueue_item(item, cx);
+            self.push_island_activity(IslandLiveActivity::SleepOrAmbient {
+                label: self.strings().added_to_queue.to_string(),
+                detail: "YouTube".to_string(),
+            });
+            self.sync_shared_bridge();
+
+            let yt = self.services.yt.clone();
+            let rt = Arc::clone(&self.services.runtime);
+            let vid_lookup = vid.clone();
+            cx.spawn(async move |this, cx| {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                rt.spawn(async move {
+                    let res = yt.fetch_video_details(&vid_lookup).await;
+                    let _ = tx.send(res);
+                });
+                if let Ok(Ok(details)) = rx.await {
+                    let _ = this.update(cx, |shell, cx| {
+                        let apply_meta = |q: &mut MediaItem| {
+                            if !details.title.trim().is_empty() {
+                                q.title = details.title.clone();
+                            }
+                            if !details.channel.trim().is_empty() {
+                                q.channel = details.channel.clone();
+                            }
+                            if let Some(ref thumb) = details.thumbnail_hd_url {
+                                q.thumbnail_url = Some(thumb.clone());
+                            }
+                        };
+                        for q in &mut shell.queue {
+                            if q.id == vid {
+                                apply_meta(q);
+                            }
+                        }
+                        if let Some(ref mut orig) = shell.unshuffled_queue {
+                            for q in orig.iter_mut() {
+                                if q.id == vid {
+                                    apply_meta(q);
+                                }
+                            }
+                        }
+                        if let Some(ref thumb) = details.thumbnail_hd_url {
+                            shell.ensure_thumbnail(thumb, cx);
+                        }
+                        shell.sync_shared_bridge();
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
+            return;
         }
-        self.play_youtube_url(&url, PlaybackMode::AudioStudio, cx);
+
+        // Enqueue an entire YouTube / YouTube Music playlist without interrupting current playback.
+        if let Some(pl_id) = parsed.playlist_id {
+            let pl_url = format!("https://www.youtube.com/playlist?list={pl_id}");
+            let yt = self.services.yt.clone();
+            let rt = Arc::clone(&self.services.runtime);
+            let is_music = parsed.is_music;
+            cx.spawn(async move |this, cx| {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                rt.spawn(async move {
+                    let res = yt.resolve_playlist(&pl_url, 25, is_music).await;
+                    let _ = tx.send(res);
+                });
+                if let Ok(Ok(items)) = rx.await {
+                    if items.is_empty() {
+                        return;
+                    }
+                    let count = items.len();
+                    let _ = this.update(cx, |shell, cx| {
+                        for item in items {
+                            shell.enqueue_item(item, cx);
+                        }
+                        let detail = if shell.settings.language == AppLanguage::Vi {
+                            format!("+{count} bài")
+                        } else {
+                            format!("+{count} tracks")
+                        };
+                        shell.push_island_activity(IslandLiveActivity::SleepOrAmbient {
+                            label: shell.strings().added_to_queue.to_string(),
+                            detail,
+                        });
+                        shell.sync_shared_bridge();
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
+        }
     }
 
     pub fn process_island_commands(&mut self, cx: &mut Context<Self>) -> bool {
@@ -8304,6 +8494,9 @@ impl ZefluxAppShell {
                 }
                 IslandCommand::DropUrl { url, enqueue_only } => {
                     self.open_dropped_youtube_url(url, enqueue_only, cx);
+                }
+                IslandCommand::PickLocalFiles { enqueue_only } => {
+                    self.pick_local_files_from_island(enqueue_only, cx);
                 }
             }
         }
