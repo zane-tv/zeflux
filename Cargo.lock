@@ -8416,7 +8416,7 @@ dependencies = [
 
 [[package]]
 name = "zeflux-app"
-version = "0.7.2"
+version = "0.7.3"
 dependencies = [
  "anyhow",
  "gpui",
@@ -8435,7 +8435,7 @@ dependencies = [
 
 [[package]]
 name = "zeflux-core"
-version = "0.7.2"
+version = "0.7.3"
 dependencies = [
  "anyhow",
  "chrono",
@@ -8451,7 +8451,7 @@ dependencies = [
 
 [[package]]
 name = "zeflux-gpu"
-version = "0.7.2"
+version = "0.7.3"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -8467,7 +8467,7 @@ dependencies = [
 
 [[package]]
 name = "zeflux-media"
-version = "0.7.2"
+version = "0.7.3"
 dependencies = [
  "anyhow",
  "cpal",
@@ -8486,7 +8486,7 @@ dependencies = [
 
 [[package]]
 name = "zeflux-ui"
-version = "0.7.2"
+version = "0.7.3"
 dependencies = [
  "anyhow",
  "chrono",
@@ -8512,7 +8512,7 @@ dependencies = [
 
 [[package]]
 name = "zeflux-yt"
-version = "0.7.2"
+version = "0.7.3"
 dependencies = [
  "anyhow",
  "chrono",

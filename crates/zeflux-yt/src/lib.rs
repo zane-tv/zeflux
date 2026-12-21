@@ -1412,17 +1412,18 @@ impl ZefluxYt {
     }
 
     /// Evict all cached stream URLs matching `video_id_or_url` (regardless of quality or auth
-    /// epoch) so the UI can force a clean fresh resolve after a playback error or HTTP 403.
+    /// epoch) AND clear cached `visitorData` so the UI forces a clean fresh resolve after a
+    /// playback error or HTTP 403.
     pub fn invalidate_cached_stream(&self, video_id_or_url: &str) {
         let base_id = parse_youtube_url(video_id_or_url)
             .and_then(|p| p.video_id)
             .unwrap_or_else(|| video_id_or_url.trim().to_string());
-        if base_id.is_empty() {
-            return;
+        if !base_id.is_empty() {
+            self.stream_cache
+                .write()
+                .retain(|k, _| k.video_id != base_id);
         }
-        self.stream_cache
-            .write()
-            .retain(|k, _| k.video_id != base_id);
+        self.innertube.invalidate_visitor_data();
     }
 
     /// Alias for `invalidate_cached_stream`.

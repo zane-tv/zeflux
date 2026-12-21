@@ -2056,20 +2056,102 @@ fn render_cinema_video_stage(
                 }),
         )
         .when_some(shell.playback_error.clone(), |stage, err| {
+            let s = shell.strings();
             stage.child(
                 div()
                     .absolute()
                     .bottom(px(154.0))
+                    .left(px(28.0))
                     .right(px(28.0))
-                    .px(px(12.0))
-                    .py(px(6.0))
-                    .rounded_full()
-                    .bg(palette.panel)
-                    .border_1()
-                    .border_color(palette.border_strong)
-                    .text_size(px(11.5))
-                    .text_color(palette.text_primary)
-                    .child(err),
+                    .flex()
+                    .justify_end()
+                    .child(
+                        div()
+                            .max_w(px(520.0))
+                            .min_w_0()
+                            .px(px(14.0))
+                            .py(px(9.0))
+                            .rounded(px(14.0))
+                            .bg(palette.panel)
+                            .border_1()
+                            .border_color(rgba(0xef444466))
+                            .shadow(vec![BoxShadow {
+                                color: rgba(0x00000044).into(),
+                                offset: point(px(0.0), px(6.0)),
+                                blur_radius: px(18.0),
+                                spread_radius: px(0.0),
+                            }])
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .w(px(18.0))
+                                    .h(px(18.0))
+                                    .flex_none()
+                                    .rounded_full()
+                                    .bg(rgba(0xef4444ff))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgba(0xffffffff))
+                                    .child("!"),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .line_clamp(2)
+                                    .text_size(px(12.0))
+                                    .text_color(palette.text_primary)
+                                    .child(err),
+                            )
+                            .child(
+                                div()
+                                    .id("stage-retry-playback")
+                                    .flex_none()
+                                    .px(px(10.0))
+                                    .py(px(4.0))
+                                    .rounded_full()
+                                    .bg(palette.plate)
+                                    .hover(|st| st.bg(palette.border_strong))
+                                    .border_1()
+                                    .border_color(palette.border_strong)
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(palette.text_primary)
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|shell, _, _, cx| {
+                                        shell.retry_current_track(cx);
+                                    }))
+                                    .child(s.retry),
+                            )
+                            .child(
+                                div()
+                                    .id("stage-dismiss-playback-error")
+                                    .flex_none()
+                                    .w(px(22.0))
+                                    .h(px(22.0))
+                                    .rounded_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(12.0))
+                                    .text_color(palette.text_secondary)
+                                    .hover(|st| {
+                                        st.bg(palette.plate)
+                                            .text_color(palette.text_primary)
+                                    })
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|shell, _, _, cx| {
+                                        shell.dismiss_playback_error(cx);
+                                    }))
+                                    .child("×"),
+                            ),
+                    ),
             )
         })
         // SponsorBlock auto-skip whisper toast with Undo

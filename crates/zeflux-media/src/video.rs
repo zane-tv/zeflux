@@ -710,6 +710,8 @@ pub(crate) fn build_video_ffmpeg_args(
             "1".to_string(),
             "-reconnect_streamed".to_string(),
             "1".to_string(),
+            "-reconnect_on_network_error".to_string(),
+            "1".to_string(),
             "-reconnect_delay_max".to_string(),
             "5".to_string(),
             "-rw_timeout".to_string(),

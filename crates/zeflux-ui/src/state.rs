@@ -737,8 +737,9 @@ pub struct ZefluxAppShell {
     pub is_resolving_stream: bool,
     pub playback_error: Option<String>,
     pub playing_offline_file: bool,
-    /// One-shot YouTube stream cache retry tracker on decode error (#391).
+    /// Automatic YouTube stream recovery tracker on decode error (max 2 retries with visitorData rotation).
     pub stream_error_retry_video_id: Option<String>,
+    pub stream_error_retry_count: u8,
     /// Timestamp when the active track entered continuous `Playing` state (#391).
     pub track_play_started_at: Option<Instant>,
     /// Consecutive premature short-end counter (`>= 2` halts auto-advance circuit breaker, #391).
@@ -1107,6 +1108,7 @@ impl ZefluxAppShell {
             playback_error: None,
             playing_offline_file: false,
             stream_error_retry_video_id: None,
+            stream_error_retry_count: 0,
             track_play_started_at: None,
             consecutive_short_ends: 0,
             status_notice: None,
@@ -2324,13 +2326,25 @@ impl ZefluxAppShell {
     }
 
     pub fn set_notice(&mut self, msg: impl Into<String>, cx: &mut Context<Self>) {
-        let text = msg.into();
+        let text = redact_urls_for_ui(&msg.into());
         let lower = text.to_lowercase();
         let kind = if lower.contains("failed")
             || lower.contains("error")
             || lower.contains("unable")
             || lower.contains("invalid")
+            || lower.contains("rejected")
+            || lower.contains("expired")
+            || lower.contains("interrupted")
+            || lower.contains("unavailable")
             || lower.contains("không hợp lệ")
+            || lower.contains("không thể phát")
+            || lower.contains("không khả dụng")
+            || lower.contains("không tìm thấy luồng")
+            || lower.contains("tạm từ chối")
+            || lower.contains("hết hạn")
+            || lower.contains("gián đoạn")
+            || lower.contains("mất kết nối")
+            || lower.contains("tạm dừng do")
             || lower.contains("lỗi")
             || lower.contains("paused after")
         {
@@ -4306,14 +4320,41 @@ impl ZefluxAppShell {
     ) {
         self.consecutive_short_ends = 0;
         self.stream_error_retry_video_id = None;
-        self.start_play_item(item, preferred_mode, open_stage, cx);
+        self.stream_error_retry_count = 0;
+        self.start_play_item_at(item, preferred_mode, open_stage, None, cx);
     }
 
-    fn start_play_item(
+    /// Manually retry playback of the active track (invalidates cached stream + `visitorData`
+    /// and preserves current playback timestamp when interrupted mid-track).
+    pub fn retry_current_track(&mut self, cx: &mut Context<Self>) {
+        let Some(item) = self.current_item.clone() else {
+            return;
+        };
+        if let Some(vid) = item.source.youtube_id() {
+            self.services.yt.invalidate_cached_stream(vid);
+        }
+        let resume_pos = (self.snapshot.position_sec > 2.0).then_some(self.snapshot.position_sec);
+        let mode = self.playback_mode;
+        let open_stage = self.route == ActiveRoute::Stage;
+        self.playback_error = None;
+        self.consecutive_short_ends = 0;
+        self.stream_error_retry_video_id = None;
+        self.stream_error_retry_count = 0;
+        self.start_play_item_at(item, mode, open_stage, resume_pos, cx);
+    }
+
+    /// Dismiss the Stage playback error banner.
+    pub fn dismiss_playback_error(&mut self, cx: &mut Context<Self>) {
+        self.playback_error = None;
+        cx.notify();
+    }
+
+    fn start_play_item_at(
         &mut self,
         item: MediaItem,
         preferred_mode: PlaybackMode,
         open_stage: bool,
+        resume_pos_sec: Option<f64>,
         cx: &mut Context<Self>,
     ) {
         // 1. Immediate zero-stale switch: bump monotonic generation & flush previous audio/video
@@ -4382,7 +4423,9 @@ impl ZefluxAppShell {
         self.last_rendered_pos_sec = -1.0;
         self.track_marquee_epoch = Instant::now();
         self.snapshot = self.services.media.snapshot();
-        self.snapshot.position_sec = 0.0;
+        self.snapshot.position_sec = resume_pos_sec
+            .filter(|p| p.is_finite() && *p > 0.0)
+            .unwrap_or(0.0);
 
         // Load cached waveform peaks immediately if present in SQLite, else pre-seed once into Arc<[f32]> (#398)
         if let Ok(Some(peaks)) = self.services.store.load_waveform_peaks(&item.id) {
@@ -4393,7 +4436,10 @@ impl ZefluxAppShell {
         }
 
         // Record history in SQLite
-        let _ = self.services.store.record_history(&item, 0.0);
+        let _ = self
+            .services
+            .store
+            .record_history(&item, self.snapshot.position_sec);
         self.history = self.services.store.list_history(50).unwrap_or_default();
         self.record_autoplay_played(&item);
         self.push_island_activity(IslandLiveActivity::TrackChanged {
@@ -4561,18 +4607,38 @@ impl ZefluxAppShell {
                             if let Some(a_url) = audio_url {
                                 let video_fps =
                                     resolved.video_stream.as_ref().and_then(|s| s.fps);
+                                let start_at = resume_pos_sec
+                                    .filter(|p| p.is_finite() && *p > 2.0)
+                                    .map(|p| {
+                                        if let Some(d) = dur {
+                                            p.min((d - 2.0).max(0.0))
+                                        } else {
+                                            p
+                                        }
+                                    })
+                                    .unwrap_or(0.0);
                                 shell.services.media.set_video_fps_hint(video_fps);
-                                shell.services.media.play_media_with_duration(
-                                    a_url,
-                                    video_url,
-                                    dur,
-                                    effective_mode,
-                                );
+                                if start_at > 0.05 {
+                                    shell.services.media.play_media_from(
+                                        a_url,
+                                        video_url,
+                                        dur,
+                                        start_at,
+                                        effective_mode,
+                                    );
+                                } else {
+                                    shell.services.media.play_media_with_duration(
+                                        a_url,
+                                        video_url,
+                                        dur,
+                                        effective_mode,
+                                    );
+                                }
                                 shell.snapshot = shell.services.media.snapshot();
                                 shell.ensure_tick_loop(cx);
                             } else {
                                 shell.playback_error =
-                                    Some("No playable stream available".to_string());
+                                    Some(shell.strings().err_no_playable_stream.to_string());
                             }
                             // Re-query synced lyrics with exact resolved duration + cached YouTube timed captions (#103)
                             if shell.lyrics.is_empty() {
@@ -4580,7 +4646,12 @@ impl ZefluxAppShell {
                             }
                         }
                         Err(err) => {
-                            shell.playback_error = Some(err.to_string());
+                            let raw = redact_urls_for_ui(&err.to_string());
+                            tracing::warn!(err = %raw, "YouTube stream resolution failed");
+                            shell.playback_error = Some(format_user_playback_error(
+                                &raw,
+                                shell.settings.language,
+                            ));
                         }
                     }
                     shell.sync_shared_bridge();
@@ -6722,11 +6793,10 @@ impl ZefluxAppShell {
                             }
                         }
                         Err(err) => {
-                            shell.set_notice_kind(
-                                NoticeKind::Error,
-                                format!("Quality error: {err}"),
-                                cx,
-                            );
+                            let raw = redact_urls_for_ui(&err.to_string());
+                            tracing::warn!(err = %raw, "Video quality switch failed");
+                            let msg = format_user_playback_error(&raw, shell.settings.language);
+                            shell.set_notice_kind(NoticeKind::Error, msg, cx);
                         }
                     }
                 }
@@ -9564,6 +9634,7 @@ impl ZefluxAppShell {
             if started.elapsed() >= Duration::from_secs(3) {
                 self.consecutive_short_ends = 0;
                 self.stream_error_retry_video_id = None;
+                self.stream_error_retry_count = 0;
             }
         }
 
@@ -9622,42 +9693,61 @@ impl ZefluxAppShell {
             }
         }
 
-        // 4b. Surface media decode errors cleanly + 1-shot YouTube stream cache invalidation retry (#391).
-        //     NEVER auto-advance to play_next on decode error!
+        // 4b. Surface media decode errors cleanly + automatic YouTube stream recovery (up to 2
+        //     cache + visitorData rotations, preserving mid-track position). NEVER auto-advance!
+        const MAX_STREAM_ERROR_AUTO_RETRIES: u8 = 2;
         if !self.is_resolving_stream
             && prev_state != PlaybackState::Error
             && self.snapshot.state == PlaybackState::Error
         {
+            let resume_pos =
+                (self.snapshot.position_sec > 2.0).then_some(self.snapshot.position_sec);
             let retry_target = self.current_item.as_ref().and_then(|item| {
                 let vid = item.source.youtube_id()?.to_string();
-                if self.stream_error_retry_video_id.as_deref() != Some(vid.as_str()) {
-                    Some((item.clone(), vid))
+                let used = if self.stream_error_retry_video_id.as_deref() == Some(vid.as_str()) {
+                    self.stream_error_retry_count
+                } else {
+                    0
+                };
+                if used < MAX_STREAM_ERROR_AUTO_RETRIES {
+                    Some((item.clone(), vid, used + 1))
                 } else {
                     None
                 }
             });
-            if let Some((item, vid)) = retry_target {
+            if let Some((item, vid, attempt)) = retry_target {
+                let safe_err = self
+                    .snapshot
+                    .error
+                    .as_deref()
+                    .map(redact_urls_for_ui)
+                    .unwrap_or_default();
                 tracing::warn!(
                     video_id = %vid,
-                    err = ?self.snapshot.error,
-                    "Media decode errored; invalidating cached stream and retrying once"
+                    attempt,
+                    resume_pos = ?resume_pos,
+                    err = %safe_err,
+                    "Media decode errored; invalidating cached stream & visitorData and retrying"
                 );
                 self.stream_error_retry_video_id = Some(vid.clone());
+                self.stream_error_retry_count = attempt;
                 self.services.yt.invalidate_cached_stream(&vid);
                 let mode = self.playback_mode;
                 let open_stage = self.route == ActiveRoute::Stage;
-                self.start_play_item(item, mode, open_stage, cx);
+                self.start_play_item_at(item, mode, open_stage, resume_pos, cx);
                 dirty = true;
             } else {
-                let err_msg = self
+                let raw_err = self
                     .snapshot
                     .error
-                    .clone()
+                    .as_deref()
+                    .map(redact_urls_for_ui)
                     .filter(|m| !m.trim().is_empty())
                     .unwrap_or_else(|| "Unable to play this stream.".to_string());
-                tracing::warn!(err = %err_msg, "Media playback stopped with error");
-                self.playback_error = Some(err_msg.clone());
-                self.set_notice(err_msg, cx);
+                tracing::warn!(err = %raw_err, "Media playback stopped with error");
+                let friendly = format_user_playback_error(&raw_err, self.settings.language);
+                self.playback_error = Some(friendly.clone());
+                self.set_notice_kind(NoticeKind::Error, friendly, cx);
                 dirty = true;
             }
         }
@@ -9678,15 +9768,13 @@ impl ZefluxAppShell {
         ) {
             AutoAdvanceDecision::Ignore => {}
             AutoAdvanceDecision::HaltShortEndCircuitBreaker => {
-                let msg =
-                    "Playback paused after repeated premature stream endings. Try playing again."
-                        .to_string();
+                let msg = self.strings().err_playback_short_end_paused.to_string();
                 tracing::warn!(
                     consecutive_short_ends = self.consecutive_short_ends,
-                    "{msg}"
+                    "Playback paused after repeated premature stream endings"
                 );
                 self.playback_error = Some(msg.clone());
-                self.set_notice(msg, cx);
+                self.set_notice_kind(NoticeKind::Error, msg, cx);
                 dirty = true;
             }
             AutoAdvanceDecision::Advance => {
@@ -10612,6 +10700,74 @@ pub fn resolve_track_end_action(
         TrackEndAction::TryAutoplay
     } else {
         TrackEndAction::Stop
+    }
+}
+
+/// Strip raw signed `http://` / `https://` URLs (such as `googlevideo.com` URLs containing the
+/// user's public IP) from any error or toast text before displaying it in the UI.
+pub fn redact_urls_for_ui(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(256));
+    let mut rest = raw;
+    while let Some(pos) = rest.find("https://").or_else(|| rest.find("http://")) {
+        out.push_str(&rest[..pos]);
+        let after_scheme = &rest[pos..];
+        let scheme_len = if after_scheme.starts_with("https://") {
+            8
+        } else {
+            7
+        };
+        let bytes = after_scheme.as_bytes();
+        let mut end = scheme_len;
+        while end < bytes.len() {
+            let b = bytes[end];
+            if b.is_ascii_whitespace() || matches!(b, b'\'' | b'"' | b')' | b']' | b'>') {
+                break;
+            }
+            if b == b':' && (end + 1 == bytes.len() || bytes[end + 1].is_ascii_whitespace()) {
+                break;
+            }
+            end += 1;
+        }
+        out.push_str("[link]");
+        rest = &after_scheme[end..];
+    }
+    out.push_str(rest);
+    out.trim().to_string()
+}
+
+/// Map low-level `ffmpeg` / InnerTube playback errors into crisp, natural localized UI copy
+/// (zero raw URLs, zero IP addresses, zero `exit 1` technical dumps).
+pub fn format_user_playback_error(raw: &str, lang: AppLanguage) -> String {
+    let s = crate::i18n::strings(lang);
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("403") || lower.contains("forbidden") || lower.contains("access denied") {
+        s.err_playback_rejected.to_string()
+    } else if lower.contains("410") || lower.contains("404") || lower.contains("expired") {
+        s.err_playback_expired.to_string()
+    } else if lower.contains("login_required")
+        || lower.contains("private")
+        || lower.contains("age")
+        || lower.contains("unplayable")
+        || lower.contains("unavailable")
+        || lower.contains("members-only")
+    {
+        s.err_playback_unavailable.to_string()
+    } else if lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("connection")
+        || lower.contains("network")
+        || lower.contains("dns")
+        || lower.contains("resolve host")
+        || lower.contains("broken pipe")
+        || lower.contains("reset by peer")
+    {
+        s.err_playback_network.to_string()
+    } else if lower.contains("interrupted mid-playback") {
+        s.err_playback_interrupted.to_string()
+    } else if lower.contains("no playable stream") {
+        s.err_no_playable_stream.to_string()
+    } else {
+        s.err_playback_generic.to_string()
     }
 }
 
@@ -11685,5 +11841,39 @@ mod tests {
         }
         assert_eq!(SettingsTab::About.label_i18n(&en), "About");
         assert_eq!(SettingsTab::About.label_i18n(&vi), "Giới thiệu");
+    }
+
+    #[test]
+    fn playback_error_formatting_redacts_urls_and_localizes_cleanly() {
+        let raw_403 = "Audio stream decode failed (exit 1): https://rr1---sn-8qj-nbo6r.googlevideo.com/videoplayback?expire=1797860702&ip=14.169.41.5&itag=251: Server returned 403 Forbidden (access denied)";
+        let redacted = redact_urls_for_ui(raw_403);
+        assert!(!redacted.contains("googlevideo.com"));
+        assert!(!redacted.contains("14.169.41.5"));
+        assert!(redacted.contains("403 Forbidden"));
+
+        let vi_403 = format_user_playback_error(raw_403, zeflux_core::AppLanguage::Vi);
+        let en_403 = format_user_playback_error(raw_403, zeflux_core::AppLanguage::En);
+        assert!(!vi_403.contains("googlevideo.com"));
+        assert!(!vi_403.contains("exit 1"));
+        assert!(vi_403.contains("Thử lại"));
+        assert!(en_403.contains("Retry"));
+
+        let vi_net = format_user_playback_error(
+            "Connection reset by peer",
+            zeflux_core::AppLanguage::Vi,
+        );
+        assert!(vi_net.contains("mạng"));
+
+        let vi_unavail = format_user_playback_error(
+            "InnerTube /player playabilityStatus=LOGIN_REQUIRED: Sign in",
+            zeflux_core::AppLanguage::Vi,
+        );
+        assert!(vi_unavail.contains("đăng nhập"));
+
+        let vi_mid = format_user_playback_error(
+            "Audio stream interrupted mid-playback (exit 1): End of file",
+            zeflux_core::AppLanguage::Vi,
+        );
+        assert!(vi_mid.contains("gián đoạn"));
     }
 }

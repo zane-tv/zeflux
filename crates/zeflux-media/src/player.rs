@@ -962,11 +962,22 @@ fn probe_audio_duration(source: &str) -> Option<f64> {
         .filter(|&d| d.is_finite() && d > 0.0)
 }
 
+#[cfg(test)]
 pub(crate) fn build_audio_ffmpeg_args(
     source: &str,
     start_sec: f64,
     target_sample_rate: u32,
     speed: f32,
+) -> Vec<String> {
+    build_audio_ffmpeg_args_with_options(source, start_sec, target_sample_rate, speed, true)
+}
+
+pub(crate) fn build_audio_ffmpeg_args_with_options(
+    source: &str,
+    start_sec: f64,
+    target_sample_rate: u32,
+    speed: f32,
+    low_latency_probe: bool,
 ) -> Vec<String> {
     let mut args = vec![
         "-nostdin".to_string(),
@@ -983,20 +994,27 @@ pub(crate) fn build_audio_ffmpeg_args(
             "1".to_string(),
             "-reconnect_streamed".to_string(),
             "1".to_string(),
+            "-reconnect_on_network_error".to_string(),
+            "1".to_string(),
             "-reconnect_delay_max".to_string(),
             "5".to_string(),
             "-rw_timeout".to_string(),
             "15000000".to_string(),
             "-user_agent".to_string(),
             HTTP_USER_AGENT.to_string(),
-            // Low-latency audio startup: emit first PCM samples within ~80-150ms instead of multi-MB probing
-            "-probesize".to_string(),
-            "32768".to_string(),
-            "-analyzeduration".to_string(),
-            "0".to_string(),
-            "-fflags".to_string(),
-            "+nobuffer+discardcorrupt".to_string(),
         ]);
+        if low_latency_probe {
+            // Low-latency audio startup: emit first PCM samples within ~80-150ms instead of multi-MB probing.
+            // If an unusual stream fails at 0 decoded frames, `decode_via_ffmpeg` retries once without these flags.
+            args.extend([
+                "-probesize".to_string(),
+                "32768".to_string(),
+                "-analyzeduration".to_string(),
+                "0".to_string(),
+                "-fflags".to_string(),
+                "+nobuffer+discardcorrupt".to_string(),
+            ]);
+        }
     }
 
     if start_sec > 0.05 {
@@ -1063,16 +1081,70 @@ fn read_bounded_stderr<R: Read>(reader: &mut R, max_bytes: usize) -> String {
     String::from_utf8_lossy(&kept).into_owned()
 }
 
+/// Redact signed `http://` / `https://` URLs (which can be 500+ bytes and contain the user's
+/// public `ip=` parameter!) from `ffmpeg` stderr lines BEFORE truncation, preserving the actual
+/// error reason that follows `: ` (e.g. `Server returned 403 Forbidden (access denied)`).
+pub(crate) fn redact_urls_in_stderr_line(line: &str) -> String {
+    let mut out = String::with_capacity(line.len().min(256));
+    let mut rest = line;
+    while let Some(pos) = rest.find("https://").or_else(|| rest.find("http://")) {
+        out.push_str(&rest[..pos]);
+        let after_scheme = &rest[pos..];
+        let scheme_len = if after_scheme.starts_with("https://") {
+            8
+        } else {
+            7
+        };
+        let bytes = after_scheme.as_bytes();
+        let mut end = scheme_len;
+        while end < bytes.len() {
+            let b = bytes[end];
+            if b.is_ascii_whitespace() || matches!(b, b'\'' | b'"' | b')' | b']' | b'>') {
+                break;
+            }
+            // `ffmpeg` prints `<url>: Server returned 403 Forbidden` — stop right before `: `
+            if b == b':' && (end + 1 == bytes.len() || bytes[end + 1].is_ascii_whitespace()) {
+                break;
+            }
+            end += 1;
+        }
+        out.push_str("[stream]");
+        rest = &after_scheme[end..];
+    }
+    out.push_str(rest);
+    let trimmed = out.trim();
+    if let Some(reason) = trimmed.strip_prefix("[stream]:") {
+        let r = reason.trim();
+        if !r.is_empty() {
+            return r.to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
 fn summarize_ffmpeg_stderr(raw: &str) -> String {
-    let lines: Vec<&str> = raw
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .collect();
-    if lines.is_empty() {
+    let mut cleaned: Vec<String> = Vec::new();
+    for raw_line in raw.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let line = redact_urls_in_stderr_line(trimmed);
+        if line.is_empty() {
+            continue;
+        }
+        if !cleaned.iter().any(|existing| existing == &line) {
+            cleaned.push(line);
+        }
+    }
+    // Drop redundant `Error opening input file [stream]` wrapper when another line has the reason.
+    if cleaned.len() > 1 {
+        cleaned.retain(|l| !l.eq_ignore_ascii_case("Error opening input file [stream]"));
+    }
+    if cleaned.is_empty() {
         return "no error details".to_string();
     }
-    let joined = lines.join(" | ");
+    let joined = cleaned.join(" | ");
     if joined.len() <= 240 {
         joined
     } else {
@@ -1082,6 +1154,32 @@ fn summarize_ffmpeg_stderr(raw: &str) -> String {
         }
         format!("{}…", &joined[..end])
     }
+}
+
+/// Returns `true` when `stderr` clearly indicates a hard HTTP/access/missing-file rejection
+/// where retrying the exact same URL with a larger demuxer probe cannot succeed.
+fn is_hard_http_rejection_stderr(stderr_raw: &str) -> bool {
+    let lower = stderr_raw.to_ascii_lowercase();
+    lower.contains("403 forbidden")
+        || lower.contains("http error 403")
+        || lower.contains("404 not found")
+        || lower.contains("http error 404")
+        || lower.contains("410 gone")
+        || lower.contains("http error 410")
+        || lower.contains("401 unauthorized")
+        || lower.contains("http error 401")
+        || lower.contains("451 ")
+        || lower.contains("no such file or directory")
+}
+
+fn should_retry_audio_without_low_latency_probe(
+    source: &str,
+    total_decoded_frames: u64,
+    stderr_raw: &str,
+) -> bool {
+    is_remote_http_source(source)
+        && total_decoded_frames == 0
+        && !is_hard_http_rejection_stderr(stderr_raw)
 }
 
 /// Validate an uninterrupted `ffmpeg` audio decode completion.
@@ -1126,8 +1224,15 @@ fn spawn_audio_ffmpeg(
     start_sec: f64,
     target_sample_rate: u32,
     speed: f32,
+    low_latency_probe: bool,
 ) -> std::io::Result<Child> {
-    let args = build_audio_ffmpeg_args(source, start_sec, target_sample_rate, speed);
+    let args = build_audio_ffmpeg_args_with_options(
+        source,
+        start_sec,
+        target_sample_rate,
+        speed,
+        low_latency_probe,
+    );
     let mut cmd = Command::new(resolve_ffmpeg_bin());
     configure_background_command(&mut cmd);
     cmd.args(&args)
@@ -1160,16 +1265,84 @@ fn decode_via_ffmpeg(
         }
     }
 
+    let first_attempt = decode_via_ffmpeg_once(
+        source,
+        start_sec,
+        epoch,
+        speed,
+        hint_duration_sec,
+        true,
+        pcm_prod,
+        audio_state,
+        status,
+        command,
+        command_seq,
+        expected_seq,
+        active_child,
+        stop_flag,
+    );
+
+    match first_attempt {
+        Ok(done) => Ok(done),
+        Err((err_msg, total_frames, raw_stderr)) => {
+            if !stop_flag.load(Ordering::Acquire)
+                && command_seq.load(Ordering::Acquire) == expected_seq
+                && should_retry_audio_without_low_latency_probe(source, total_frames, &raw_stderr)
+            {
+                debug!(
+                    error = %err_msg,
+                    "retrying remote audio ffmpeg decode with full demuxer probe"
+                );
+                return decode_via_ffmpeg_once(
+                    source,
+                    start_sec,
+                    epoch,
+                    speed,
+                    hint_duration_sec,
+                    false,
+                    pcm_prod,
+                    audio_state,
+                    status,
+                    command,
+                    command_seq,
+                    expected_seq,
+                    active_child,
+                    stop_flag,
+                )
+                .map_err(|(e, _, _)| e);
+            }
+            Err(err_msg)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_via_ffmpeg_once(
+    source: &str,
+    start_sec: f64,
+    epoch: u32,
+    speed: f32,
+    hint_duration_sec: Option<f64>,
+    low_latency_probe: bool,
+    pcm_prod: &mut HeapProd<TaggedStereoFrame>,
+    audio_state: &AudioSharedState,
+    status: &AtomicDecoderStatus,
+    command: &(Mutex<DecodeCommand>, Condvar),
+    command_seq: &AtomicU64,
+    expected_seq: u64,
+    active_child: &Mutex<Option<Child>>,
+    stop_flag: &AtomicBool,
+) -> Result<bool, (String, u64, String)> {
     let target_sr = audio_state.sample_rate();
-    let mut child = spawn_audio_ffmpeg(source, start_sec, target_sr, speed)
-        .map_err(|e| format!("failed to spawn ffmpeg audio decoder: {e}"))?;
+    let mut child = spawn_audio_ffmpeg(source, start_sec, target_sr, speed, low_latency_probe)
+        .map_err(|e| (format!("failed to spawn ffmpeg audio decoder: {e}"), 0, String::new()))?;
 
     let mut stdout = match child.stdout.take() {
         Some(pipe) => pipe,
         None => {
             let _ = child.kill();
             let _ = child.wait();
-            return Err("ffmpeg audio stdout pipe unavailable".to_string());
+            return Err(("ffmpeg audio stdout pipe unavailable".to_string(), 0, String::new()));
         }
     };
     let stderr_pipe = child.stderr.take();
@@ -1282,7 +1455,11 @@ fn decode_via_ffmpeg(
             Ok(n) => n,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(e) => {
-                return Err(format!("ffmpeg pipe read error: {e}"));
+                return Err((
+                    format!("ffmpeg pipe read error: {e}"),
+                    total_decoded_frames,
+                    String::new(),
+                ));
             }
         };
 
@@ -1387,6 +1564,7 @@ fn decode_via_ffmpeg(
         hint_duration_sec,
         &stderr_text,
     )
+    .map_err(|msg| (msg, total_decoded_frames, stderr_text))
 }
 
 #[cfg(test)]
@@ -1570,6 +1748,67 @@ mod tests {
             ),
             Ok(true)
         );
+
+        // 6. Long signed googlevideo.com URL in ffmpeg 6.0 stderr MUST be redacted BEFORE
+        //    truncation so the actual error reason survives and user IP / URL NEVER leak!
+        let real_ffmpeg6_stderr = "https://rr1---sn-8qj-nbo6r.googlevideo.com/videoplayback?expire=1797860702&ei=_tgoa_aGDI3u2roP5YrlIQ&ip=14.169.41.5&id=o-ANXSvKalkqi5-5tXjBU9VJQEHwOZHa9v6iVdhYkzmMXD&itag=251&source=youtube&requiressl=yes&xpc=EgVo2aDSNQ%3D%3D&cps=210&met=1797839102%2C&lsig=APaTxxMwRAIg1234567890%3D%3D: Server returned 403 Forbidden (access denied)\n";
+        let err_redacted = evaluate_ffmpeg_decode_outcome(
+            Some(exit_status_with_code(1)),
+            0,
+            false,
+            Some(300.0),
+            real_ffmpeg6_stderr,
+        )
+        .expect_err("ffmpeg 403 must return Err");
+        assert!(
+            !err_redacted.contains("googlevideo.com"),
+            "signed stream URL leaked into error: {err_redacted}"
+        );
+        assert!(
+            !err_redacted.contains("14.169.41.5"),
+            "user IP leaked into error: {err_redacted}"
+        );
+        assert!(
+            err_redacted.contains("Server returned 403 Forbidden"),
+            "real error reason lost after URL redaction: {err_redacted}"
+        );
+
+        // 7. Low-latency probe retry decision: retry on non-403 0-frame failures, NOT on 403/404
+        assert!(!should_retry_audio_without_low_latency_probe(
+            "https://rr1.googlevideo.com/videoplayback?itag=251",
+            0,
+            real_ffmpeg6_stderr,
+        ));
+        assert!(should_retry_audio_without_low_latency_probe(
+            "https://rr1.googlevideo.com/videoplayback?itag=251",
+            0,
+            "https://rr1.googlevideo.com/videoplayback?itag=251: Invalid data found when processing input",
+        ));
+        assert!(!should_retry_audio_without_low_latency_probe(
+            "https://rr1.googlevideo.com/videoplayback?itag=251",
+            1024,
+            "Connection reset by peer",
+        ));
+        assert!(!should_retry_audio_without_low_latency_probe(
+            "/Users/demo/track.mp3",
+            0,
+            "Invalid data found",
+        ));
+
+        // 8. Full-probe fallback omits aggressive probesize/analyzeduration/fflags while preserving reconnect
+        let full_probe_args = build_audio_ffmpeg_args_with_options(
+            "https://rr1.googlevideo.com/videoplayback?itag=251",
+            0.0,
+            48_000,
+            1.0,
+            false,
+        );
+        assert!(full_probe_args
+            .windows(2)
+            .any(|w| w == ["-reconnect_on_network_error", "1"]));
+        assert!(!full_probe_args.iter().any(|a| a == "-probesize"));
+        assert!(!full_probe_args.iter().any(|a| a == "-analyzeduration"));
+        assert!(!full_probe_args.iter().any(|a| a == "-fflags"));
     }
 
     #[test]

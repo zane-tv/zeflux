@@ -34,6 +34,8 @@ const VISIONOS_CLIENT_VERSION: &str = "1.02";
 const VISIONOS_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
 
 const ANDROID_VR_CLIENT_NAME_ID: &str = "28";
+const ANDROID_VR_LEGACY_CLIENT_VERSION: &str = "1.61.48";
+const ANDROID_VR_LEGACY_USER_AGENT: &str = "com.google.android.apps.youtube.vr.oculus/1.61.48 (Linux; U; Android 12L; en_US; Quest 3; Build/SQ3A.220605.009.A1; eureka-user) gzip";
 const ANDROID_VR_CLIENT_VERSION: &str = "1.65.10";
 const ANDROID_VR_USER_AGENT: &str = "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; en_US; Quest 3; Build/SQ3A.220605.009.A1; eureka-user) gzip";
 
@@ -762,7 +764,7 @@ type HomeFilterChipCache = Arc<SyncRwLock<Option<(HashMap<usize, String>, Instan
 pub struct InnerTubeClient {
     http: Client,
     ytdlp: YtDlpResolver,
-    visitor_data_cache: Arc<tokio::sync::RwLock<Option<(String, Instant)>>>,
+    visitor_data_cache: Arc<SyncRwLock<Option<(String, Instant)>>>,
     locale_hl: Arc<SyncRwLock<String>>,
     home_filter_chips: HomeFilterChipCache,
 }
@@ -778,7 +780,7 @@ impl InnerTubeClient {
         Self {
             http: shared_http_client(),
             ytdlp: YtDlpResolver::new(),
-            visitor_data_cache: Arc::new(tokio::sync::RwLock::new(None)),
+            visitor_data_cache: Arc::new(SyncRwLock::new(None)),
             locale_hl: Arc::new(SyncRwLock::new("en".to_string())),
             home_filter_chips: Arc::new(SyncRwLock::new(None)),
         }
@@ -788,7 +790,7 @@ impl InnerTubeClient {
         Self {
             http,
             ytdlp,
-            visitor_data_cache: Arc::new(tokio::sync::RwLock::new(None)),
+            visitor_data_cache: Arc::new(SyncRwLock::new(None)),
             locale_hl: Arc::new(SyncRwLock::new("en".to_string())),
             home_filter_chips: Arc::new(SyncRwLock::new(None)),
         }
@@ -807,6 +809,12 @@ impl InnerTubeClient {
     /// Clear cached personalized Watch Home filter chip tokens (e.g. on account switch / sign-out).
     pub fn invalidate_home_filter_chips(&self) {
         *self.home_filter_chips.write() = None;
+    }
+
+    /// Evict any cached `visitorData` token so the next stream resolve fetches a fresh token
+    /// (prevents sticking on a YouTube GVS 403 experiment bucket for 30 minutes).
+    pub fn invalidate_visitor_data(&self) {
+        *self.visitor_data_cache.write() = None;
     }
 
     fn current_hl(&self) -> String {
@@ -829,10 +837,12 @@ impl InnerTubeClient {
     }
 
     /// Fetch (and cache for 30 minutes) a fresh YouTube `visitorData` token from
-    /// `/youtubei/v1/visitor_id`. Passing `force_refresh = true` bypasses the cache.
+    /// `/youtubei/v1/visitor_id`. Passing `force_refresh = true` clears and bypasses the cache.
     pub async fn ensure_visitor_data(&self, force_refresh: bool) -> Option<String> {
-        if !force_refresh {
-            let guard = self.visitor_data_cache.read().await;
+        if force_refresh {
+            self.invalidate_visitor_data();
+        } else {
+            let guard = self.visitor_data_cache.read();
             if let Some((tok, fetched_at)) = guard.as_ref() {
                 if fetched_at.elapsed() < VISITOR_DATA_TTL {
                     return Some(tok.clone());
@@ -868,14 +878,13 @@ impl InnerTubeClient {
         };
 
         if let Some(tok) = fetched {
-            *self.visitor_data_cache.write().await = Some((tok.clone(), Instant::now()));
+            *self.visitor_data_cache.write() = Some((tok.clone(), Instant::now()));
             return Some(tok);
         }
 
-        // Fall back to any previously cached token if refresh failed transiently.
+        // Fall back to any previously cached token only when not force-refreshing a poisoned token.
         self.visitor_data_cache
             .read()
-            .await
             .as_ref()
             .map(|(tok, _)| tok.clone())
     }
@@ -908,22 +917,34 @@ impl InnerTubeClient {
         )
     }
 
-    fn android_vr_context(visitor_data: Option<&str>) -> Value {
+    fn android_vr_context_with_version(
+        version: &str,
+        user_agent: &str,
+        visitor_data: Option<&str>,
+    ) -> Value {
         Self::inject_visitor_data(
             json!({
                 "client": {
                     "clientName": "ANDROID_VR",
-                    "clientVersion": ANDROID_VR_CLIENT_VERSION,
+                    "clientVersion": version,
                     "deviceMake": "Oculus",
                     "deviceModel": "Quest 3",
                     "androidSdkVersion": 32,
                     "osName": "Android",
                     "osVersion": "12L",
-                    "userAgent": ANDROID_VR_USER_AGENT,
+                    "userAgent": user_agent,
                     "hl": "en",
                     "gl": "US"
                 }
             }),
+            visitor_data,
+        )
+    }
+
+    fn android_vr_context(visitor_data: Option<&str>) -> Value {
+        Self::android_vr_context_with_version(
+            ANDROID_VR_CLIENT_VERSION,
+            ANDROID_VR_USER_AGENT,
             visitor_data,
         )
     }
@@ -946,11 +967,12 @@ impl InnerTubeClient {
         )
     }
 
-    /// Probe a YouTube GVS stream URL **past the 64 KiB init segment** (`Range: bytes=131072-131583`,
-    /// or `bytes=0-1048575` for tiny files `< 132 KB`) to catch PO-token `HTTP 403 Forbidden`
-    /// responses BEFORE handing the URL to `ffmpeg`.
-    pub async fn probe_stream_url_playable(&self, url: &str, user_agent: Option<&str>) -> bool {
-        let range = build_gvs_reachability_range(url);
+    async fn probe_stream_url_range(
+        &self,
+        url: &str,
+        range: &str,
+        user_agent: Option<&str>,
+    ) -> Option<u16> {
         let mut req = self
             .http
             .get(url)
@@ -959,15 +981,40 @@ impl InnerTubeClient {
         if let Some(ua) = user_agent {
             req = req.header(reqwest::header::USER_AGENT, ua);
         }
-        let Ok(mut resp) = req.send().await else {
-            return false;
-        };
+        let mut resp = req.send().await.ok()?;
         let status = resp.status().as_u16();
         if status != 200 && status != 206 {
             debug!("GVS reachability probe rejected HTTP {status} for range {range}");
-            return false;
+            return Some(status);
         }
-        matches!(resp.chunk().await, Ok(Some(chunk)) if !chunk.is_empty())
+        if matches!(resp.chunk().await, Ok(Some(chunk)) if !chunk.is_empty()) {
+            Some(status)
+        } else {
+            None
+        }
+    }
+
+    /// Probe a YouTube GVS stream URL using an **open-ended** HTTP `Range` request
+    /// (`bytes=131072-` strictly past the 64 KiB init segment, or `bytes=0-` for tiny files
+    /// `< 132 KB`) matching how `ffmpeg` opens remote streams.
+    ///
+    /// Catches BOTH classic post-64KB PO-token 403s AND YouTube's open-ended range 403 checks
+    /// (which tiny bounded probes like `bytes=131072-131583` fail to detect), while dropping the
+    /// response stream immediately after the first chunk so virtually zero data is transferred.
+    pub async fn probe_stream_url_playable(&self, url: &str, user_agent: Option<&str>) -> bool {
+        let range = build_gvs_reachability_range(url);
+        match self.probe_stream_url_range(url, range, user_agent).await {
+            Some(200 | 206) => true,
+            // Tiny stream without `clen=` in query params: retry open-ended from byte 0 on 416.
+            Some(416) if range != "bytes=0-" => {
+                matches!(
+                    self.probe_stream_url_range(url, "bytes=0-", user_agent)
+                        .await,
+                    Some(200 | 206)
+                )
+            }
+            _ => false,
+        }
     }
 
     async fn verify_resolved_media_playable(
@@ -1103,8 +1150,12 @@ impl InnerTubeClient {
         let mut visitor_data = self.ensure_visitor_data(false).await;
         let mut primary_err: Option<String> = None;
 
-        // Tier 1: VISIONOS + visitorData (0 PO-Token, handles VOD & live HLS cleanly)
-        for attempt in 0..2 {
+        // Tier 1: VISIONOS + visitorData (0 PO-Token, handles VOD & live HLS cleanly).
+        // Always verify direct streams with open-ended GVS probe using the exact same browser UA
+        // that `ffmpeg` uses (`user_agent = None` -> `DEFAULT_USER_AGENT`), and automatically
+        // rotate `visitorData` (up to 3 attempts) if YouTube bucketed this token into a 403
+        // experiment!
+        for attempt in 0..3 {
             let vd_ref = visitor_data.as_deref();
             match self
                 .fetch_player_with_client(
@@ -1124,23 +1175,33 @@ impl InnerTubeClient {
             {
                 Ok(resolved) => {
                     if self
-                        .verify_resolved_media_playable(&resolved, true, Some(VISIONOS_USER_AGENT))
+                        .verify_resolved_media_playable(&resolved, true, None)
                         .await
                     {
                         return Ok(resolved);
                     }
-                    debug!("InnerTube VISIONOS stream failed GVS reachability probe for '{video_id}'");
-                    primary_err = Some("VISIONOS stream URL failed reachability probe".to_string());
+                    debug!(
+                        "InnerTube VISIONOS stream failed open-range GVS probe for '{video_id}' (attempt {}); rotating visitorData",
+                        attempt + 1
+                    );
+                    primary_err = Some("VISIONOS stream URL returned HTTP 403".to_string());
+                    if attempt < 2 {
+                        visitor_data = self.ensure_visitor_data(true).await;
+                        continue;
+                    }
                     break;
                 }
                 Err(err) => {
-                    let is_login_req = err.to_string().contains("LOGIN_REQUIRED");
+                    let err_str = err.to_string();
+                    let should_rotate = err_str.contains("LOGIN_REQUIRED")
+                        || err_str.contains("status 5")
+                        || err_str.contains("timed out");
                     debug!(
                         "InnerTube VISIONOS /player attempt {} failed for '{video_id}': {err}",
                         attempt + 1
                     );
-                    primary_err = Some(err.to_string());
-                    if attempt == 0 && is_login_req {
+                    primary_err = Some(err_str);
+                    if attempt == 0 && should_rotate {
                         visitor_data = self.ensure_visitor_data(true).await;
                         continue;
                     }
@@ -1151,40 +1212,59 @@ impl InnerTubeClient {
 
         let vd_ref = visitor_data.as_deref();
 
-        // Tier 2: ANDROID_VR (1.65.10 / Android 12L / eureka-user) + visitorData (MUST pass past-64KB probe!)
-        match self
-            .fetch_player_with_client(
-                &video_id,
-                max_video_height,
-                PlayerClientSpec {
-                    label: "ANDROID_VR",
-                    context: Self::android_vr_context(vd_ref),
-                    user_agent: Some(ANDROID_VR_USER_AGENT),
-                    client_name_id: Some(ANDROID_VR_CLIENT_NAME_ID),
-                    client_version: Some(ANDROID_VR_CLIENT_VERSION),
-                },
-                vd_ref,
-                None,
-            )
-            .await
-        {
-            Ok(resolved) => {
-                if self
-                    .verify_resolved_media_playable(&resolved, false, Some(ANDROID_VR_USER_AGENT))
-                    .await
-                {
-                    return Ok(resolved);
+        // Tier 2: ANDROID_VR (1.61.48 then 1.65.10) + visitorData (MUST pass open-range GVS probe!)
+        let avr_attempts = [
+            PlayerClientSpec {
+                label: "ANDROID_VR(1.61)",
+                context: Self::android_vr_context_with_version(
+                    ANDROID_VR_LEGACY_CLIENT_VERSION,
+                    ANDROID_VR_LEGACY_USER_AGENT,
+                    vd_ref,
+                ),
+                user_agent: Some(ANDROID_VR_LEGACY_USER_AGENT),
+                client_name_id: Some(ANDROID_VR_CLIENT_NAME_ID),
+                client_version: Some(ANDROID_VR_LEGACY_CLIENT_VERSION),
+            },
+            PlayerClientSpec {
+                label: "ANDROID_VR",
+                context: Self::android_vr_context(vd_ref),
+                user_agent: Some(ANDROID_VR_USER_AGENT),
+                client_name_id: Some(ANDROID_VR_CLIENT_NAME_ID),
+                client_version: Some(ANDROID_VR_CLIENT_VERSION),
+            },
+        ];
+        for spec in avr_attempts {
+            let label = spec.label;
+            match self
+                .fetch_player_with_client(&video_id, max_video_height, spec, vd_ref, None)
+                .await
+            {
+                Ok(resolved) => {
+                    if self
+                        .verify_resolved_media_playable(&resolved, false, None)
+                        .await
+                    {
+                        return Ok(resolved);
+                    }
+                    debug!("InnerTube {label} stream failed open-range GVS probe for '{video_id}'");
                 }
-                debug!("InnerTube ANDROID_VR stream failed past-64KB probe for '{video_id}'");
-            }
-            Err(err) => {
-                debug!("InnerTube ANDROID_VR /player failed for '{video_id}': {err}");
+                Err(err) => {
+                    debug!("InnerTube {label} /player failed for '{video_id}': {err}");
+                }
             }
         }
 
-        // Tier 3: Authenticated pure-Rust clients (ANDROID_VR -> WEB_REMIX -> WEB; MUST pass past-64KB probe!)
+        // Tier 3: Authenticated pure-Rust clients (VISIONOS -> ANDROID_VR -> WEB_REMIX -> WEB;
+        // MUST pass open-range GVS probe!)
         if !auth_headers.is_empty() {
             let auth_attempts = [
+                PlayerClientSpec {
+                    label: "VISIONOS(auth)",
+                    context: Self::visionos_context(vd_ref),
+                    user_agent: Some(VISIONOS_USER_AGENT),
+                    client_name_id: Some(VISIONOS_CLIENT_NAME_ID),
+                    client_version: Some(VISIONOS_CLIENT_VERSION),
+                },
                 PlayerClientSpec {
                     label: "ANDROID_VR(auth)",
                     context: Self::android_vr_context(vd_ref),
@@ -1209,7 +1289,6 @@ impl InnerTubeClient {
             ];
             for spec in auth_attempts {
                 let label = spec.label;
-                let ua = spec.user_agent;
                 match self
                     .fetch_player_with_client(
                         &video_id,
@@ -1221,10 +1300,13 @@ impl InnerTubeClient {
                     .await
                 {
                     Ok(resolved) => {
-                        if self.verify_resolved_media_playable(&resolved, false, ua).await {
+                        if self
+                            .verify_resolved_media_playable(&resolved, false, None)
+                            .await
+                        {
                             return Ok(resolved);
                         }
-                        debug!("InnerTube {label} stream failed past-64KB probe for '{video_id}'");
+                        debug!("InnerTube {label} stream failed open-range GVS probe for '{video_id}'");
                     }
                     Err(err) => {
                         debug!("InnerTube {label} /player failed for '{video_id}': {err}");
@@ -1233,7 +1315,7 @@ impl InnerTubeClient {
             }
         }
 
-        // Tier 4: IOS (20.10.4) + visitorData — accepted ONLY if live HLS OR passing past-64KB probe!
+        // Tier 4: IOS (20.10.4) + visitorData — accepted ONLY if live HLS OR passing open-range probe!
         let final_err = match self
             .fetch_player_with_client(
                 &video_id,
@@ -1252,13 +1334,13 @@ impl InnerTubeClient {
         {
             Ok(resolved) => {
                 if self
-                    .verify_resolved_media_playable(&resolved, false, Some(IOS_USER_AGENT))
+                    .verify_resolved_media_playable(&resolved, false, None)
                     .await
                 {
                     return Ok(resolved);
                 }
-                debug!("InnerTube IOS stream failed past-64KB PO-token probe for '{video_id}'");
-                "IOS stream URL returned HTTP 403 past 64 KB".to_string()
+                debug!("InnerTube IOS stream failed open-range PO-token probe for '{video_id}'");
+                "IOS stream URL returned HTTP 403".to_string()
             }
             Err(err) => {
                 debug!("InnerTube IOS /player failed for '{video_id}': {err}");
@@ -5232,38 +5314,26 @@ pub fn parse_visitor_data_json(root: &Value) -> Option<String> {
 }
 
 /// Choose the GVS reachability probe HTTP `Range` header:
-/// - Default: `bytes=131072-131583` (512 bytes strictly past YouTube's 64 KiB init segment where
-///   PO-token-blocked `c=IOS`/`c=ANDROID` URLs flip from HTTP 206 to `HTTP 403 Forbidden`).
-/// - Tiny streams (`clen < 132_000` bytes): `bytes=0-1048575`.
+/// - Default: `bytes=131072-` (**open-ended** strictly past YouTube's 64 KiB init segment).
+///   Using an open-ended range matches `ffmpeg`'s exact HTTP request and catches BOTH classic
+///   post-64KB PO-token 403s AND YouTube's range-span 403 enforcement (which tiny bounded probes
+///   like `bytes=131072-131583` falsely pass with HTTP 206).
+/// - Tiny streams (`clen < 132_000` bytes): `bytes=0-`.
 pub fn build_gvs_reachability_range(url: &str) -> &'static str {
     if extract_clen_from_url(url).is_some_and(|clen| clen < 132_000) {
-        "bytes=0-1048575"
+        "bytes=0-"
     } else {
-        "bytes=131072-131583"
+        "bytes=131072-"
     }
 }
 
-/// Return `true` when a direct stream URL must pass the past-64KB GVS reachability probe before
+/// Return `true` when a direct stream URL must pass the open-ended GVS reachability probe before
 /// being handed to `ffmpeg`:
 /// - HLS manifests (`.m3u8` / `/manifest/hls`) return `false`.
-/// - Any non-HLS URL from Tier 2/3/4 returns `true`.
-/// - Any URL carrying `c=IOS`, `c=ANDROID`, or `c=ANDROID_VR` always returns `true`.
-pub fn stream_url_needs_reachability_probe(url: &str, is_tier1_visionos: bool) -> bool {
-    if url.contains(".m3u8") || url.contains("/manifest/hls") {
-        return false;
-    }
-    if !is_tier1_visionos {
-        return true;
-    }
-    if let Ok(parsed) = Url::parse(url) {
-        return parsed.query_pairs().any(|(k, v)| {
-            k == "c"
-                && (v.eq_ignore_ascii_case("IOS")
-                    || v.eq_ignore_ascii_case("ANDROID")
-                    || v.eq_ignore_ascii_case("ANDROID_VR"))
-        });
-    }
-    url.contains("c=IOS") || url.contains("c=ANDROID")
+/// - ALL direct `googlevideo.com` URLs (including Tier 1 `VISIONOS`, because YouTube occasionally
+///   buckets individual `visitorData` tokens into GVS 403 experiments) return `true`.
+pub fn stream_url_needs_reachability_probe(url: &str, _is_tier1_visionos: bool) -> bool {
+    !(url.contains(".m3u8") || url.contains("/manifest/hls"))
 }
 
 /// Extract YouTube's signed `expire=<unix_ts>` query parameter (or `/expire/<unix_ts>/`
@@ -7188,29 +7258,37 @@ mod tests {
         );
         assert_eq!(parse_visitor_data_json(&json!({})), None);
 
-        // Normal audio/video stream (>132KB or unknown clen) MUST probe strictly past 64 KB
+        // Normal audio/video stream (>132KB or unknown clen) MUST probe open-ended strictly past 64 KB
         let big_url = "https://rr1.googlevideo.com/videoplayback?clen=4605080&c=IOS&itag=251";
-        assert_eq!(build_gvs_reachability_range(big_url), "bytes=131072-131583");
+        assert_eq!(build_gvs_reachability_range(big_url), "bytes=131072-");
         let unknown_url = "https://rr1.googlevideo.com/videoplayback?c=ANDROID_VR&itag=251";
-        assert_eq!(build_gvs_reachability_range(unknown_url), "bytes=131072-131583");
-        // Tiny stream (<132KB) uses 0-1048575 fallback
+        assert_eq!(build_gvs_reachability_range(unknown_url), "bytes=131072-");
+        // Tiny stream (<132KB) uses open-ended bytes=0- fallback
         let tiny_url = "https://rr1.googlevideo.com/videoplayback?clen=42000&c=IOS&itag=251";
-        assert_eq!(build_gvs_reachability_range(tiny_url), "bytes=0-1048575");
+        assert_eq!(build_gvs_reachability_range(tiny_url), "bytes=0-");
 
-        // Probe gating rules
+        // Probe gating rules: ALL direct streams (including Tier-1 VISIONOS) MUST be probed; HLS skips
         let visionos_url = "https://rr1.googlevideo.com/videoplayback?clen=4605080&c=VISIONOS&itag=251";
         let hls_url = "https://manifest.googlevideo.com/api/manifest/hls_variant/expire/1796673545/index.m3u8";
-        assert!(!stream_url_needs_reachability_probe(visionos_url, true));
+        assert!(stream_url_needs_reachability_probe(visionos_url, true));
         assert!(stream_url_needs_reachability_probe(visionos_url, false));
         assert!(stream_url_needs_reachability_probe(big_url, true));
         assert!(stream_url_needs_reachability_probe(unknown_url, true));
         assert!(!stream_url_needs_reachability_probe(hls_url, false));
+        assert!(!stream_url_needs_reachability_probe(hls_url, true));
 
         // Verify VISIONOS client context embeds visitorData cleanly
         let ctx = InnerTubeClient::visionos_context(Some("vd_tok_123"));
         assert_eq!(ctx.pointer("/client/clientName").and_then(Value::as_str), Some("VISIONOS"));
         assert_eq!(ctx.pointer("/client/clientVersion").and_then(Value::as_str), Some("1.02"));
         assert_eq!(ctx.pointer("/client/visitorData").and_then(Value::as_str), Some("vd_tok_123"));
+
+        // Verify invalidate_visitor_data clears cached token synchronously
+        let client = InnerTubeClient::new();
+        *client.visitor_data_cache.write() = Some(("poisoned_vd".to_string(), Instant::now()));
+        assert!(client.visitor_data_cache.read().is_some());
+        client.invalidate_visitor_data();
+        assert!(client.visitor_data_cache.read().is_none());
     }
 
     #[test]

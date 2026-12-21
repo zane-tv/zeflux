@@ -442,6 +442,16 @@ pub struct UiStrings {
     pub sc_volume: &'static str,
     pub sc_sidebar: &'static str,
     pub sc_undo_skip: &'static str,
+
+    // User-friendly Playback Error Messages
+    pub err_playback_rejected: &'static str,
+    pub err_playback_expired: &'static str,
+    pub err_playback_network: &'static str,
+    pub err_playback_unavailable: &'static str,
+    pub err_playback_interrupted: &'static str,
+    pub err_playback_generic: &'static str,
+    pub err_playback_short_end_paused: &'static str,
+    pub err_no_playable_stream: &'static str,
 }
 
 pub const EN: UiStrings = UiStrings {
@@ -867,6 +877,15 @@ pub const EN: UiStrings = UiStrings {
     sc_volume: "Volume Up / Down",
     sc_sidebar: "Show / Hide Sidebar",
     sc_undo_skip: "Undo Auto-Skip",
+
+    err_playback_rejected: "YouTube temporarily rejected this stream. Click Retry to reconnect.",
+    err_playback_expired: "Stream link expired. Click Retry to reload.",
+    err_playback_network: "Connection interrupted. Check your network and click Retry.",
+    err_playback_unavailable: "This video is unavailable or requires signing in to YouTube.",
+    err_playback_interrupted: "Playback was interrupted. Click Retry to continue.",
+    err_playback_generic: "Unable to play this stream right now. Click Retry.",
+    err_playback_short_end_paused: "Playback paused after repeated stream drops. Click Retry.",
+    err_no_playable_stream: "No playable stream is available for this video.",
 };
 
 pub const VI: UiStrings = UiStrings {
@@ -1292,6 +1311,15 @@ pub const VI: UiStrings = UiStrings {
     sc_volume: "Tăng / giảm âm lượng",
     sc_sidebar: "Ẩn / hiện thanh bên",
     sc_undo_skip: "Hoàn tác bỏ qua quảng cáo",
+
+    err_playback_rejected: "YouTube tạm từ chối kết nối phát. Bấm Thử lại để kết nối lại.",
+    err_playback_expired: "Liên kết phát đã hết hạn. Bấm Thử lại để tải lại.",
+    err_playback_network: "Mất kết nối mạng khi phát. Kiểm tra mạng rồi bấm Thử lại.",
+    err_playback_unavailable: "Video này không khả dụng hoặc cần đăng nhập YouTube.",
+    err_playback_interrupted: "Luồng phát bị gián đoạn giữa chừng. Bấm Thử lại để tiếp tục.",
+    err_playback_generic: "Không thể phát mục này lúc này. Hãy bấm Thử lại.",
+    err_playback_short_end_paused: "Tạm dừng do luồng phát liên tục bị ngắt. Hãy bấm Thử lại.",
+    err_no_playable_stream: "Không tìm thấy luồng phát khả dụng cho video này.",
 };
 
 #[inline]
