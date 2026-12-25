@@ -151,18 +151,18 @@
 
 > **100% Real Measured Data** from the signed Zero-Python `--release` bundle (`dist/Zeflux.app`) on Apple M1 (8-core, 16 GB, macOS `arm64`, `rustc 1.89.0`, bare `PATH=/usr/bin:/bin`, zero Homebrew, zero Python). Full `vmmap` &amp; before/after breakdown in [BENCHMARK.md](BENCHMARK.md).
 
-### Zeflux v0.6.1 Zero-Python Native Rust vs. Browser / Electron
+### Zeflux v0.8.1 vs. Chrome and Electron
 
-| Metric | Chrome / YouTube Tab *(Typical)* | Electron Media App *(Typical)* | **Zeflux v0.6.1 Zero-Python (Measured M1)** |
+The same video and the same song on the same machine, every process counted. Electron is a bare window that opens YouTube, the least an Electron player can need.
+
+| | **Zeflux** | Electron 45 | Chrome 151 |
 |---|---|---|---|
-| **All-in-One Installer** | `~450+ MB` (Chromium) | `~220 – 380 MB` | **`48.74 MiB` `.dmg`** (`110 MB` `.app` = `22.04 MiB` Rust binary + static `ffmpeg`/`ffprobe`; **ZERO Python**) |
-| **Warm Startup → First Frame** | `1,200 – 2,800 ms` | `1,500 – 3,500 ms` | **`185.2 ms`** *(warm, SSD cache + `user_version` DB)* &middot; **`241.1 ms`** *(cold; `0 MB` `wgpu`)* |
-| **Song Click → Stream Start** | `800 – 2,000 ms` *(JS + ads)* | `1,200 – 3,000 ms` | **`346.9 ms`** *(cold Zero-Python `VISIONOS` playback)* &middot; **`< 0.2 s`** *(prefetched next track)* |
-| **Process Count** | 5–10 OS processes | 4–6 OS processes | **1 native process** (+ on-demand HW `ffmpeg`, hidden video auto-suspended off-Stage; `0` orphans on `⌘Q`) |
-| **Physical Footprint (`vmmap`)** | `420 – 750 MB` | `320 – 580 MB` | **`198.6 MB`** live 1080p Stage &middot; **`232.7 MB`** Audio playing &middot; **`26.4–31.5 MB` `Stack`** (**`-78.6%`**) |
-| **Metal GPU VRAM (`IOAccelerator`)** | `150 – 300 MB` | `120 – 250 MB` | **`50.4 – 51.0 MB`** dirty (**`-73%`** vs `v0.5.1`; full atlas eviction + lazy per-shader PSOs) |
-| **Idle / Active Playback CPU** | `3 – 9%` / `15 – 35%` | `3 – 7%` / `12 – 28%` | **`0.00%` unfocused / `0.40%` active idle** &middot; **`2.1% – 5.0%` active playback** (`4.0%` off-Stage audio · `2.3%` off-Stage video) |
-| **Audio DSP + 2048-pt FFT** | Web Audio + GC pauses | Web Audio + GC pauses | **`8.0 µs` combined** *(latest; `95.9 µs` in v0.6.1)* (`f64` EQ + `rustfft`, 0 GC, `NaN`/denormal-safe, `0%` FFT CPU when off-Stage) |
+| **Memory, 1080p video** | **`272 MB`** | `612 MB` | `916 MB` |
+| **Memory, music** | **`213 MB`** | `565 MB` | `1,146 MB` |
+| **CPU, music** | **`2.3%`** | `7.1%` | `11.4%` |
+| **CPU, 1080p video** | `43%` | **`22%`** | `27%` |
+| **Click on a video → first frame** | **`336 ms`** | `576 ms` | `420 ms` |
+| **macOS download** | **`50 MB`** | `116 MB` | `278 MB` |
 
 ### Drawing the Interface (Main Thread per Frame, `1440×900`)
 

@@ -1,4 +1,4 @@
-# Zeflux — Release Benchmark Report (`--release`, v0.1 → v0.8.0)
+# Zeflux — Release Benchmark Report (`--release`, v0.1 → v0.8.1)
 
 > **100% Measured Data — Zero Fabricated Numbers.**  
 > All measurements below were collected directly from the optimized Rust `--release` binary and ad-hoc signed All-in-One macOS bundle (`dist/Zeflux.app/Contents/MacOS/Zeflux`) on local Apple Silicon hardware under a strict zero-Homebrew Finder environment (`env -i PATH=/usr/bin:/bin`) with `ZEFLUX_MUTE=1` (full DSP, FFT, Metal GPU, SQLite WAL, SSD thumbnail cache, and live YouTube/InnerTube pipelines active; speaker output silently muted).
@@ -179,15 +179,20 @@ Measured live on Apple M1 (`macOS 26.5`, `arm64`, bare `PATH=/usr/bin:/bin`, zer
 
 ---
 
-## 7. Architecture Comparison: Zeflux v0.6.1 Zero-Python Native Rust vs Browser / Electron
+## 7. Side by Side with Chrome and Electron (`v0.8.1`)
 
-| Dimension | Chrome / YouTube Tab *(Typical Baseline)* | Electron Music/Video App *(Typical Baseline)* | **Zeflux v0.6.1 Zero-Python Rust (`dist/Zeflux.app`, Measured M1)** |
+Measured on one Apple M1 (16 GB, `macOS 26.5`) in alternating rounds, muted, in a `1440×870` window on the built-in Retina display with another app in front. All three played the same YouTube video (`kJQP7kiw5Fk`, `1080p24` H.264) and the same song (`qHpE45b4INk`). Memory and CPU count every process of an app: for Zeflux its `ffmpeg` decoders, for the others their helpers. Chrome is Chrome for Testing 151 with a new profile in every round. Electron is a bare Electron 45 window that opens `youtube.com` and `music.youtube.com`, the least an Electron player can need. Each value is the median of 3 to 7 rounds.
+
+| | **Zeflux `v0.8.1`** | Electron | Chrome |
 |---|---|---|---|
-| **All-in-One Installer Size** | `~450+ MB` (Chromium) | `~220 – 380 MB` (Chromium + Node) | **`48.74 MiB` `.dmg`** (`110 MB` `.app` = `22.04 MiB` Rust binary + static `ffmpeg`/`ffprobe`; **ZERO Python**) |
-| **Warm Startup → First Frame** | `1,200 – 2,800 ms` | `1,500 – 3,500 ms` | **`185.2 ms`** *(warm, SSD cache + `user_version` DB)* · **`241.1 ms`** *(cold; `0 MB` `wgpu`)* |
-| **Song Click → Stream Start** | `800 – 2,000 ms` *(JS player + ads)* | `1,200 – 3,000 ms` | **`346.9 ms`** *(cold live `kJQP7kiw5Fk` Zero-Skip)* · **`< 0.2 s`** *(prefetched next track, zero ads, zero Python)* |
-| **Process Model** | 5–10 OS processes (Browser, Renderer, GPU, Network, Audio) | 4–6 OS processes | **1 native Rust process** (+ on-demand HW `ffmpeg`; `0` orphans on `Cmd+Q`) |
-| **Physical Footprint (`vmmap`)** | `420 – 750 MB` across processes | `320 – 580 MB` across processes | **`232.7 MB`** Audio playing · **`198.6 MB`** live 1080p Stage (`50.4 – 51.0 MB` Metal · `26 – 31.5 MB` `Stack`) |
-| **Idle / Active Playback CPU** | `3 – 9%` idle · `15 – 35%` playing | `3 – 7%` idle · `12 – 28%` playing | **`0.00% – 0.40%` idle** · **`2.1% – 5.0%` active playback** (`4.0%` off-Stage audio · `2.3%` off-Stage video) |
-| **Audio DSP + 2048-pt FFT** | Web Audio / JS bridge + GC pauses | Web Audio / JS + GC pauses | **`95.9 µs` combined** (`f64` EQ + `rustfft`, 1:1 native sample rate, 0 GC, `NaN`/denormal-safe) |
-| **Off-Stage / Video → Audio (`M`)** | Still decodes hidden video or reloads stream | Reloads player / WebView | **Automatic hidden `ffmpeg` teardown after 2s grace (`-172 – -240 MiB` reclaimed)** + instant seek resume |
+| **Memory, 1080p video** | **`272 MB`** | `612 MB` | `916 MB` |
+| **Memory, music** | **`213 MB`** | `565 MB` | `1,146 MB` |
+| **CPU, music** (share of one core) | **`2.3%`** | `7.1%` | `11.4%` |
+| **CPU, 1080p video** | `43%` | **`22%`** | `27%` |
+| **Click on a video → first frame** (48, 27 and 21 clicks) | **`336 ms`** | `576 ms` | `420 ms` |
+| **Processes** | **2–3** | 5–6 | 12–14 |
+| **macOS download** | **`49.7 MiB`** | `115.6 MiB` (the bare runtime, zipped) | `277.6 MiB` |
+
+**Zeflux needs more CPU than a browser for 1080p video.** Its `ffmpeg` copies every decoded frame out of the video chip and pipes it to the app, while a browser leaves the frame on the graphics chip.
+
+Other programs were running on the machine, so the CPU shares varied between rounds: during video `25–46%` for Zeflux, `19–42%` for Electron and `23–29%` for Chrome.
