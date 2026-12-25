@@ -19,7 +19,7 @@ use crate::waveform::{
 };
 use gpui::RenderImage;
 use image::{Frame, RgbaImage};
-use parking_lot::{Condvar, Mutex, RwLock};
+use parking_lot::{Condvar, Mutex, MutexGuard, RwLock};
 use smallvec::smallvec;
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read};
@@ -946,6 +946,14 @@ impl VideoController {
         }
     }
 
+    /// Stops what is decoded now and drops its frames, while `target` keeps the supervisor from
+    /// starting on what comes next. Done any later, this would hit that as well.
+    fn interrupt(&self, _target: &MutexGuard<'_, VideoTargetSpec>) {
+        self.close_active_prefetch_now();
+        self.kill_active_child_now();
+        clear_frame_slot(&self.frame_slot, &self.has_frame);
+    }
+
     fn wake_active_prefetch_consumer(&self) {
         let queue = self.active_prefetch.lock().clone();
         if let Some(q) = queue {
@@ -973,11 +981,9 @@ impl VideoController {
             t.seek_sec = 0.0;
             t.fps_hint = None;
             t.command_seq = self.command_seq.fetch_add(1, Ordering::AcqRel) + 1;
+            self.interrupt(&t);
             cvar.notify_all();
         }
-        self.close_active_prefetch_now();
-        self.kill_active_child_now();
-        clear_frame_slot(&self.frame_slot, &self.has_frame);
         self.video_active.store(false, Ordering::Release);
     }
 
@@ -990,24 +996,20 @@ impl VideoController {
         speed: f32,
         fps_hint: Option<f32>,
     ) {
-        {
-            let (lock, cvar) = &*self.target;
-            let mut t = lock.lock();
-            t.url = url;
-            t.mode = mode;
-            t.seek_sec = seek_sec.max(0.0);
-            t.speed = if speed.is_finite() {
-                speed.clamp(0.5, 2.0)
-            } else {
-                1.0
-            };
-            t.fps_hint = fps_hint.filter(|f| f.is_finite() && *f > 0.0);
-            t.command_seq = self.command_seq.fetch_add(1, Ordering::AcqRel) + 1;
-            cvar.notify_all();
-        }
-        self.close_active_prefetch_now();
-        self.kill_active_child_now();
-        clear_frame_slot(&self.frame_slot, &self.has_frame);
+        let (lock, cvar) = &*self.target;
+        let mut t = lock.lock();
+        t.url = url;
+        t.mode = mode;
+        t.seek_sec = seek_sec.max(0.0);
+        t.speed = if speed.is_finite() {
+            speed.clamp(0.5, 2.0)
+        } else {
+            1.0
+        };
+        t.fps_hint = fps_hint.filter(|f| f.is_finite() && *f > 0.0);
+        t.command_seq = self.command_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        self.interrupt(&t);
+        cvar.notify_all();
     }
 
     /// Update video playback speed (`0.5..=2.0`) and seamlessly re-anchor at `current_audio_sec`
@@ -1018,23 +1020,14 @@ impl VideoController {
         } else {
             1.0
         };
-        let needs_restart = {
-            let (lock, cvar) = &*self.target;
-            let mut t = lock.lock();
-            t.speed = clamped;
-            if t.url.is_some() && t.mode == PlaybackMode::CinemaVideo && t.surface_visible {
-                t.seek_sec = current_audio_sec.max(0.0);
-                t.command_seq = self.command_seq.fetch_add(1, Ordering::AcqRel) + 1;
-                cvar.notify_all();
-                true
-            } else {
-                false
-            }
-        };
-        if needs_restart {
-            self.close_active_prefetch_now();
-            self.kill_active_child_now();
-            clear_frame_slot(&self.frame_slot, &self.has_frame);
+        let (lock, cvar) = &*self.target;
+        let mut t = lock.lock();
+        t.speed = clamped;
+        if t.url.is_some() && t.mode == PlaybackMode::CinemaVideo && t.surface_visible {
+            t.seek_sec = current_audio_sec.max(0.0);
+            t.command_seq = self.command_seq.fetch_add(1, Ordering::AcqRel) + 1;
+            self.interrupt(&t);
+            cvar.notify_all();
         }
     }
 
@@ -1092,16 +1085,12 @@ impl VideoController {
 
     /// Reposition active video stream after a seek and immediately drop stale old-position frames.
     pub fn seek(&self, sec: f64) {
-        {
-            let (lock, cvar) = &*self.target;
-            let mut t = lock.lock();
-            t.seek_sec = sec.max(0.0);
-            t.command_seq = self.command_seq.fetch_add(1, Ordering::AcqRel) + 1;
-            cvar.notify_all();
-        }
-        self.close_active_prefetch_now();
-        self.kill_active_child_now();
-        clear_frame_slot(&self.frame_slot, &self.has_frame);
+        let (lock, cvar) = &*self.target;
+        let mut t = lock.lock();
+        t.seek_sec = sec.max(0.0);
+        t.command_seq = self.command_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        self.interrupt(&t);
+        cvar.notify_all();
     }
 
     /// Stop video decoding immediately and release all frame memory.

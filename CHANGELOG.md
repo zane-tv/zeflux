@@ -9,6 +9,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Fixed
 - **Sound & Picture:** The picture ran behind the sound: by `0.4–1.4 s` after a slow start, a seek or a visit to another page, and by `3–4 s` on live streams. It now stays within a few milliseconds of it, at `2×` speed too, where only `7` pictures per second were shown.
 - **Frozen Video:** Leaving the Stage and coming right back stopped the picture for good.
+- **Silent Songs:** On a busy computer a song could start without sound and end at once.
 - **Full 1080p & 4K (macOS):** Every video was scaled down to `1280×720`. 1080p now shows all its pixels and 4K up to `2560×1440`.
 - **4K on `M1` & `M2`:** 4K videos in AV1 or HDR showed as little as one picture per second, because these chips cannot decode AV1. Zeflux now takes the VP9 version, which they can.
 - **Upright Phone Videos & Picture-in-Picture:** A local video filmed upright was squeezed into a wide picture, and the Picture-in-Picture window stretched every video. Both keep their proportions.

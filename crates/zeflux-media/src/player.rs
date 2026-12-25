@@ -14,7 +14,7 @@ use crate::waveform::{
     configure_background_command, resolve_ffmpeg_bin, resolve_ffprobe_bin,
     run_command_with_timeout,
 };
-use parking_lot::{Condvar, Mutex, RwLock};
+use parking_lot::{Condvar, Mutex, MutexGuard, RwLock};
 use ringbuf::traits::{Observer, Producer};
 use ringbuf::HeapProd;
 use std::fs::File;
@@ -320,6 +320,14 @@ impl AudioDecoderController {
         }
     }
 
+    /// Stops the decoder and starts a new epoch at `start_sec`, while `command` keeps the decoder from
+    /// seeing what comes next. Once it sees that, it starts an epoch and maybe an `ffmpeg` of its own:
+    /// done any later, this would turn all it decodes into stale samples or kill that `ffmpeg`.
+    fn interrupt(&self, _command: &MutexGuard<'_, DecodeCommand>, start_sec: f64) {
+        self.kill_active_child_now();
+        let _ = self.audio_state.advance_playback_epoch(start_sec);
+    }
+
     /// Gracefully stop the decoder thread and kill/reap any active `ffmpeg` child (idempotent).
     pub fn shutdown(&self) {
         self.stop_flag.store(true, Ordering::Release);
@@ -355,10 +363,9 @@ impl AudioDecoderController {
             // Reset status synchronously under `command` lock so a finishing decoder for the
             // previous track can NEVER race and overwrite `Buffering` with stale `Ended`/`Error`.
             self.status.reset_status(PlaybackState::Buffering, 0.0);
+            self.interrupt(&cmd, 0.0);
             cvar.notify_all();
         }
-        self.kill_active_child_now();
-        let _ = self.audio_state.advance_playback_epoch(0.0);
     }
 
     /// Start decoding a new source from `start_sec`.
@@ -382,43 +389,32 @@ impl AudioDecoderController {
                 PlaybackState::Buffering,
                 hint_duration_sec.unwrap_or(0.0).max(0.0),
             );
+            self.interrupt(&cmd, start_sec);
+            self.audio_state.is_playing.store(true, Ordering::Release);
             cvar.notify_all();
         }
-        self.kill_active_child_now();
-        // Advance epoch immediately on caller thread so old samples stop instantly
-        let _ = self.audio_state.advance_playback_epoch(start_sec);
-        self.audio_state.is_playing.store(true, Ordering::Release);
     }
 
     /// Update pitch-preserving playback speed (`0.5..=2.0`) and seamlessly re-anchor
     /// the active stream at `current_pos_sec` while preserving `is_playing` and active track URLs.
     pub fn set_speed_and_reanchor(&self, speed: f32, current_pos_sec: f64) {
         let clamped = self.audio_state.set_playback_speed(speed);
-        let should_restart = {
-            let (lock, cvar) = &*self.command;
-            let mut cmd = lock.lock();
-            cmd.speed = clamped;
-            if cmd.source.is_none() {
-                false
-            } else {
-                let dur = self.status.duration_sec();
-                let anchor = if dur > 0.0 {
-                    current_pos_sec.clamp(0.0, dur)
-                } else {
-                    current_pos_sec.max(0.0)
-                };
-                let next_seq = self.command_seq.fetch_add(1, Ordering::AcqRel) + 1;
-                cmd.start_sec = anchor;
-                cmd.seq = next_seq;
-                cvar.notify_all();
-                true
-            }
-        };
-
-        if should_restart {
-            self.kill_active_child_now();
-            let _ = self.audio_state.advance_playback_epoch(current_pos_sec);
+        let (lock, cvar) = &*self.command;
+        let mut cmd = lock.lock();
+        cmd.speed = clamped;
+        if cmd.source.is_none() {
+            return;
         }
+        let dur = self.status.duration_sec();
+        let anchor = if dur > 0.0 {
+            current_pos_sec.clamp(0.0, dur)
+        } else {
+            current_pos_sec.max(0.0)
+        };
+        cmd.start_sec = anchor;
+        cmd.seq = self.command_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        self.interrupt(&cmd, anchor);
+        cvar.notify_all();
     }
 
     #[inline]
@@ -428,7 +424,7 @@ impl AudioDecoderController {
 
     /// Seek current source to `sec` seconds (sample-accurate clock reset + immediate epoch flush).
     pub fn seek(&self, sec: f64) {
-        let clamped = {
+        {
             let (lock, cvar) = &*self.command;
             let mut cmd = lock.lock();
             if cmd.source.is_none() {
@@ -443,12 +439,9 @@ impl AudioDecoderController {
             let next_seq = self.command_seq.fetch_add(1, Ordering::AcqRel) + 1;
             cmd.start_sec = clamped;
             cmd.seq = next_seq;
+            self.interrupt(&cmd, clamped);
             cvar.notify_all();
-            clamped
-        };
-        self.kill_active_child_now();
-        // Flush stale audio & reset clock synchronously on caller thread
-        let _ = self.audio_state.advance_playback_epoch(clamped);
+        }
         let target_state = if self.audio_state.is_playing.load(Ordering::Relaxed) {
             PlaybackState::Playing
         } else {
@@ -469,10 +462,9 @@ impl AudioDecoderController {
             cmd.hint_duration_sec = None;
             cmd.seq = next_seq;
             self.status.reset_status(PlaybackState::Stopped, 0.0);
+            self.interrupt(&cmd, 0.0);
             cvar.notify_all();
         }
-        self.kill_active_child_now();
-        let _ = self.audio_state.advance_playback_epoch(0.0);
     }
 
     pub fn set_playing(&self, playing: bool) {
