@@ -1,11 +1,11 @@
-# Zeflux — Release Benchmark Report (`--release`, v0.1 → Unreleased)
+# Zeflux — Release Benchmark Report (`--release`, v0.1 → v0.8.0)
 
 > **100% Measured Data — Zero Fabricated Numbers.**  
 > All measurements below were collected directly from the optimized Rust `--release` binary and ad-hoc signed All-in-One macOS bundle (`dist/Zeflux.app/Contents/MacOS/Zeflux`) on local Apple Silicon hardware under a strict zero-Homebrew Finder environment (`env -i PATH=/usr/bin:/bin`) with `ZEFLUX_MUTE=1` (full DSP, FFT, Metal GPU, SQLite WAL, SSD thumbnail cache, and live YouTube/InnerTube pipelines active; speaker output silently muted).
 
 ---
 
-## 1. Speed Pass (`v0.7.3 → Unreleased`)
+## 1. Speed Pass (`v0.7.3 → v0.8.0`)
 
 Apple M1 (`macOS 26.5`, `arm64`), `--release` code, audio muted. Interface numbers come from a `1440×900` test window filled with offline sample data (300 videos, 200 queued tracks, a 200-track playlist), drawn off screen for A and on the display for B; both versions ran the same script on the same machine.
 
@@ -32,7 +32,7 @@ The background tick went from `77 µs` and `2,339` allocations to `3 µs` and `1
 
 CPU power is the energy macOS charges to the process per second (`ri_energy_nj`), read with the window on the built-in `60 Hz` Retina display; each value is the median of 3 or 4 runs. CPU percent would mislead here: the new build asks for so little that macOS moves it to the efficiency cores, where the same work takes longer but costs a fraction of the power.
 
-| State | `v0.7.3` | **Unreleased** | Less power |
+| State | `v0.7.3` | **`v0.8.0`** | Less power |
 |---|---|---|---|
 | **Music playing on the Watch page** | `800 mW` | **`9 mW`** | **`85×`** |
 | **The same with the PiP window open** | `3,270 mW` | **`28 mW`** | **`117×`** |
@@ -44,7 +44,7 @@ CPU power is the energy macOS charges to the process per second (`ri_energy_nj`)
 | **`Lyrics` while another app has focus** | `400 mW` at `8` frames/s | **`54 mW`** at **`33`** frames/s | **`7.4×`** |
 | **1080p video on the Stage**, without the decoder process | `230 mW` | **`110 mW`** | **`2.1×`** |
 
-| Also measured | `v0.7.3` | **Unreleased** |
+| Also measured | `v0.7.3` | **`v0.8.0`** |
 |---|---|---|
 | **Interface thread waiting for the GPU**, `Orb` on a `100 Hz` display | `50%` of the time | **`< 1%`** |
 | **Idle Dynamic Island** | `21` redraws/s | **`0`** redraws/s |
@@ -53,7 +53,7 @@ CPU power is the energy macOS charges to the process per second (`ri_energy_nj`)
 
 ### C. Audio, Feeds & Store
 
-| Work | `v0.7.3` | **Unreleased** | Faster |
+| Work | `v0.7.3` | **`v0.8.0`** | Faster |
 |---|---|---|---|
 | **Audio callback**, 512 frames, default settings | `40.4 µs` | **`2.9 µs`** | **`14×`** |
 | **Audio callback**, `Cinema` preset + 3 ambient layers | `110.5 µs` | **`8.6 µs`** | **`13×`** |
@@ -142,7 +142,7 @@ Measured live on Apple M1 (`macOS 26.5`, `arm64`, bare `PATH=/usr/bin:/bin`, zer
 
 ## 6. Production `--bench` Microbenchmarks (Bare `PATH`, `ZEFLUX_MUTE=1`)
 
-Unreleased code, median of 8 runs of `env -i PATH=/usr/bin:/bin ZEFLUX_MUTE=1 target/release/zeflux --bench`:
+`v0.8.0` code, median of 8 runs of `env -i PATH=/usr/bin:/bin ZEFLUX_MUTE=1 target/release/zeflux --bench`:
 
 ### A. Real-Time Audio DSP, FFT & Memory-Mapped SQLite WAL (`2,000` / `500` iterations)
 

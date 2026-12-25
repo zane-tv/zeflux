@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.8.0] — 2026-12-25
+
 ### Added — Two New Vector Visualizers
 - **`Ridge` (`2`):** A scrolling landscape of the last few seconds of sound. Every ridgeline is a moment of the spectrum, the newest in front, with beats rolling back towards the horizon.
 - **`Grille` (`6`):** A loudspeaker grille whose dots swell and light up as sound waves travel out from the centre.
