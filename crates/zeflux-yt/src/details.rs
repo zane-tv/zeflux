@@ -1966,7 +1966,7 @@ mod tests {
                     oauth_access_token: None,
                     oauth_refresh_token: None,
                     oauth_expires_at: None,
-                    browser_source: Some(BrowserKind::Chrome),
+                    browser_profile: None,
                 },
             )
             .unwrap();

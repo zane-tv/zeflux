@@ -1,8 +1,9 @@
+use crate::auth::BrowserKind;
 use crate::store::{ensure_private_dir, harden_file_permissions};
 use crate::updater::Sha256Hasher;
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 #[cfg(target_os = "macos")]
 use std::process::Command;
@@ -35,40 +36,62 @@ const YOUTUBE_AUTH_COOKIE_NAMES: &[&str] = &[
 // Public API
 // =============================================================================
 
+/// A browser profile whose YouTube login can be imported.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BrowserProfile {
+    /// Folder name, unique within the browser: `Default`, `Profile 1`, `x1y2z3a4.default-release`.
+    pub id: String,
+    /// Name from the browser's own profile menu.
+    pub name: String,
+    /// Account the browser itself is signed in to.
+    pub email: Option<String>,
+    /// The profile holds a YouTube login.
+    pub signed_in: bool,
+}
+
+/// Profiles of `browser`, those signed in to YouTube first and then by last use. Reads no cookie
+/// values, so macOS does not ask for Keychain access. Empty when the browser is not installed or
+/// keeps its cookies closed to other apps.
+pub fn list_browser_profiles(browser: BrowserKind) -> Vec<BrowserProfile> {
+    if browser == BrowserKind::Firefox {
+        firefox_profiles(&firefox_profile_roots())
+    } else {
+        chromium_user_data_dir(browser).map_or_else(Vec::new, |dir| chromium_profiles(&dir))
+    }
+}
+
 /// Extracts YouTube and Google cookies natively in pure Rust (zero Python / `yt-dlp`)
 /// and formats them as a standard Netscape `cookies.txt` document.
 ///
+/// Reads the folder `profile` (see [`BrowserProfile::id`]), or without one the most recently used
+/// profile that is signed in to YouTube.
+///
 /// Supported natively:
 /// - **Firefox** on **macOS, Windows, and Linux** (copies `cookies.sqlite` + WAL/SHM to a private temp dir).
-/// - **Chrome, Edge, Brave, Arc** on **macOS** (reads macOS Keychain Safe Storage via `/usr/bin/security`,
+/// - **Chrome, Edge, Brave** on **macOS** (reads macOS Keychain Safe Storage via `/usr/bin/security`,
 ///   derives the AES-128 key via pure-Rust PBKDF2-HMAC-SHA1, decrypts `v10` AES-128-CBC entries,
 ///   and strips Chromium DB v24+ 32-byte `SHA256(host_key)` digests).
 ///
 /// Returns a descriptive, user-actionable error for unsupported OS/browser combinations
 /// (such as Safari or Windows Chromium App-Bound Encryption v20) so callers can fall back
 /// to optional `yt-dlp` or guide the user to Firefox / Paste Cookie / cURL.
-pub fn extract_native_browser_cookies_netscape(browser_name: &str) -> Result<String> {
-    let normalized = browser_name.trim().to_ascii_lowercase();
-    match normalized.as_str() {
-        "firefox" => extract_firefox_cookies(),
-        "chrome" | "google-chrome" | "google chrome" => {
-            extract_chromium_browser_cookies(ChromiumBrowser::Chrome)
+pub fn extract_native_browser_cookies_netscape(
+    browser: BrowserKind,
+    profile: Option<&str>,
+) -> Result<String> {
+    match browser {
+        BrowserKind::Firefox => {
+            let databases = discover_firefox_cookie_dbs(&firefox_profile_roots());
+            let databases = limit_to_profile(browser, databases, profile)?;
+            read_first_login(browser, &databases, read_firefox_cookies_db)
         }
-        "edge" | "microsoft-edge" | "microsoft edge" => {
-            extract_chromium_browser_cookies(ChromiumBrowser::Edge)
-        }
-        "brave" | "brave-browser" | "brave browser" => {
-            extract_chromium_browser_cookies(ChromiumBrowser::Brave)
-        }
-        "arc" => extract_chromium_browser_cookies(ChromiumBrowser::Arc),
-        "safari" => bail!(
+        BrowserKind::Safari => bail!(
             "Safari cookies are protected by macOS Sandbox/Full Disk Access and cannot be read directly. \
-             Sign in via Firefox, Chrome/Edge/Brave/Arc, or use Paste Cookie / cURL."
+             Sign in via Firefox, Chrome/Edge/Brave, or use Paste Cookie / cURL."
         ),
-        other => bail!(
-            "Native browser cookie reader does not support '{other}'. \
-             Use Firefox, Chrome/Edge/Brave/Arc on macOS, or Paste Cookie / cURL."
-        ),
+        BrowserKind::Chrome | BrowserKind::Edge | BrowserKind::Brave => {
+            extract_chromium_browser_cookies(browser, profile)
+        }
     }
 }
 
@@ -702,153 +725,177 @@ fn gf_mul(mut a: u8, mut b: u8) -> u8 {
 // Browser Profile Discovery & Platform Integration
 // =============================================================================
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ChromiumBrowser {
-    Chrome,
-    Edge,
-    Brave,
-    Arc,
+/// Cookie database of one profile folder.
+struct ProfileDb {
+    profile: String,
+    path: PathBuf,
 }
 
-impl ChromiumBrowser {
-    fn label(self) -> &'static str {
-        match self {
-            Self::Chrome => "Chrome",
-            Self::Edge => "Edge",
-            Self::Brave => "Brave",
-            Self::Arc => "Arc",
-        }
+/// Folder with `Local State` and one folder per profile. `None` for browsers that are not Chromium,
+/// and on Windows, where App-Bound Encryption ties the cookies to the browser itself.
+fn chromium_user_data_dir(browser: BrowserKind) -> Option<PathBuf> {
+    if cfg!(target_os = "windows") {
+        return None;
     }
+    let mac = cfg!(target_os = "macos");
+    let folder = match browser {
+        BrowserKind::Chrome if mac => "Google/Chrome",
+        BrowserKind::Chrome => "google-chrome",
+        BrowserKind::Edge if mac => "Microsoft Edge",
+        BrowserKind::Edge => "microsoft-edge",
+        BrowserKind::Brave => "BraveSoftware/Brave-Browser",
+        BrowserKind::Safari | BrowserKind::Firefox => return None,
+    };
+    // `~/Library/Application Support` on macOS, `~/.config` on Linux.
+    Some(dirs::config_dir()?.join(folder))
+}
 
-    #[cfg(target_os = "macos")]
-    fn macos_keychain_services(self) -> &'static [&'static str] {
-        match self {
-            Self::Chrome => &["Chrome Safe Storage"],
-            Self::Edge => &["Microsoft Edge Safe Storage"],
-            Self::Brave => &["Brave Safe Storage"],
-            Self::Arc => &["Arc Safe Storage", "Chromium Safe Storage"],
-        }
-    }
-
-    #[cfg(target_os = "macos")]
-    fn macos_user_data_dir(self) -> Option<PathBuf> {
-        let base = dirs::data_dir()?;
-        let rel = match self {
-            Self::Chrome => Path::new("Google").join("Chrome"),
-            Self::Edge => PathBuf::from("Microsoft Edge"),
-            Self::Brave => Path::new("BraveSoftware").join("Brave-Browser"),
-            Self::Arc => Path::new("Arc").join("User Data"),
+fn chromium_profiles(user_data_dir: &Path) -> Vec<BrowserProfile> {
+    let state: serde_json::Value = std::fs::read(user_data_dir.join("Local State"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default();
+    describe_profiles(discover_chromium_cookie_dbs(user_data_dir), |db| {
+        let info = &state["profile"]["info_cache"][db.profile.as_str()];
+        let text = |key: &str| {
+            let value = info[key].as_str().unwrap_or_default().trim();
+            (!value.is_empty()).then(|| value.to_string())
         };
-        Some(base.join(rel))
-    }
+        // The browser shows the account's name until the profile gets one of its own.
+        let name = if info["is_using_default_name"] == true {
+            text("gaia_name").or_else(|| text("name"))
+        } else {
+            text("name")
+        };
+        BrowserProfile {
+            name: name.unwrap_or_else(|| db.profile.clone()),
+            email: text("user_name"),
+            signed_in: holds_youtube_login(&db.path, "cookies", "host_key").unwrap_or(false),
+            id: db.profile,
+        }
+    })
 }
 
-fn extract_firefox_cookies() -> Result<String> {
-    let roots = firefox_profile_roots();
-    let candidates = discover_firefox_cookie_dbs(&roots);
-    if candidates.is_empty() {
-        bail!(
-            "No Firefox profile cookies.sqlite database found. \
-             Open Firefox, sign in to YouTube, or use Paste Cookie / cURL."
-        );
-    }
-
-    let mut fallback: Option<String> = None;
-    let mut last_err: Option<anyhow::Error> = None;
-
-    for db_path in candidates {
-        match read_firefox_cookies_db(&db_path) {
-            Ok(netscape) => {
-                if has_youtube_auth_cookie(&netscape) {
-                    return Ok(netscape);
+fn firefox_profiles(roots: &[PathBuf]) -> Vec<BrowserProfile> {
+    let mut names = HashMap::new();
+    for root in roots {
+        // `profiles.ini` lies beside the `Profiles` folder, or among the profiles on Linux.
+        for ini in [root.with_file_name("profiles.ini"), root.join("profiles.ini")] {
+            let mut name = None;
+            for line in std::fs::read_to_string(ini).unwrap_or_default().lines() {
+                match line.trim().split_once('=') {
+                    Some(("Name", value)) => name = Some(value.to_string()),
+                    Some(("Path", value)) => {
+                        if let (Some(name), Some(folder)) = (name.take(), value.rsplit(['/', '\\']).next()) {
+                            names.insert(folder.to_string(), name);
+                        }
+                    }
+                    _ => {}
                 }
-                if fallback.is_none() {
-                    fallback = Some(netscape);
-                }
-            }
-            Err(err) => {
-                last_err = Some(err);
             }
         }
     }
+    describe_profiles(discover_firefox_cookie_dbs(roots), |db| BrowserProfile {
+        name: names.remove(&db.profile).unwrap_or_else(|| {
+            // Folders are called `<random>.<name>`.
+            let (_, name) = db.profile.split_once('.').unwrap_or(("", &db.profile));
+            name.to_string()
+        }),
+        email: None,
+        signed_in: holds_youtube_login(&db.path, "moz_cookies", "host").unwrap_or(false),
+        id: db.profile,
+    })
+}
 
-    if let Some(netscape) = fallback {
-        return Ok(netscape);
+fn describe_profiles(
+    databases: Vec<ProfileDb>,
+    mut describe: impl FnMut(ProfileDb) -> BrowserProfile,
+) -> Vec<BrowserProfile> {
+    let mut seen = HashSet::new();
+    let mut profiles: Vec<BrowserProfile> = databases
+        .into_iter()
+        .filter(|db| seen.insert(db.profile.clone()))
+        .map(&mut describe)
+        .collect();
+    profiles.sort_by_key(|profile| !profile.signed_in);
+    profiles
+}
+
+/// Whether a cookie database holds a YouTube login. Cookie names are never encrypted.
+fn holds_youtube_login(db_path: &Path, table: &str, host_column: &str) -> Result<bool> {
+    let snapshot = SqliteSnapshot::create(db_path)?;
+    let conn = snapshot.open_query_only()?;
+    let sql = format!("SELECT name FROM {table} WHERE {host_column} LIKE '%youtube.com'");
+    let mut stmt = conn.prepare(&sql)?;
+    let mut names = stmt.query_map([], |row| row.get::<_, String>(0))?;
+    let signed_in = names.any(|name| {
+        name.is_ok_and(|name| YOUTUBE_AUTH_COOKIE_NAMES.contains(&name.as_str()))
+    });
+    Ok(signed_in)
+}
+
+/// Databases of the folder `profile`, or all of them without one. Fails when none is left.
+fn limit_to_profile(
+    browser: BrowserKind,
+    mut databases: Vec<ProfileDb>,
+    profile: Option<&str>,
+) -> Result<Vec<ProfileDb>> {
+    databases.retain(|db| profile.is_none_or(|id| db.profile == id));
+    let label = browser.label();
+    if !databases.is_empty() {
+        Ok(databases)
+    } else if profile.is_some() {
+        bail!(
+            "This {label} profile is no longer there. \
+             Sign in again with another profile, or use Paste Cookie / cURL."
+        )
+    } else {
+        bail!(
+            "No {label} profile found. \
+             Open {label}, sign in to YouTube, or use Firefox / Paste Cookie / cURL."
+        )
     }
+}
 
-    if let Some(err) = last_err {
-        return Err(err.context("failed to read Firefox cookies.sqlite"));
+/// Cookies of the first database with a YouTube login, or else of the first readable one.
+fn read_first_login(
+    browser: BrowserKind,
+    databases: &[ProfileDb],
+    read: impl Fn(&Path) -> Result<String>,
+) -> Result<String> {
+    let mut best = Err(anyhow!("no cookie database"));
+    for db in databases {
+        match read(&db.path) {
+            Ok(netscape) if has_youtube_auth_cookie(&netscape) => return Ok(netscape),
+            other if best.is_err() => best = other,
+            _ => {}
+        }
     }
-
-    bail!(
-        "No YouTube session cookies found in Firefox profiles. \
-         Sign in to YouTube in Firefox first, or use Paste Cookie / cURL."
-    )
+    best.with_context(|| format!("failed to read {} cookies", browser.label()))
 }
 
 #[cfg(target_os = "macos")]
-fn extract_chromium_browser_cookies(browser: ChromiumBrowser) -> Result<String> {
-    let user_data_dir = browser.macos_user_data_dir().ok_or_else(|| {
-        anyhow::anyhow!(
-            "Could not locate macOS Application Support directory for {}",
-            browser.label()
-        )
+fn extract_chromium_browser_cookies(browser: BrowserKind, profile: Option<&str>) -> Result<String> {
+    let databases = chromium_user_data_dir(browser)
+        .map_or_else(Vec::new, |dir| discover_chromium_cookie_dbs(&dir));
+    let databases = limit_to_profile(browser, databases, profile)?;
+    let password = read_macos_keychain_password(match browser {
+        BrowserKind::Edge => "Microsoft Edge Safe Storage",
+        BrowserKind::Brave => "Brave Safe Storage",
+        _ => "Chrome Safe Storage",
     })?;
-    let candidates = discover_chromium_cookie_dbs(&user_data_dir);
-    if candidates.is_empty() {
-        bail!(
-            "No {} profile Cookies database found under {}. \
-             Open {}, sign in to YouTube, or use Firefox / Paste Cookie / cURL.",
-            browser.label(),
-            user_data_dir.display(),
-            browser.label()
-        );
-    }
-
-    let password = read_macos_chromium_safe_storage(browser)?;
     let aes_key = pbkdf2_hmac_sha1_16(
         password.as_bytes(),
         CHROMIUM_MACOS_PBKDF2_SALT,
         CHROMIUM_MACOS_PBKDF2_ITERATIONS,
     );
-
-    let mut fallback: Option<String> = None;
-    let mut last_err: Option<anyhow::Error> = None;
-
-    for db_path in candidates {
-        match read_chromium_cookies_db_with_key(&db_path, &aes_key) {
-            Ok(netscape) => {
-                if has_youtube_auth_cookie(&netscape) {
-                    return Ok(netscape);
-                }
-                if fallback.is_none() {
-                    fallback = Some(netscape);
-                }
-            }
-            Err(err) => {
-                last_err = Some(err);
-            }
-        }
-    }
-
-    if let Some(netscape) = fallback {
-        return Ok(netscape);
-    }
-
-    if let Some(err) = last_err {
-        return Err(err.context(format!("failed to decrypt {} cookies", browser.label())));
-    }
-
-    bail!(
-        "No YouTube session cookies found in {} profiles. \
-         Sign in to YouTube in {} first, or use Firefox / Paste Cookie / cURL.",
-        browser.label(),
-        browser.label()
-    )
+    read_first_login(browser, &databases, |path| {
+        read_chromium_cookies_db_with_key(path, &aes_key)
+    })
 }
 
 #[cfg(target_os = "windows")]
-fn extract_chromium_browser_cookies(browser: ChromiumBrowser) -> Result<String> {
+fn extract_chromium_browser_cookies(browser: BrowserKind, _profile: Option<&str>) -> Result<String> {
     bail!(
         "{} on Windows uses App-Bound Encryption (v20), which blocks direct native cookie reads. \
          Sign in via Firefox (supported natively on Windows) or use 1-click Paste Cookie / cURL.",
@@ -857,35 +904,13 @@ fn extract_chromium_browser_cookies(browser: ChromiumBrowser) -> Result<String> 
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-fn extract_chromium_browser_cookies(browser: ChromiumBrowser) -> Result<String> {
+fn extract_chromium_browser_cookies(browser: BrowserKind, _profile: Option<&str>) -> Result<String> {
     bail!(
         "Direct native {} cookie decryption is not supported on Linux desktop keyrings. \
          Sign in via Firefox (supported natively on Linux), install optional yt-dlp in Settings, \
          or use 1-click Paste Cookie / cURL.",
         browser.label()
     )
-}
-
-#[cfg(target_os = "macos")]
-fn read_macos_chromium_safe_storage(browser: ChromiumBrowser) -> Result<String> {
-    let services = browser.macos_keychain_services();
-    let mut last_err: Option<anyhow::Error> = None;
-
-    for service in services {
-        match read_macos_keychain_password(service) {
-            Ok(pw) => return Ok(pw),
-            Err(err) => last_err = Some(err),
-        }
-    }
-
-    if let Some(err) = last_err {
-        Err(err)
-    } else {
-        bail!(
-            "Could not retrieve macOS Keychain Safe Storage secret for {}",
-            browser.label()
-        )
-    }
 }
 
 #[cfg(target_os = "macos")]
@@ -970,8 +995,7 @@ fn firefox_profile_roots() -> Vec<PathBuf> {
     roots
 }
 
-fn discover_firefox_cookie_dbs(roots: &[PathBuf]) -> Vec<PathBuf> {
-    let mut seen = HashSet::new();
+fn discover_firefox_cookie_dbs(roots: &[PathBuf]) -> Vec<ProfileDb> {
     let mut found = Vec::new();
 
     for root in roots {
@@ -984,8 +1008,11 @@ fn discover_firefox_cookie_dbs(roots: &[PathBuf]) -> Vec<PathBuf> {
                 continue;
             }
             let candidate = path.join("cookies.sqlite");
-            if candidate.is_file() && seen.insert(candidate.clone()) {
-                found.push(candidate);
+            if candidate.is_file() {
+                found.push(ProfileDb {
+                    profile: entry.file_name().to_string_lossy().into_owned(),
+                    path: candidate,
+                });
             }
         }
     }
@@ -994,9 +1021,7 @@ fn discover_firefox_cookie_dbs(roots: &[PathBuf]) -> Vec<PathBuf> {
     found
 }
 
-#[cfg(any(target_os = "macos", test))]
-fn discover_chromium_cookie_dbs(user_data_dir: &Path) -> Vec<PathBuf> {
-    let mut seen = HashSet::new();
+fn discover_chromium_cookie_dbs(user_data_dir: &Path) -> Vec<ProfileDb> {
     let mut found = Vec::new();
 
     let Ok(entries) = std::fs::read_dir(user_data_dir) else {
@@ -1017,8 +1042,11 @@ fn discover_chromium_cookie_dbs(user_data_dir: &Path) -> Vec<PathBuf> {
         }
 
         for candidate in [path.join("Cookies"), path.join("Network").join("Cookies")] {
-            if candidate.is_file() && seen.insert(candidate.clone()) {
-                found.push(candidate);
+            if candidate.is_file() {
+                found.push(ProfileDb {
+                    profile: name.to_string(),
+                    path: candidate,
+                });
             }
         }
     }
@@ -1027,8 +1055,8 @@ fn discover_chromium_cookie_dbs(user_data_dir: &Path) -> Vec<PathBuf> {
     found
 }
 
-fn sort_by_recent_mtime(paths: &mut [PathBuf]) {
-    paths.sort_by_cached_key(|p| std::cmp::Reverse(effective_sqlite_mtime(p)));
+fn sort_by_recent_mtime(databases: &mut [ProfileDb]) {
+    databases.sort_by_cached_key(|db| std::cmp::Reverse(effective_sqlite_mtime(&db.path)));
 }
 
 fn effective_sqlite_mtime(db_path: &Path) -> SystemTime {
@@ -1607,10 +1635,120 @@ mod tests {
         assert_eq!(discovered.len(), 2);
 
         // Safari returns a crisp descriptive guidance error
-        let safari_err = extract_native_browser_cookies_netscape("safari").unwrap_err();
+        let safari_err =
+            extract_native_browser_cookies_netscape(BrowserKind::Safari, None).unwrap_err();
         assert!(safari_err.to_string().contains("Safari"));
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    /// Write a cookie database holding one `.youtube.com` cookie, last used `age_sec` ago.
+    fn write_profile(folder: &Path, file: &str, schema: &str, cookie: &str, age_sec: u64) {
+        std::fs::create_dir_all(folder).unwrap();
+        let db_path = folder.join(file);
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(&schema.replace("{name}", cookie)).unwrap();
+        drop(conn);
+        let used = SystemTime::now() - std::time::Duration::from_secs(age_sec);
+        std::fs::File::options()
+            .write(true)
+            .open(&db_path)
+            .unwrap()
+            .set_modified(used)
+            .unwrap();
+    }
+
+    const CHROMIUM_SCHEMA: &str = "CREATE TABLE cookies (host_key TEXT, name TEXT);
+         INSERT INTO cookies VALUES ('.youtube.com', '{name}'), ('.google.com', 'SAPISID');";
+    const FIREFOX_SCHEMA: &str = "CREATE TABLE moz_cookies (
+             host TEXT, isSecure INTEGER, path TEXT, expiry INTEGER, name TEXT, value TEXT);
+         INSERT INTO moz_cookies VALUES ('.youtube.com', 1, '/', 0, '{name}', 'value-of-{name}');";
+
+    #[test]
+    fn chromium_profiles_show_names_accounts_and_youtube_logins() {
+        let root = std::env::temp_dir().join(format!("zeflux_profiles_{}", Uuid::new_v4()));
+        for (folder, cookie, age_sec) in [
+            ("Default", "PREF", 5),
+            ("Profile 1", "SAPISID", 60),
+            ("Profile 2", "LOGIN_INFO", 30),
+            ("Guest Profile", "SAPISID", 0),
+        ] {
+            write_profile(&root.join(folder), "Cookies", CHROMIUM_SCHEMA, cookie, age_sec);
+        }
+        std::fs::write(
+            root.join("Local State"),
+            r#"{"profile":{"info_cache":{
+                "Default":{"name":"Person 1","gaia_name":"Lan","user_name":"lan@example.com","is_using_default_name":true},
+                "Profile 1":{"name":"Work","gaia_name":"Lan Tran","user_name":"","is_using_default_name":false}
+            }}}"#,
+        )
+        .unwrap();
+
+        let profiles: Vec<_> = chromium_profiles(&root)
+            .into_iter()
+            .map(|p| (p.id, p.name, p.email, p.signed_in))
+            .collect();
+        let _ = std::fs::remove_dir_all(&root);
+        let row = |id: &str, name: &str, email: Option<&str>, signed_in| {
+            (id.to_string(), name.to_string(), email.map(str::to_string), signed_in)
+        };
+        assert_eq!(
+            profiles,
+            [
+                row("Profile 2", "Profile 2", None, true),
+                row("Profile 1", "Work", None, true),
+                row("Default", "Lan", Some("lan@example.com"), false),
+            ]
+        );
+    }
+
+    #[test]
+    fn firefox_import_reads_only_the_chosen_profile() {
+        let home = std::env::temp_dir().join(format!("zeflux_profiles_{}", Uuid::new_v4()));
+        let root = home.join("Profiles");
+        for (folder, cookie, age_sec) in [
+            ("aaaa1111.default-release", "SAPISID", 0),
+            ("bbbb2222.work", "LOGIN_INFO", 60),
+            ("cccc3333.empty", "PREF", 30),
+        ] {
+            write_profile(&root.join(folder), "cookies.sqlite", FIREFOX_SCHEMA, cookie, age_sec);
+        }
+        std::fs::write(
+            home.join("profiles.ini"),
+            "[Install4F96D1932A9F858E]\nDefault=Profiles/aaaa1111.default-release\n\n\
+             [Profile1]\nName=Studio\nIsRelative=1\nPath=Profiles/bbbb2222.work\n\n\
+             [Profile0]\nName=default-release\nIsRelative=1\nPath=Profiles/aaaa1111.default-release\n",
+        )
+        .unwrap();
+        let roots = [root];
+
+        let names: Vec<_> = firefox_profiles(&roots)
+            .into_iter()
+            .map(|p| (p.name, p.signed_in))
+            .collect();
+        let import = |profile: Option<&str>| {
+            let databases = discover_firefox_cookie_dbs(&roots);
+            let databases = limit_to_profile(BrowserKind::Firefox, databases, profile)?;
+            read_first_login(BrowserKind::Firefox, &databases, read_firefox_cookies_db)
+        };
+        let any = import(None).unwrap();
+        let chosen = import(Some("bbbb2222.work")).unwrap();
+        let signed_out = import(Some("cccc3333.empty")).unwrap();
+        let gone = import(Some("dddd4444.deleted")).unwrap_err().to_string();
+        let _ = std::fs::remove_dir_all(&home);
+
+        assert_eq!(
+            names,
+            [
+                ("default-release".to_string(), true),
+                ("Studio".to_string(), true),
+                ("empty".to_string(), false),
+            ]
+        );
+        assert!(any.contains("value-of-SAPISID"));
+        assert!(chosen.contains("value-of-LOGIN_INFO") && !chosen.contains("value-of-SAPISID"));
+        assert!(signed_out.contains("value-of-PREF") && !has_youtube_auth_cookie(&signed_out));
+        assert!(gone.contains("no longer there"), "{gone}");
     }
 
     #[test]

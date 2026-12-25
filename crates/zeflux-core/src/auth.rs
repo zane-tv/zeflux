@@ -20,7 +20,6 @@ pub const KEYCHAIN_SERVICE: &str = "com.zeflux.auth";
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum BrowserKind {
     Chrome,
-    Arc,
     Brave,
     Safari,
     Firefox,
@@ -28,21 +27,18 @@ pub enum BrowserKind {
 }
 
 impl BrowserKind {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 5] = [
         Self::Chrome,
-        Self::Arc,
         Self::Brave,
         Self::Safari,
         Self::Firefox,
         Self::Edge,
     ];
 
-    /// Canonical lowercase browser identifier (`"chrome"`, `"arc"`, `"brave"`, `"safari"`,
-    /// `"firefox"`, `"edge"`) compatible with `extract_native_browser_cookies_netscape`.
+    /// Lowercase browser name, as `yt-dlp --cookies-from-browser` takes it.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Chrome => "chrome",
-            Self::Arc => "arc",
             Self::Brave => "brave",
             Self::Safari => "safari",
             Self::Firefox => "firefox",
@@ -50,38 +46,15 @@ impl BrowserKind {
         }
     }
 
-    /// Browser identifier compatible with `yt-dlp --cookies-from-browser <arg>`.
-    pub fn ytdlp_arg(self) -> &'static str {
-        match self {
-            Self::Chrome => "chrome",
-            Self::Arc => "chromium",
-            Self::Brave => "brave",
-            Self::Safari => "safari",
-            Self::Firefox => "firefox",
-            Self::Edge => "edge",
-        }
-    }
-
-    /// Full `yt-dlp --cookies-from-browser` specification (including macOS Arc profile path).
-    pub fn ytdlp_browser_spec(self) -> String {
-        match self {
-            Self::Arc => {
-                if let Some(data_dir) = dirs::data_dir() {
-                    let arc_dir = data_dir.join("Arc").join("User Data");
-                    if arc_dir.exists() {
-                        return format!("chromium:{}", arc_dir.to_string_lossy());
-                    }
-                }
-                "chromium".to_string()
-            }
-            _ => self.ytdlp_arg().to_string(),
-        }
+    /// Argument of `yt-dlp --cookies-from-browser`, limited to one profile folder when given.
+    pub fn ytdlp_browser_spec(self, profile: Option<&str>) -> String {
+        let browser = self.as_str();
+        profile.map_or_else(|| browser.to_string(), |id| format!("{browser}:{id}"))
     }
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Chrome => "Chrome",
-            Self::Arc => "Arc",
             Self::Brave => "Brave",
             Self::Safari => "Safari",
             Self::Firefox => "Firefox",
@@ -141,8 +114,9 @@ pub struct AuthSecrets {
     pub oauth_refresh_token: Option<String>,
     #[serde(default)]
     pub oauth_expires_at: Option<i64>,
+    /// Folder of the browser profile the cookies came from, so that a refresh reads the same one.
     #[serde(default)]
-    pub browser_source: Option<BrowserKind>,
+    pub browser_profile: Option<String>,
 }
 
 impl AuthSecrets {
@@ -183,7 +157,7 @@ impl fmt::Debug for AuthSecrets {
                 &self.oauth_refresh_token.is_some(),
             )
             .field("oauth_expires_at", &self.oauth_expires_at)
-            .field("browser_source", &self.browser_source)
+            .field("browser_profile", &self.browser_profile)
             .finish()
     }
 }
@@ -530,20 +504,17 @@ mod tests {
 
     #[test]
     fn browser_kind_mappings_cover_all_variants() {
-        assert_eq!(BrowserKind::ALL.len(), 6);
+        assert_eq!(BrowserKind::ALL.len(), 5);
         assert_eq!(BrowserKind::Chrome.as_str(), "chrome");
-        assert_eq!(BrowserKind::Arc.as_str(), "arc");
         assert_eq!(BrowserKind::Brave.as_str(), "brave");
         assert_eq!(BrowserKind::Safari.as_str(), "safari");
         assert_eq!(BrowserKind::Firefox.as_str(), "firefox");
         assert_eq!(BrowserKind::Edge.as_str(), "edge");
-        assert_eq!(BrowserKind::Chrome.ytdlp_arg(), "chrome");
-        assert_eq!(BrowserKind::Arc.ytdlp_arg(), "chromium");
-        assert_eq!(BrowserKind::Brave.ytdlp_arg(), "brave");
-        assert_eq!(BrowserKind::Safari.ytdlp_arg(), "safari");
-        assert_eq!(BrowserKind::Firefox.ytdlp_arg(), "firefox");
-        assert_eq!(BrowserKind::Edge.ytdlp_arg(), "edge");
-        assert_eq!(BrowserKind::Arc.label(), "Arc");
+        assert_eq!(BrowserKind::Edge.ytdlp_browser_spec(None), "edge");
+        assert_eq!(
+            BrowserKind::Edge.ytdlp_browser_spec(Some("Profile 1")),
+            "edge:Profile 1"
+        );
     }
 
     #[test]
@@ -555,7 +526,7 @@ mod tests {
             oauth_access_token: Some("ya29.super_secret_token".into()),
             oauth_refresh_token: Some("1//super_secret_refresh".into()),
             oauth_expires_at: Some(1_900_000_000),
-            browser_source: Some(BrowserKind::Chrome),
+            browser_profile: Some("Profile 1".into()),
         };
         let dbg = format!("{secrets:?}");
         assert!(!dbg.contains("super_secret"));
@@ -577,7 +548,7 @@ mod tests {
             oauth_access_token: None,
             oauth_refresh_token: None,
             oauth_expires_at: None,
-            browser_source: Some(BrowserKind::Arc),
+            browser_profile: None,
         };
 
         kc.save_secrets("acct-1", &secrets).unwrap();

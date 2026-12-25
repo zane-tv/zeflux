@@ -2208,6 +2208,45 @@ mod tests {
 
     /// Arc could be imported from up to v0.7.3. Its accounts must not take the others down.
     #[test]
+    fn account_from_a_dropped_browser_stays_signed_in() {
+        use crate::auth::{AuthSecrets, BrowserKind};
+
+        let store = ZefluxStore::open_in_memory().unwrap();
+        for id in ["arc", "chrome"] {
+            let account = AccountProfile {
+                id: id.into(),
+                display_name: id.into(),
+                handle: None,
+                email: None,
+                avatar_url: None,
+                channel_id: None,
+                auth_method: AuthMethod::BrowserSession(BrowserKind::Chrome),
+                is_premium: false,
+                is_active: id == "chrome",
+                keychain_key: id.into(),
+                added_at: 1,
+                last_synced_at: None,
+            };
+            store.upsert_account(&account).unwrap();
+        }
+        store
+            .write(Affects::Nothing)
+            .execute(
+                "UPDATE accounts SET auth_method = '{\"BrowserSession\":\"Arc\"}' WHERE id = 'arc'",
+                [],
+            )
+            .unwrap();
+
+        assert!(store.set_active_account("arc").unwrap());
+        assert_eq!(store.list_accounts().unwrap().len(), 2);
+        let active = store.get_active_account().unwrap().unwrap();
+        assert_eq!((active.id.as_str(), active.auth_method), ("arc", AuthMethod::CookiesFile));
+
+        let saved = r#"{"cookie_header":"SID=1","sapisid":"2","browser_source":"Arc"}"#;
+        assert!(serde_json::from_str::<AuthSecrets>(saved).unwrap().has_cookies());
+    }
+
+    #[test]
     fn accounts_multi_account_switching_and_delete() {
         use crate::auth::{AuthMethod, BrowserKind};
 

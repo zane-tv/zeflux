@@ -97,6 +97,8 @@ pub struct UiStrings {
     pub incognito_hint: &'static str,
     pub browser_session: &'static str,
     pub browser_session_hint: &'static str,
+    pub choose_browser_profile: &'static str,
+    pub browser_profile_signed_out: &'static str,
     pub windows_browser_tip: &'static str,
     pub paste_cookie_curl: &'static str,
     pub paste_cookie_curl_hint: &'static str,
@@ -552,6 +554,8 @@ pub const EN: UiStrings = UiStrings {
     browser_session_hint: "Import your active YouTube session from an installed browser into macOS Keychain.",
     #[cfg(not(target_os = "macos"))]
     browser_session_hint: "Import your active YouTube session from an installed browser into your encrypted local vault.",
+    choose_browser_profile: "Choose a profile",
+    browser_profile_signed_out: "Not signed in to YouTube",
     windows_browser_tip: "Windows tip: Firefox works while open. Chrome/Edge lock cookies while running — close them first or use Paste Cookie / cURL below.",
     paste_cookie_curl: "Paste Cookie / cURL",
     paste_cookie_curl_hint: "youtube.com → F12 → Network → Copy as cURL or Cookie header.",
@@ -991,6 +995,8 @@ pub const VI: UiStrings = UiStrings {
     browser_session_hint: "Tự động lấy tài khoản YouTube bạn đã đăng nhập trên trình duyệt và lưu an toàn trên máy.",
     #[cfg(not(target_os = "macos"))]
     browser_session_hint: "Tự động lấy tài khoản YouTube bạn đã đăng nhập trên trình duyệt và lưu an toàn trên máy.",
+    choose_browser_profile: "Chọn hồ sơ",
+    browser_profile_signed_out: "Chưa đăng nhập YouTube",
     windows_browser_tip: "Mẹo trên Windows: Firefox dùng được ngay cả khi đang mở. Với Chrome/Edge, hãy đóng hẳn trình duyệt trước hoặc dùng mục Dán dữ liệu đăng nhập bên dưới.",
     paste_cookie_curl: "Dán dữ liệu đăng nhập (Cookie / cURL)",
     paste_cookie_curl_hint: "Cách nâng cao: mở youtube.com → F12 → Network → Copy as cURL hoặc Cookie rồi bấm dán.",

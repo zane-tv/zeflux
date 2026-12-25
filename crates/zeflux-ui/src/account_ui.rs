@@ -5,7 +5,7 @@ use gpui::{
     canvas, div, img, point, prelude::*, px, rgba, BoxShadow, Context, FontWeight, MouseButton,
     ObjectFit, SharedString,
 };
-use zeflux_core::{BrowserKind, ZefluxPalette};
+use zeflux_core::{BrowserKind, BrowserProfile, ZefluxPalette};
 use zeflux_gpu::paint_glass_panel_rim;
 
 /// Quiet Avatar Pill + Gear (`⌘,`) Settings trigger anchored at the bottom of the Editorial Rail.
@@ -481,7 +481,6 @@ fn platform_browsers() -> &'static [BrowserKind] {
             BrowserKind::Chrome,
             BrowserKind::Safari,
             BrowserKind::Firefox,
-            BrowserKind::Arc,
             BrowserKind::Brave,
             BrowserKind::Edge,
         ]
@@ -493,7 +492,6 @@ fn platform_browsers() -> &'static [BrowserKind] {
             BrowserKind::Chrome,
             BrowserKind::Edge,
             BrowserKind::Brave,
-            BrowserKind::Arc,
         ]
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -505,6 +503,107 @@ fn platform_browsers() -> &'static [BrowserKind] {
             BrowserKind::Edge,
         ]
     }
+}
+
+/// Profiles of a browser that has several, to import the login from the right one.
+fn render_browser_profiles(
+    shell: &ZefluxAppShell,
+    browser: BrowserKind,
+    profiles: &[BrowserProfile],
+    palette: &ZefluxPalette,
+    cx: &mut Context<ZefluxAppShell>,
+) -> impl IntoElement {
+    let s = shell.strings();
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(6.0))
+        .child(
+            div()
+                .text_size(px(11.5))
+                .text_color(palette.text_muted)
+                .child(s.choose_browser_profile),
+        )
+        .child(
+            div()
+                .id("signin-profiles")
+                // Three and a half rows: the cut one shows that the list scrolls.
+                .max_h(px(156.0))
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .children(profiles.iter().enumerate().map(|(i, profile)| {
+                    let folder = profile.id.clone();
+                    let initial = profile.name.chars().next().unwrap_or('Z');
+                    div()
+                        .id(("signin-profile", i))
+                        .h(px(42.0))
+                        .flex_none()
+                        .px(px(10.0))
+                        .rounded(px(12.0))
+                        .bg(palette.canvas)
+                        .border_1()
+                        .border_color(palette.border_hairline)
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(10.0))
+                        .cursor_pointer()
+                        .hover(|st| st.bg(palette.plate))
+                        .on_click(cx.listener(move |shell, _, _, cx| {
+                            shell.sign_in_from_browser(browser, Some(folder.clone()), cx);
+                        }))
+                        .child(
+                            div()
+                                .w(px(24.0))
+                                .h(px(24.0))
+                                .flex_none()
+                                .rounded_full()
+                                .bg(palette.plate)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(palette.text_primary)
+                                .child(initial.to_uppercase().to_string()),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(if profile.signed_in {
+                                            palette.text_primary
+                                        } else {
+                                            palette.text_secondary
+                                        })
+                                        .child(clean_clamp(&profile.name, 32)),
+                                )
+                                .when_some(profile.email.as_deref(), |col, email| {
+                                    col.child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(palette.text_muted)
+                                            .child(clean_clamp(email, 38)),
+                                    )
+                                }),
+                        )
+                        .when(!profile.signed_in, |row| {
+                            row.child(
+                                div()
+                                    .flex_none()
+                                    .text_size(px(11.0))
+                                    .text_color(palette.text_tertiary)
+                                    .child(s.browser_profile_signed_out),
+                            )
+                        })
+                })),
+        )
 }
 
 /// Hybrid Sign-In Modal supporting 1-Click Browser Session Import, Paste Cookie / cURL,
@@ -642,12 +741,16 @@ pub fn render_sign_in_modal(
                                         .text_color(palette.text_primary)
                                         .child(s.browser_session),
                                 )
-                                .child(
-                                    div()
-                                        .text_size(px(11.5))
-                                        .text_color(palette.text_muted)
-                                        .child(s.browser_session_hint),
-                                ),
+                                // The list of profiles takes the room of the hint: with both, the
+                                // dialog would outgrow the smallest window.
+                                .when(shell.browser_profiles.is_none(), |col| {
+                                    col.child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .text_color(palette.text_muted)
+                                            .child(s.browser_session_hint),
+                                    )
+                                }),
                         )
                         .child(
                             div()
@@ -656,6 +759,7 @@ pub fn render_sign_in_modal(
                                 .flex_wrap()
                                 .gap(px(8.0))
                                 .children(platform_browsers().iter().map(|&browser| {
+                                    let picked = matches!(&shell.browser_profiles, Some((b, _)) if *b == browser);
                                     div()
                                         .id(SharedString::from(format!(
                                             "signin-browser-{}",
@@ -664,22 +768,29 @@ pub fn render_sign_in_modal(
                                         .h(px(32.0))
                                         .px(px(14.0))
                                         .rounded_full()
-                                        .bg(palette.canvas)
+                                        .bg(if picked { palette.cta_fill } else { palette.canvas })
                                         .border_1()
                                         .border_color(palette.border_strong)
                                         .text_size(px(12.0))
                                         .font_weight(FontWeight::MEDIUM)
-                                        .text_color(palette.text_primary)
+                                        .text_color(if picked {
+                                            palette.cta_text
+                                        } else {
+                                            palette.text_primary
+                                        })
                                         .flex()
                                         .items_center()
                                         .cursor_pointer()
-                                        .hover(|st| st.bg(palette.plate))
+                                        .when(!picked, |chip| chip.hover(|st| st.bg(palette.plate)))
                                         .on_click(cx.listener(move |shell, _, _, cx| {
-                                            shell.sign_in_from_browser(browser, cx);
+                                            shell.pick_browser(browser, cx);
                                         }))
                                         .child(browser.label())
                                 })),
                         )
+                        .when_some(shell.browser_profiles.as_ref(), |card, (browser, profiles)| {
+                            card.child(render_browser_profiles(shell, *browser, profiles, palette, cx))
+                        })
                         .when(cfg!(target_os = "windows"), |card| {
                             card.child(
                                 div()

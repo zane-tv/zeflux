@@ -16,9 +16,10 @@ pub use brand::{
 };
 pub use browser_cookies::{
     aes128_cbc_decrypt_pkcs7, chromium_expires_to_unix_secs,
-    extract_native_browser_cookies_netscape, pbkdf2_hmac_sha1_16,
+    extract_native_browser_cookies_netscape, list_browser_profiles, pbkdf2_hmac_sha1_16,
     read_chromium_cookies_db_with_key, read_firefox_cookies_db, strip_chromium_v24_host_hash,
-    CHROMIUM_AES_CBC_IV, CHROMIUM_MACOS_PBKDF2_ITERATIONS, CHROMIUM_MACOS_PBKDF2_SALT,
+    BrowserProfile, CHROMIUM_AES_CBC_IV, CHROMIUM_MACOS_PBKDF2_ITERATIONS,
+    CHROMIUM_MACOS_PBKDF2_SALT,
 };
 pub use model::{
     sort_download_indices, sort_history_indices, sort_media_indices_by_channel,

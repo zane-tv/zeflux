@@ -920,6 +920,8 @@ pub struct ZefluxAppShell {
     pub sign_in_modal_open: bool,
     pub sign_in_busy: bool,
     pub sign_in_error: Option<String>,
+    /// Profiles to choose from, once a browser with several of them is picked for sign-in.
+    pub browser_profiles: Option<(BrowserKind, Vec<zeflux_core::BrowserProfile>)>,
     pub device_code_session: Option<DeviceCodeSession>,
     pub device_code_status: Option<String>,
     pub inbox_items: SharedList<InboxItem>,
@@ -1281,6 +1283,7 @@ impl ZefluxAppShell {
             sign_in_modal_open: false,
             sign_in_busy: false,
             sign_in_error: None,
+            browser_profiles: None,
             device_code_session: None,
             device_code_status: None,
             inbox_items: SharedList::default(),
@@ -3006,6 +3009,7 @@ impl ZefluxAppShell {
     pub fn open_sign_in_modal(&mut self, cx: &mut Context<Self>) {
         self.sign_in_modal_open = true;
         self.sign_in_error = None;
+        self.browser_profiles = None;
         self.account_popover_open = false;
         self.active_sort_popover = None;
         self.settings_open = false;
@@ -3162,7 +3166,40 @@ impl ZefluxAppShell {
     // Wave 2: Multi-Account Sign-In, Incognito, Smart Inbox, Auto-Radio & Sync
     // -------------------------------------------------------------------------
 
-    pub fn sign_in_from_browser(&mut self, browser: BrowserKind, cx: &mut Context<Self>) {
+    /// Import the YouTube login of `browser`, asking for the profile first when it has several.
+    pub fn pick_browser(&mut self, browser: BrowserKind, cx: &mut Context<Self>) {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.services.runtime.spawn_blocking(move || {
+            let _ = tx.send(zeflux_core::list_browser_profiles(browser));
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(mut profiles) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |shell, cx| {
+                if !shell.sign_in_modal_open {
+                    return;
+                }
+                if profiles.len() > 1 {
+                    shell.browser_profiles = Some((browser, profiles));
+                    shell.sign_in_error = None;
+                    cx.notify();
+                } else {
+                    shell.browser_profiles = None;
+                    let profile = profiles.pop().map(|profile| profile.id);
+                    shell.sign_in_from_browser(browser, profile, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn sign_in_from_browser(
+        &mut self,
+        browser: BrowserKind,
+        profile: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         if self.sign_in_busy {
             return;
         }
@@ -3173,7 +3210,7 @@ impl ZefluxAppShell {
         let auth = self.services.auth.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.services.runtime.spawn(async move {
-            let res = auth.sign_in_from_browser(browser).await;
+            let res = auth.sign_in_from_browser(browser, profile).await;
             let _ = tx.send(res);
         });
 

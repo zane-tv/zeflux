@@ -1669,7 +1669,9 @@ mod tests {
         // Verify live Edge browser cookie sign-in into isolated in-memory store/keychain (no PII printed)
         // and clean error message for missing Firefox profile.
         let auth = AuthManager::in_memory().unwrap();
-        let edge_res = auth.sign_in_from_browser(zeflux_core::BrowserKind::Edge).await;
+        let edge_res = auth
+            .sign_in_from_browser(zeflux_core::BrowserKind::Edge, None)
+            .await;
         assert!(edge_res.is_ok(), "Edge sign-in failed: {:?}", edge_res.err());
         let profile = edge_res.unwrap();
         println!(
@@ -1681,7 +1683,7 @@ mod tests {
         );
 
         let ff_err = auth
-            .sign_in_from_browser(zeflux_core::BrowserKind::Firefox)
+            .sign_in_from_browser(zeflux_core::BrowserKind::Firefox, None)
             .await
             .expect_err("Firefox should report missing profile")
             .to_string();

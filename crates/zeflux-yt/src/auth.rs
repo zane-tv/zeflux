@@ -1066,11 +1066,7 @@ impl AuthManager {
         let Some(account) = self.active_account() else {
             return Ok(false);
         };
-        let browser = match account.auth_method {
-            AuthMethod::BrowserSession(b) => Some(b),
-            _ => self.active_secrets().and_then(|s| s.browser_source),
-        };
-        let Some(browser) = browser else {
+        let AuthMethod::BrowserSession(browser) = account.auth_method else {
             *self.inner.session_expired.write() = true;
             return Ok(false);
         };
@@ -1104,13 +1100,9 @@ impl AuthManager {
         let account = self
             .active_account()
             .ok_or_else(|| anyhow!("No active signed-in YouTube account"))?;
-        let browser = match account.auth_method {
-            AuthMethod::BrowserSession(b) => Some(b),
-            _ => self.active_secrets().and_then(|s| s.browser_source),
-        }
-        .ok_or_else(|| {
-            anyhow!("Active account was not imported from a browser. Please sign in again.")
-        })?;
+        let AuthMethod::BrowserSession(browser) = account.auth_method else {
+            bail!("Active account was not imported from a browser. Please sign in again.");
+        };
 
         *self.inner.last_auto_refresh.lock() = Some(Instant::now());
         match self.refresh_account_from_browser_unlocked(&account, browser).await? {
@@ -1135,7 +1127,9 @@ impl AuthManager {
         account: &AccountProfile,
         browser: BrowserKind,
     ) -> Result<Option<AccountProfile>> {
-        let raw_cookies = extract_browser_cookies_netscape(browser).await?;
+        let browser_profile = self.secrets_of(account).and_then(|s| s.browser_profile);
+        let raw_cookies =
+            extract_browser_cookies_netscape(browser, browser_profile.as_deref()).await?;
         let parsed = parse_netscape_cookies_txt(&raw_cookies)?;
         let secrets = AuthSecrets {
             cookie_header: Some(parsed.cookie_header),
@@ -1144,7 +1138,7 @@ impl AuthManager {
             oauth_access_token: None,
             oauth_refresh_token: None,
             oauth_expires_at: None,
-            browser_source: Some(browser),
+            browser_profile,
         };
         let identity = self.fetch_account_identity(&secrets).await?;
 
@@ -1210,7 +1204,10 @@ impl AuthManager {
         if self.is_incognito() {
             return None;
         }
-        let account = self.active_account()?;
+        self.secrets_of(&self.active_account()?)
+    }
+
+    fn secrets_of(&self, account: &AccountProfile) -> Option<AuthSecrets> {
         if let Some(cached) = self.inner.cached_secrets.read().get(&account.keychain_key) {
             return Some(cached.clone());
         }
@@ -1219,12 +1216,12 @@ impl AuthManager {
                 self.inner
                     .cached_secrets
                     .write()
-                    .insert(account.keychain_key, secrets.clone());
+                    .insert(account.keychain_key.clone(), secrets.clone());
                 Some(secrets)
             }
             Ok(None) => None,
             Err(err) => {
-                warn!("Failed to load Keychain secrets for active account: {err}");
+                warn!("Failed to load Keychain secrets for account: {err}");
                 None
             }
         }
@@ -1259,14 +1256,17 @@ impl AuthManager {
     /// falling back automatically to `yt-dlp --cookies-from-browser --cookies <netscape_stub>`.
     /// Verifies account identity via InnerTube `account/account_menu`, stores `AuthSecrets`
     /// exclusively in macOS Keychain, and saves `AccountProfile` to SQLite.
-    pub async fn sign_in_from_browser(&self, browser: BrowserKind) -> Result<AccountProfile> {
-        let raw_cookies = extract_browser_cookies_netscape(browser).await?;
-        self.complete_cookie_sign_in(
-            &raw_cookies,
-            AuthMethod::BrowserSession(browser),
-            Some(browser),
-        )
-        .await
+    ///
+    /// Later refreshes read the same `profile` (a [`zeflux_core::BrowserProfile::id`]). Without
+    /// one, every import takes the most recently used profile that is signed in to YouTube.
+    pub async fn sign_in_from_browser(
+        &self,
+        browser: BrowserKind,
+        profile: Option<String>,
+    ) -> Result<AccountProfile> {
+        let raw_cookies = extract_browser_cookies_netscape(browser, profile.as_deref()).await?;
+        self.complete_cookie_sign_in(&raw_cookies, AuthMethod::BrowserSession(browser), profile)
+            .await
     }
 
     /// Sign in using a user-selected Netscape `cookies.txt` file.
@@ -1291,7 +1291,7 @@ impl AuthManager {
         &self,
         raw_netscape_txt: &str,
         method: AuthMethod,
-        browser_source: Option<BrowserKind>,
+        browser_profile: Option<String>,
     ) -> Result<AccountProfile> {
         let parsed = parse_netscape_cookies_txt(raw_netscape_txt)?;
         let secrets = AuthSecrets {
@@ -1301,7 +1301,7 @@ impl AuthManager {
             oauth_access_token: None,
             oauth_refresh_token: None,
             oauth_expires_at: None,
-            browser_source,
+            browser_profile,
         };
 
         let identity = self
@@ -1455,7 +1455,7 @@ impl AuthManager {
             oauth_access_token: Some(access_token),
             oauth_refresh_token: parsed.refresh_token,
             oauth_expires_at: parsed.expires_in.map(|secs| now + secs),
-            browser_source: None,
+            browser_profile: None,
         };
 
         let identity = self
@@ -1520,8 +1520,8 @@ impl AuthManager {
     }
 }
 
-/// Split a `yt-dlp --cookies-from-browser` spec (`"edge"` or `"chromium:/path/to/Arc/User Data"`)
-/// into `(browser_name, optional_profile_path)`.
+/// Split a `yt-dlp --cookies-from-browser` spec (`"edge"` or `"edge:Profile 1"`)
+/// into `(browser_name, optional_profile)`.
 pub fn split_browser_spec(spec: &str) -> (&str, Option<&str>) {
     match spec.split_once(':') {
         Some((browser, rest)) if !rest.trim().is_empty() => (browser.trim(), Some(rest.trim())),
@@ -1924,13 +1924,13 @@ pub fn format_native_cookie_fallback_error(browser: BrowserKind, native_err: &st
     }
     let name = browser.label();
     if browser == BrowserKind::Safari {
-        return "Safari binary cookies require macOS Full Disk Access. For instant 1-click sign-in, use Chrome, Arc, Brave, Firefox, or Paste Cookie / cURL.".to_string();
+        return "Safari binary cookies require macOS Full Disk Access. For instant 1-click sign-in, use Chrome, Brave, Firefox, or Paste Cookie / cURL.".to_string();
     }
     #[cfg(target_os = "windows")]
     {
         if matches!(
             browser,
-            BrowserKind::Chrome | BrowserKind::Edge | BrowserKind::Brave | BrowserKind::Arc
+            BrowserKind::Chrome | BrowserKind::Edge | BrowserKind::Brave
         ) {
             return format!(
                 "{name} encrypts cookies with Windows App-Bound Encryption. Use 1-click Paste Cookie / cURL (DevTools -> Copy as cURL) or sign in with Firefox."
@@ -1948,11 +1948,14 @@ pub fn format_native_cookie_fallback_error(browser: BrowserKind, native_err: &st
     }
 }
 
-/// Extract YouTube/Google cookies from `browser` into Netscape format:
+/// Extract YouTube/Google cookies from `browser` (only from `profile`, if given) into Netscape format:
 /// 1. Pure-Rust native cookie reader (`zeflux_core::extract_native_browser_cookies_netscape`,
-///    ~30 ms, ZERO Python — supports Firefox across macOS/Windows/Linux and Chrome/Edge/Brave/Arc on macOS).
+///    ~30 ms, ZERO Python — supports Firefox across macOS/Windows/Linux and Chrome/Edge/Brave on macOS).
 /// 2. Secondary fallback to `yt-dlp --cookies-from-browser` ONLY if optional `yt-dlp` is installed.
-async fn extract_browser_cookies_netscape(browser: BrowserKind) -> Result<String> {
+async fn extract_browser_cookies_netscape(
+    browser: BrowserKind,
+    profile: Option<&str>,
+) -> Result<String> {
     #[cfg(not(target_os = "macos"))]
     if browser == BrowserKind::Safari {
         bail!(
@@ -1961,9 +1964,9 @@ async fn extract_browser_cookies_netscape(browser: BrowserKind) -> Result<String
     }
 
     // 1. Native Pure-Rust Cookie Reader (~30 ms, zero Python subprocess).
-    let browser_name = browser.as_str().to_string();
+    let folder = profile.map(str::to_owned);
     let native_res = tokio::task::spawn_blocking(move || {
-        zeflux_core::extract_native_browser_cookies_netscape(&browser_name)
+        zeflux_core::extract_native_browser_cookies_netscape(browser, folder.as_deref())
     })
     .await;
 
@@ -1995,7 +1998,7 @@ async fn extract_browser_cookies_netscape(browser: BrowserKind) -> Result<String
     }
 
     let ytdlp = find_ytdlp_binary();
-    let browser_spec = browser.ytdlp_browser_spec();
+    let browser_spec = browser.ytdlp_browser_spec(profile);
     let mut last_stderr = String::new();
 
     // Fast path (~0.18s, zero network I/O, exports ONLY YouTube/Google cookies):
@@ -2333,8 +2336,8 @@ mod tests {
 
         assert_eq!(split_browser_spec("edge"), ("edge", None));
         assert_eq!(
-            split_browser_spec("chromium:/Users/test/Library/Application Support/Arc/User Data"),
-            ("chromium", Some("/Users/test/Library/Application Support/Arc/User Data"))
+            split_browser_spec("edge:Profile 1"),
+            ("edge", Some("Profile 1"))
         );
     }
 
