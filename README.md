@@ -153,7 +153,7 @@
 
 ### Zeflux v0.8.1 vs. Chrome and Electron
 
-The same video and the same song on the same machine, every process counted. Electron is a bare window that opens YouTube, the least an Electron player can need.
+The same video and the same song on the same machine, every process counted, Dynamic Island off. Electron is a bare window that opens YouTube, the least an Electron player can need.
 
 | | **Zeflux** | Electron 45 | Chrome 151 |
 |---|---|---|---|

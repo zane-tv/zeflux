@@ -181,7 +181,7 @@ Measured live on Apple M1 (`macOS 26.5`, `arm64`, bare `PATH=/usr/bin:/bin`, zer
 
 ## 7. Side by Side with Chrome and Electron (`v0.8.1`)
 
-Measured on one Apple M1 (16 GB, `macOS 26.5`) in alternating rounds, muted, in a `1440×870` window on the built-in Retina display with another app in front. All three played the same YouTube video (`kJQP7kiw5Fk`, `1080p24` H.264) and the same song (`qHpE45b4INk`). Memory and CPU count every process of an app: for Zeflux its `ffmpeg` decoders, for the others their helpers. Chrome is Chrome for Testing 151 with a new profile in every round. Electron is a bare Electron 45 window that opens `youtube.com` and `music.youtube.com`, the least an Electron player can need. Each value is the median of 3 to 7 rounds.
+Measured on one Apple M1 (16 GB, `macOS 26.5`) in alternating rounds, muted, in a `1440×870` window on the built-in Retina display with another app in front. All three played the same YouTube video (`kJQP7kiw5Fk`, `1080p24` H.264) and the same song (`qHpE45b4INk`). Memory and CPU count every process of an app: for Zeflux its `ffmpeg` decoders, for the others their helpers. Zeflux ran in a test window built from the same `--release` code with the Dynamic Island off; the published app with the island on used `282 MB` and `56%` CPU for the same video in one check. Chrome is Chrome for Testing 151 with a new profile in every round. Electron is a bare Electron 45 window that opens `youtube.com` and `music.youtube.com`, the least an Electron player can need. Each value is the median of 3 to 7 rounds.
 
 | | **Zeflux `v0.8.1`** | Electron | Chrome |
 |---|---|---|---|
