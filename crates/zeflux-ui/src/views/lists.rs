@@ -1,17 +1,18 @@
 //! What the list views derive from their data and need every frame, although it only changes with
 //! the data: display order, card captions, artwork URLs and the row heights that follow from them.
 
+use crate::i18n::strings;
 use crate::shared_list::{Entry, SharedList};
-use crate::state::{format_views, ContextMenuOrigin, ZefluxAppShell};
+use crate::state::{ContextMenuOrigin, ZefluxAppShell};
 use crate::text::clean_clamp;
 use crate::views::row_window::ListAnchor;
 use gpui::{px, FontWeight, SharedString, Window};
 use std::ops::Deref;
 use std::rc::Rc;
 use zeflux_core::{
-    model::format_duration, ChannelSubscription, ChannelVideoSort, DownloadRecord, DownloadsSort,
-    FeedSort, HistoryEntry, HistorySort, LocalLibrarySort, MediaItem, PlaylistTrackSort,
-    SearchSort, SubscriptionSort,
+    model::format_duration, AppLanguage, ChannelSubscription, ChannelVideoSort, DownloadRecord,
+    DownloadsSort, FeedSort, HistoryEntry, HistorySort, LocalLibrarySort, MediaItem,
+    PlaylistTrackSort, SearchSort, SubscriptionSort,
 };
 use zeflux_yt::InboxItem;
 
@@ -174,6 +175,7 @@ impl CardFace {
 pub struct CardDeck<T, S> {
     cards: SortedList<T, S>,
     channels: SharedList<ChannelSubscription>,
+    language: AppLanguage,
     /// Indexed like the source list, not like the display order.
     faces: Vec<CardFace>,
     pub anchor: ListAnchor,
@@ -184,6 +186,7 @@ impl<T, S> Default for CardDeck<T, S> {
         Self {
             cards: SortedList::default(),
             channels: SharedList::default(),
+            language: AppLanguage::default(),
             faces: Vec::new(),
             anchor: ListAnchor::default(),
         }
@@ -195,17 +198,22 @@ impl<T: CardSource, S: Copy + PartialEq> CardDeck<T, S> {
         &mut self,
         list: &SharedList<T>,
         channels: &SharedList<ChannelSubscription>,
+        language: AppLanguage,
         sort: S,
         order_by: impl FnOnce(&[T], S) -> Vec<usize>,
         window: &Window,
     ) {
-        if !self.cards.list.is_same(list) || !self.channels.is_same(channels) {
+        if !self.cards.list.is_same(list)
+            || !self.channels.is_same(channels)
+            || self.language != language
+        {
             let mut known = std::mem::take(&mut self.faces).into_iter();
             self.faces = list
                 .iter()
-                .map(|entry| build_face(entry.media(), channels, known.next(), window))
+                .map(|entry| build_face(entry.media(), channels, language, known.next(), window))
                 .collect();
             self.channels = channels.clone();
+            self.language = language;
         }
         self.cards.sync(list, sort, order_by);
     }
@@ -244,6 +252,7 @@ impl<T: CardSource, S: Copy + PartialEq> CardDeck<T, S> {
 fn build_face(
     item: &MediaItem,
     channels: &[ChannelSubscription],
+    language: AppLanguage,
     known: Option<CardFace>,
     window: &Window,
 ) -> CardFace {
@@ -262,10 +271,9 @@ fn build_face(
     };
 
     let mut subtitle = clean_clamp(&item.channel, 28);
-    if let Some(views) = item.view_count {
+    if let Some(views) = strings(language).views(item) {
         subtitle.push_str(" · ");
-        subtitle.push_str(&format_views(views));
-        subtitle.push_str(" views");
+        subtitle.push_str(&views);
     }
     if let Some(published) = item.published_text.as_deref().filter(|text| !text.is_empty()) {
         subtitle.push_str(" · ");

@@ -1,5 +1,5 @@
 use std::ops::Deref;
-use zeflux_core::AppLanguage;
+use zeflux_core::{AppLanguage, MediaItem};
 
 /// Clean, zero-jargon UI strings supporting instant live English / Tiếng Việt switching.
 #[derive(Clone, Copy, Debug)]
@@ -458,9 +458,46 @@ pub struct UiStrings {
 
     // Listen home
     pub more_actions: &'static str,
-    pub views_unit: &'static str,
     pub listen_empty: &'static str,
     pub listen_error_hint: &'static str,
+
+    // Counts
+    pub view_unit: &'static str,
+    pub views_unit: &'static str,
+    pub watching_unit: &'static str,
+    /// What follows thousands, millions and billions.
+    pub count_units: [&'static str; 3],
+    pub decimal_mark: char,
+}
+
+impl UiStrings {
+    /// Short form of a count as YouTube writes it in this language: `890`, `1.2K`, `46M` or
+    /// `1,2 N`, `46 Tr`. Like YouTube it never rounds up.
+    pub fn count(&self, n: u64) -> String {
+        let (one, unit) = match n {
+            0..1_000 => return n.to_string(),
+            1_000..1_000_000 => (1_000, self.count_units[0]),
+            1_000_000..1_000_000_000 => (1_000_000, self.count_units[1]),
+            _ => (1_000_000_000, self.count_units[2]),
+        };
+        let (whole, tenth) = (n / one, n % one * 10 / one);
+        if whole < 10 && tenth > 0 {
+            format!("{whole}{}{tenth}{unit}", self.decimal_mark)
+        } else {
+            format!("{whole}{unit}")
+        }
+    }
+
+    /// `1.2K views`, or `1.2K watching` for a live stream, when the count is known.
+    pub fn views(&self, item: &MediaItem) -> Option<String> {
+        let n = item.view_count.filter(|&n| n > 0)?;
+        let unit = match n {
+            _ if item.is_live => self.watching_unit,
+            1 => self.view_unit,
+            _ => self.views_unit,
+        };
+        Some(format!("{} {unit}", self.count(n)))
+    }
 }
 
 pub const EN: UiStrings = UiStrings {
@@ -899,9 +936,14 @@ pub const EN: UiStrings = UiStrings {
     err_no_playable_stream: "No playable stream is available for this video.",
 
     more_actions: "More actions",
-    views_unit: "views",
     listen_empty: "No music to show right now",
     listen_error_hint: "Check your connection, then try again.",
+
+    view_unit: "view",
+    views_unit: "views",
+    watching_unit: "watching",
+    count_units: ["K", "M", "B"],
+    decimal_mark: '.',
 };
 
 pub const VI: UiStrings = UiStrings {
@@ -1340,9 +1382,14 @@ pub const VI: UiStrings = UiStrings {
     err_no_playable_stream: "Không tìm thấy luồng phát khả dụng cho video này.",
 
     more_actions: "Thao tác khác",
-    views_unit: "lượt xem",
     listen_empty: "Hiện chưa có bài nhạc nào",
     listen_error_hint: "Hãy kiểm tra kết nối mạng rồi thử lại.",
+
+    view_unit: "lượt xem",
+    views_unit: "lượt xem",
+    watching_unit: "người đang xem",
+    count_units: ["\u{a0}N", "\u{a0}Tr", "\u{a0}T"],
+    decimal_mark: ',',
 };
 
 /// The string table of one language, passed around without copying its text.
@@ -1376,5 +1423,39 @@ pub fn format_bytes(bytes: u64) -> String {
         format!("{:.2} MB", bytes as f64 / (1024.0 * 1024.0))
     } else {
         format!("{:.2} GB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn counts_are_written_as_youtube_writes_them() {
+        for (n, en, vi) in [
+            (890, "890", "890"),
+            (1_234, "1.2K", "1,2\u{a0}N"),
+            (5_000, "5K", "5\u{a0}N"),
+            (443_871, "443K", "443\u{a0}N"),
+            (999_999, "999K", "999\u{a0}N"),
+            (2_101_105, "2.1M", "2,1\u{a0}Tr"),
+            (315_660_956, "315M", "315\u{a0}Tr"),
+            (9_219_030_998, "9.2B", "9,2\u{a0}T"),
+        ] {
+            assert_eq!((EN.count(n).as_str(), VI.count(n).as_str()), (en, vi));
+        }
+    }
+
+    #[test]
+    fn views_name_live_audiences_and_hide_unknown_counts() {
+        let mut item = MediaItem::from_youtube("abc12345678", "Title", "Channel");
+        assert_eq!(EN.views(&item), None);
+        item.view_count = Some(1);
+        assert_eq!(EN.views(&item).as_deref(), Some("1 view"));
+        item.view_count = Some(5_335);
+        assert_eq!(VI.views(&item).as_deref(), Some("5,3\u{a0}N lượt xem"));
+        item.is_live = true;
+        assert_eq!(EN.views(&item).as_deref(), Some("5.3K watching"));
+        assert_eq!(VI.views(&item).as_deref(), Some("5,3\u{a0}N người đang xem"));
     }
 }

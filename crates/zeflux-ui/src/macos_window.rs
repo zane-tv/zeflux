@@ -197,6 +197,28 @@ mod mac {
         }
     }
 
+    /// Replace the method `selector` of `cls` and keep the previous implementation in `original`.
+    ///
+    /// # Safety
+    /// `replacement` must have the signature of the method.
+    unsafe fn replace_method(
+        cls: &AnyClass,
+        selector: Sel,
+        original: &AtomicPtr<c_void>,
+        replacement: Imp,
+    ) {
+        unsafe {
+            let method = ffi::class_getInstanceMethod(cls, selector);
+            if method.is_null() {
+                return;
+            }
+            if let Some(previous) = ffi::method_getImplementation(method) {
+                original.store(previous as *mut c_void, Ordering::Release);
+                let _ = ffi::method_setImplementation(method, replacement);
+            }
+        }
+    }
+
     fn patch_become_key_on_class(
         class_name: &CStr,
         orig_slot: &AtomicPtr<c_void>,
@@ -205,19 +227,70 @@ mod mac {
         let Some(cls) = AnyClass::get(class_name) else {
             return;
         };
-        let selector = sel!(windowDidBecomeKey:);
         // SAFETY: Called once on the macOS main thread after GPUI has registered `GPUIWindow`/`GPUIPanel`.
         unsafe {
-            let method = ffi::class_getInstanceMethod(cls, selector);
-            if method.is_null() {
-                return;
-            }
-            if let Some(prev_imp) = ffi::method_getImplementation(method) {
-                orig_slot.store(prev_imp as *mut c_void, Ordering::Release);
-                let new_imp: Imp = std::mem::transmute::<WindowDidBecomeKeyFn, Imp>(replacement);
-                let _ = ffi::method_setImplementation(method, new_imp);
-            }
+            let replacement = std::mem::transmute::<WindowDidBecomeKeyFn, Imp>(replacement);
+            replace_method(cls, sel!(windowDidBecomeKey:), orig_slot, replacement);
         }
+    }
+
+    #[link(name = "Metal", kind = "framework")]
+    extern "C" {
+        fn MTLCreateSystemDefaultDevice() -> *mut AnyObject;
+    }
+
+    type NewTextureFn =
+        unsafe extern "C" fn(*mut AnyObject, Sel, *mut AnyObject) -> *mut AnyObject;
+
+    static MULTISAMPLE_MEMORY_ONCE: Once = Once::new();
+    static ORIG_NEW_TEXTURE: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+
+    unsafe extern "C" fn new_texture_without_multisample_memory(
+        this: *mut AnyObject,
+        cmd: Sel,
+        descriptor: *mut AnyObject,
+    ) -> *mut AnyObject {
+        const TYPE_2D_MULTISAMPLE: usize = 4;
+        const STORAGE_PRIVATE: usize = 2;
+        const STORAGE_MEMORYLESS: usize = 3;
+        // SAFETY: Forwards Metal's own arguments to the implementation this one replaced.
+        unsafe {
+            let kind: usize = msg_send![descriptor, textureType];
+            let storage: usize = msg_send![descriptor, storageMode];
+            if kind == TYPE_2D_MULTISAMPLE && storage == STORAGE_PRIVATE {
+                let _: () = msg_send![descriptor, setStorageMode: STORAGE_MEMORYLESS];
+            }
+            let original = ORIG_NEW_TEXTURE.load(Ordering::Acquire);
+            let original = std::mem::transmute::<*mut c_void, NewTextureFn>(original);
+            original(this, cmd, descriptor)
+        }
+    }
+
+    /// Keep the anti-aliasing copy of every window out of memory. Call before the first one opens.
+    ///
+    /// `gpui 0.2.2` allocates four samples per pixel of the window for its paths, `79 MB` for
+    /// `1440x900` points on a Retina display. It clears and resolves them within one render pass,
+    /// so an Apple GPU can hold them in its tile memory, as later versions of GPUI let it do. The
+    /// shaders of Zeflux itself are not multisampled.
+    pub fn save_multisample_memory() {
+        const FAMILY_APPLE_1: isize = 1001;
+        MULTISAMPLE_MEMORY_ONCE.call_once(|| {
+            // SAFETY: The device is retained for the block, and the replacement has the signature
+            // of `newTextureWithDescriptor:`.
+            unsafe {
+                let Some(device) = Retained::from_raw(MTLCreateSystemDefaultDevice()) else {
+                    return;
+                };
+                let on_apple_gpu: bool = msg_send![&*device, supportsFamily: FAMILY_APPLE_1];
+                if on_apple_gpu {
+                    let replacement = std::mem::transmute::<NewTextureFn, Imp>(
+                        new_texture_without_multisample_memory,
+                    );
+                    let selector = sel!(newTextureWithDescriptor:);
+                    replace_method(device.class(), selector, &ORIG_NEW_TEXTURE, replacement);
+                }
+            }
+        });
     }
 
     /// Idempotently install the `windowDidBecomeKey:` deadlock guard on GPUI's macOS window classes.
@@ -698,9 +771,12 @@ pub use mac::{
     clipboard_change_count, configure_dynamic_island_window, configure_floating_pip_window,
     configure_frameless_macos_window, detect_display_notch_geometry, hide_main_window,
     list_connected_displays, perform_window_drag, position_dynamic_island_window,
-    read_system_clipboard, sample_island_pointer, set_window_ignores_mouse_events,
-    show_main_window, trigger_haptic_alignment,
+    read_system_clipboard, sample_island_pointer, save_multisample_memory,
+    set_window_ignores_mouse_events, show_main_window, trigger_haptic_alignment,
 };
+
+#[cfg(not(target_os = "macos"))]
+pub fn save_multisample_memory() {}
 
 #[cfg(not(target_os = "macos"))]
 pub fn list_connected_displays() -> Vec<ConnectedDisplayInfo> {

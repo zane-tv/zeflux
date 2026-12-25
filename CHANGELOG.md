@@ -6,6 +6,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.8.1] — 2026-12-25
+
+### Fixed
+- **Views, Likes & Subscribers:** With the app in Vietnamese, counts were read wrong or not at all: `1,4 N lượt xem` showed as `14 views`, `6,4 Tr` as `64`, and Listen showed none. They are right again and written in the language of the app, on every page and in the Info tab. Live streams now say how many people are watching.
+- **Up Next:** Suggestions carried the view count in place of the date, in English too.
+- **Artists on Listen:** Vietnamese search results named `Bài hát` as the artist, and names containing `play`, such as Coldplay, were lost.
+- **`Orb` & `Aurora`:** Drawn in the true proportions of the window. The `Orb` was up to `14%` too tall.
+
+### Performance
+- **Memory:** Zeflux takes `70–80 MB` less with the window at its default size on a MacBook display: `201 MB` instead of `271 MB` on Watch and `224 MB` instead of `301 MB` during a 1080p video, as Activity Monitor counts it. The anti-aliasing copy of the window stays on the graphics chip instead of in memory.
+
 ## [0.8.0] — 2026-12-25
 
 ### Added — Two New Vector Visualizers
@@ -24,7 +35,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **Listen (`Nghe nhạc`):** Redesigned around real cover art with a spotlight for the first pick, a shelf of large covers and an open track list with actions on hover.
 
 ### Performance
-- **Browsing & Scrolling:** Drawing a frame takes `12×–19×` less time on Watch, Channel and the Inspector queue, and `8×` less on Listen. Scrolling a Watch page of 300 videos went from `23` frames per second to the full `60` of a MacBook display, and that page now uses about `90 MB` of memory instead of `290 MB`.
+- **Browsing & Scrolling:** Drawing a frame takes `12×–19×` less time on Watch, Channel and the Inspector queue, and `8×` less on Listen. Scrolling a Watch page of 300 videos went from `23` frames per second to the full `60` of a MacBook display.
 - **Listening While You Browse:** Music playing on the Watch page needs about `85×` less CPU power, and over `100×` less with the Picture-in-Picture window open. The Dynamic Island no longer redraws while it is idle.
 - **Audio Engine:** The equalizer with limiter runs `14×` faster, the ambient soundscapes `11×` and the spectrum analysis `4×`, with no audible change.
 - **Feeds & Library:** YouTube feeds, search, channels and playlists are read `10×–12×` faster once they arrive, and Library screens load `6×` faster.

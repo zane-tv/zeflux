@@ -4,7 +4,7 @@ use crate::image_cache::ArtKind;
 use crate::loading::{render_liquid_arc_spinner, render_listen_skeleton};
 use crate::motion::ease_out_cubic;
 use crate::state::{
-    format_views, ContextMenuOrigin, FeedState, ScrollTarget, SortMenuTarget, ZefluxAppShell,
+    ContextMenuOrigin, FeedState, ScrollTarget, SortMenuTarget, ZefluxAppShell,
 };
 use crate::text::{clean_clamp, sanitize_ui_text};
 use crate::tooltip::zeflux_tooltip;
@@ -1849,11 +1849,7 @@ fn render_tile_hover(
 fn meta_line(item: &MediaItem, s: &UiStrings) -> Option<String> {
     let duration = (item.duration_sec.is_finite() && item.duration_sec > 0.0)
         .then(|| format_duration(item.duration_sec));
-    let views = item
-        .view_count
-        .filter(|views| *views > 0)
-        .map(|views| format!("{} {}", format_views(views), s.views_unit));
-    match (duration, views) {
+    match (duration, s.views(item)) {
         (Some(duration), Some(views)) => Some(format!("{duration} · {views}")),
         (duration, views) => duration.or(views),
     }

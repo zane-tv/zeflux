@@ -28,7 +28,7 @@ pub use actions::{register_keybindings, SEARCH_KEY_CONTEXT, SHELL_KEY_CONTEXT};
 pub use dynamic_island::{DynamicIslandWindow, IslandCommand};
 pub use macos_window::{
     configure_dynamic_island_window, configure_floating_pip_window,
-    configure_frameless_macos_window, show_main_window,
+    configure_frameless_macos_window, save_multisample_memory, show_main_window,
 };
 pub use state::{ActiveRoute, InspectorTab, LibraryTab, SettingsTab, ZefluxAppShell, ZefluxServices};
 

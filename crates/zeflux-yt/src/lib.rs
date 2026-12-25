@@ -41,8 +41,8 @@ pub use auth::{
 };
 pub use details::{
     build_thumbnail_hd_candidates, is_valid_image_bytes, merge_player_details_json,
-    parse_comments_page_json, parse_compact_count_u32, parse_create_comment_response_json,
-    parse_player_tags_json, parse_video_details_json, VideoDetailsClient,
+    parse_comments_page_json, parse_create_comment_response_json, parse_player_tags_json,
+    parse_video_details_json, VideoDetailsClient,
 };
 pub use download::{
     build_native_ffmpeg_mux_args, build_ytdlp_download_args, extract_clen_from_url,
@@ -62,7 +62,7 @@ pub use innertube::{
     extract_playlist_id, extract_stream_url_expiry, has_playlist_error_alert,
     is_letterboxed_4_3_thumbnail, is_resolved_media_fresh, is_response_logged_in,
     is_stream_url_fresh, is_valid_video_id, parse_duration_text, parse_innertube_player_json,
-    parse_view_count, parse_visitor_data_json, parse_watch_next_up_next_json,
+    parse_visitor_data_json, parse_watch_next_up_next_json,
     parse_youtube_playlist_page_json, parse_youtube_url, search_sort_params,
     select_best_16_9_thumbnail, should_follow_lazy_continuation,
     stream_url_needs_reachability_probe, upgrade_thumbnail_url, watch_filter_search_spec,
@@ -87,7 +87,9 @@ pub use sync::{
     parse_music_radio_up_next_json, parse_radio_next_json, parse_remote_playlists_json,
     AccountSyncClient, InboxItem, RemotePlaylist,
 };
-pub use text::{decode_html_entities, sanitize_display_text, sanitize_multiline_text};
+pub use text::{
+    decode_html_entities, parse_count, sanitize_display_text, sanitize_multiline_text,
+};
 pub use updater::{
     expected_ytdlp_release_asset_name, expected_ytdlp_release_asset_name_for,
     is_trusted_github_url, sanitize_update_filename, select_update_candidate_from_json,
@@ -334,10 +336,12 @@ impl ZefluxYt {
         self.invalidate_stream_cache();
     }
 
-    /// Update the InnerTube `hl` language hint across Watch, Listen, and Sync clients.
+    /// Update the InnerTube `hl` language hint across Watch, Listen, Sync and Info clients.
     pub fn set_locale_hl(&self, hl: &str) {
         self.innertube.set_locale_hl(hl);
         self.sync.set_locale_hl(hl);
+        self.details.set_locale_hl(hl);
+        self.details_cache.write().clear();
         self.innertube.invalidate_home_filter_chips();
     }
 

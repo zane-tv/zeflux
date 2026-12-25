@@ -111,6 +111,49 @@ fn find_any<const N: usize>(text: &str, words: [&str; N], fold: impl Fn(u8) -> u
     })
 }
 
+/// The count a YouTube label starts with, and the words behind it. Reads English
+/// (`"1,234,567 views"`, `"6.4M"`) and Vietnamese (`"1.234.567 lượt xem"`, `"6,4 Tr lượt xem"`).
+pub(crate) fn leading_count(label: &str) -> Option<(u64, &str)> {
+    let bytes = label.as_bytes();
+    let (mut digits, mut end) = (0u64, 0);
+    let mut behind_mark = None;
+    while let Some(&byte) = bytes.get(end) {
+        if byte.is_ascii_digit() {
+            digits = digits.checked_mul(10)?.checked_add(u64::from(byte - b'0'))?;
+            behind_mark = behind_mark.map(|count| count + 1);
+        } else if end > 0
+            && matches!(byte, b'.' | b',')
+            && bytes.get(end + 1).is_some_and(u8::is_ascii_digit)
+        {
+            behind_mark = Some(0);
+        } else {
+            break;
+        }
+        end += 1;
+    }
+    if end == 0 {
+        return None;
+    }
+
+    let rest = label[end..].trim_start();
+    let word = rest.find(|ch: char| !ch.is_alphabetic()).unwrap_or(rest.len());
+    let unit = match &rest[..word] {
+        "K" | "N" => 1_000,
+        "M" | "Tr" => 1_000_000,
+        "B" | "T" => 1_000_000_000,
+        // Without a unit every mark groups thousands: `1,234` and `1.234` are the same count.
+        _ => return Some((digits, rest)),
+    };
+    let decimals = 10u64.checked_pow(behind_mark.unwrap_or(0))?;
+    Some((digits.checked_mul(unit)? / decimals, rest[word..].trim_start()))
+}
+
+/// The first count in a YouTube label, such as `"3 replies"` or `"32,6 Tr người đăng ký"`.
+pub fn parse_count(label: &str) -> Option<u64> {
+    let start = label.find(|ch: char| ch.is_ascii_digit())?;
+    leading_count(&label[start..]).map(|(count, _)| count)
+}
+
 pub(crate) fn ends_with_ignore_case(text: &str, suffix: &str) -> bool {
     let (text, suffix) = (text.as_bytes(), suffix.as_bytes());
     text.len() >= suffix.len() && text[text.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
@@ -453,6 +496,37 @@ fn combine_pair(base: char, mark: char) -> Option<char> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn counts_read_the_same_in_english_and_vietnamese() {
+        for (label, count) in [
+            ("1,234,567 views", 1_234_567),
+            ("315.660.956 lượt xem", 315_660_956),
+            ("9.219.030.998 lượt xem", 9_219_030_998),
+            ("1.234 lượt xem", 1_234),
+            ("6.4M views", 6_400_000),
+            ("2,1\u{a0}Tr lượt xem", 2_100_000),
+            ("495K plays", 495_000),
+            ("611\u{a0}N lượt xem", 611_000),
+            ("2.6B plays", 2_600_000_000),
+            ("2,6\u{a0}T lượt phát", 2_600_000_000),
+            ("5.335 người đang xem", 5_335),
+            ("5,3\u{a0}N người đang xem", 5_300),
+            ("4.56M subscribers", 4_560_000),
+            ("32,6\u{a0}Tr người đăng ký", 32_600_000),
+            ("157K", 157_000),
+            ("64\u{a0}Tr", 64_000_000),
+            ("View 3 replies", 3),
+            ("1 lượt xem", 1),
+        ] {
+            assert_eq!(parse_count(label), Some(count), "{label}");
+        }
+        for label in ["", "No views", "Coldplay", "Không có lượt xem nào", "99999999999999999999"] {
+            assert_eq!(parse_count(label), None, "{label}");
+        }
+        assert_eq!(leading_count("9d ago"), Some((9, "d ago")));
+        assert_eq!(leading_count("Music Hunter"), None);
+    }
 
     #[test]
     fn decodes_html_entities_and_double_encoding() {

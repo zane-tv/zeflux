@@ -4,7 +4,7 @@ use crate::http::{is_valid_channel_id, read_bounded_doc, shared_http_client, MAX
 use crate::json::{Json, JsonDoc, Keys, Walk};
 use crate::text::{
     clean_display_text, contains_any, contains_any_ignore_case, ends_with_ignore_case,
-    sanitize_display_text,
+    leading_count, parse_count, sanitize_display_text,
 };
 use crate::ytdlp::{prune_caption_tracks, CaptionTrack, ResolvedMedia, YtDlpResolver};
 use anyhow::{anyhow, Context, Result};
@@ -3820,7 +3820,7 @@ fn extract_video_renderer<'a, J: Json<'a>>(v: J) -> Option<MediaItem> {
         || watching_live
         || (length_text.is_none() && has_live_badge(v));
 
-    let view_count = view_text.as_deref().and_then(parse_view_count);
+    let view_count = view_text.as_deref().and_then(parse_count);
 
     let published_text = v.get("publishedTimeText").and_then(extract_text);
 
@@ -3902,7 +3902,7 @@ fn extract_lockup_view_model<'a, J: Json<'a>>(lvm: J) -> Option<MediaItem> {
                 if is_clean_watching_text(&clean) {
                     is_live = true;
                     if view_count.is_none() {
-                        view_count = parse_view_count(text);
+                        view_count = parse_count(text);
                     }
                     continue;
                 }
@@ -3911,10 +3911,21 @@ fn extract_lockup_view_model<'a, J: Json<'a>>(lvm: J) -> Option<MediaItem> {
                 } else {
                     Cow::Owned(text.to_lowercase())
                 };
-                if view_count.is_none() && contains_any_ignore_case(&lower, ["view", "lượt xem"])
-                {
-                    view_count = parse_view_count(text);
-                    continue;
+                if view_count.is_none() {
+                    let count = leading_count(text);
+                    // Up Next writes a bare `157K` under the channel.
+                    let is_views = match count {
+                        Some((_, "")) => !channel.is_empty(),
+                        Some(_) => contains_any_ignore_case(&lower, ["view", "lượt xem"]),
+                        None => contains_any_ignore_case(
+                            &lower,
+                            ["no views", "không có lượt xem", "chưa có lượt xem"],
+                        ),
+                    };
+                    if is_views {
+                        view_count = count.map(|(count, _)| count);
+                        continue;
+                    }
                 }
                 if published_text.is_none()
                     && contains_any_ignore_case(&lower, ["ago", "streamed", "premiered", "trước"])
@@ -4864,6 +4875,7 @@ fn parse_music_subtitle_runs<'a>(
         }
         if [
             "song", "video", "single", "album", "ep", "episode", "podcast", "explicit",
+            "bài hát", "Đĩa đơn", "Đĩa nhạc", "Đĩa mở rộng", "tập", "tập podcast",
         ]
         .iter()
         .any(|kind| seg.eq_ignore_ascii_case(kind))
@@ -4876,11 +4888,11 @@ fn parse_music_subtitle_runs<'a>(
             }
             continue;
         }
-        if contains_any_ignore_case(seg, ["view", "play"]) {
-            if view_count.is_none() {
-                *view_count = parse_view_count(seg);
+        if let Some((count, words)) = leading_count(seg) {
+            if contains_any_ignore_case(words, ["view", "play", "lượt"]) {
+                view_count.get_or_insert(count);
+                continue;
             }
-            continue;
         }
         if channel.is_empty() {
             *channel = seg.to_string();
@@ -5139,32 +5151,6 @@ pub fn parse_duration_text(text: &str) -> Option<f64> {
             }
         }
         _ => None,
-    }
-}
-
-/// Parse view/play counts such as `"1,234,567 views"`, `"6.4M views"`, `"495K plays"`.
-pub fn parse_view_count(text: &str) -> Option<u64> {
-    let mut token = Cow::Borrowed(text.split_whitespace().next()?);
-    if token.contains(',') {
-        token = Cow::Owned(token.replace(',', ""));
-    }
-    if token.is_empty() {
-        return None;
-    }
-
-    let last = token.chars().last()?;
-    let (num_str, mult) = match last.to_ascii_uppercase() {
-        'K' => (&token[..token.len() - 1], 1_000.0_f64),
-        'M' => (&token[..token.len() - 1], 1_000_000.0_f64),
-        'B' => (&token[..token.len() - 1], 1_000_000_000.0_f64),
-        _ => (&*token, 1.0_f64),
-    };
-
-    let value: f64 = num_str.parse().ok()?;
-    if value.is_finite() && value >= 0.0 {
-        Some((value * mult).round() as u64)
-    } else {
-        None
     }
 }
 
@@ -5993,14 +5979,58 @@ mod tests {
     }
 
     #[test]
-    fn parses_durations_and_views() {
+    fn parses_durations() {
         assert_eq!(parse_duration_text("3:45"), Some(225.0));
         assert_eq!(parse_duration_text("1:02:15"), Some(3735.0));
         assert_eq!(parse_duration_text("invalid"), None);
+    }
 
-        assert_eq!(parse_view_count("6.4M views"), Some(6_400_000));
-        assert_eq!(parse_view_count("495K plays"), Some(495_000));
-        assert_eq!(parse_view_count("1,234,567 views"), Some(1_234_567));
+    #[test]
+    fn up_next_rows_keep_bare_counts_dates_and_channels() {
+        // Metadata rows exactly as YouTube sent them in December 2026.
+        for (channel, parts, views, published) in [
+            ("Music Hunter", ["157K", "9d ago"], Some(157_000), "9d ago"),
+            ("The Sound Spot", ["64\u{a0}Tr", "3 năm trước"], Some(64_000_000), "3 năm trước"),
+            ("停雲", ["3,3\u{a0}N", "1 ngày trước"], Some(3_300), "1 ngày trước"),
+            ("Sơn Tùng M-TP Official", ["471\u{a0}Tr lượt xem", "9 năm trước"], Some(471_000_000), "9 năm trước"),
+            ("The Interview", ["2.1M views", "2 years ago"], Some(2_100_000), "2 years ago"),
+            ("1975", ["No views", "1 hour ago"], None, "1 hour ago"),
+        ] {
+            let sample = json!({ "lockupViewModel": {
+                "contentId": "abc12345678",
+                "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
+                "metadata": { "lockupMetadataViewModel": {
+                    "title": { "content": "Upload" },
+                    "metadata": { "contentMetadataViewModel": { "metadataRows": [
+                        { "metadataParts": [{ "text": { "content": channel } }] },
+                        { "metadataParts": [
+                            { "text": { "content": parts[0] } },
+                            { "text": { "content": parts[1] } }
+                        ] }
+                    ] } }
+                } }
+            } });
+            let item = parse_web_response_json(&sample).remove(0);
+            assert_eq!(item.channel, channel);
+            assert_eq!(item.view_count, views, "{channel}");
+            assert_eq!(item.published_text.as_deref(), Some(published), "{channel}");
+        }
+    }
+
+    #[test]
+    fn music_rows_tell_artists_from_play_counts() {
+        for (subtitle, artist, views) in [
+            ("Bài hát • Sơn Tùng M-TP • 200\u{a0}Tr lượt phát", "Sơn Tùng M-TP", Some(200_000_000)),
+            ("Mariah Carey • 2,6\u{a0}T lượt phát", "Mariah Carey", Some(2_600_000_000)),
+            ("Video • Khai JR7 • 665\u{a0}N lượt xem", "Khai JR7", Some(665_000)),
+            ("Song • Coldplay • 3:45", "Coldplay", None),
+            ("Song • 2 Chainz • 12M plays", "2 Chainz", Some(12_000_000)),
+        ] {
+            let (mut channel, mut duration, mut count) = (String::new(), 0.0, None);
+            let runs = json!({ "runs": [{ "text": subtitle }] });
+            parse_music_subtitle_runs(&runs, &mut channel, &mut duration, &mut count);
+            assert_eq!((channel.as_str(), count), (artist, views));
+        }
     }
 
     #[test]

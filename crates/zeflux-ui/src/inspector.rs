@@ -4,7 +4,7 @@ use crate::loading::{
     render_comments_skeleton, render_liquid_arc_spinner, render_track_list_skeleton,
 };
 use crate::state::{
-    format_queue_subtitle, format_views, ContextMenuOrigin, InspectorTab, ZefluxAppShell,
+    format_queue_subtitle, ContextMenuOrigin, InspectorTab, ZefluxAppShell,
 };
 use crate::text::{clean_clamp, DEFAULT_LINE_HEIGHT};
 use crate::tooltip::zeflux_tooltip;
@@ -426,8 +426,8 @@ fn render_info_tab(
         .filter(|t| !t.trim().is_empty())
     {
         stat_parts.push(v.clone());
-    } else if let Some(v) = item.view_count {
-        stat_parts.push(format!("{} views", format_views(v)));
+    } else {
+        stat_parts.extend(s.views(&item));
     }
     if let Some(ref pub_d) = details
         .as_ref()
@@ -1709,7 +1709,7 @@ fn render_comment_card(
     let reply_toggle_label = if expanded {
         s.hide_replies.to_string()
     } else if comment.reply_count > 0 {
-        format!("{} {}", comment.reply_count, s.view_replies)
+        format!("{} {}", s.count(comment.reply_count.into()), s.view_replies)
     } else {
         s.view_replies.to_string()
     };

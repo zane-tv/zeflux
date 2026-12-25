@@ -20,8 +20,8 @@ use zeflux_core::{
 use zeflux_gpu::{ShaderBenchResult, ShaderEngine};
 use zeflux_media::{benchmark_dsp_and_fft, DspFftBenchmark};
 use zeflux_ui::{
-    configure_frameless_macos_window, register_keybindings, IslandCommand, ZefluxAppShell,
-    ZefluxServices,
+    configure_frameless_macos_window, register_keybindings, save_multisample_memory, IslandCommand,
+    ZefluxAppShell, ZefluxServices,
 };
 
 #[derive(Serialize)]
@@ -317,6 +317,7 @@ fn main() -> anyhow::Result<()> {
     let services_for_reopen = Arc::clone(&services);
     let services_for_drop = Arc::clone(&services);
 
+    save_multisample_memory();
     let app = Application::new();
     // Clicking the macOS Dock icon while Zeflux is hidden to the Dynamic Island restores the main window cleanly.
     app.on_reopen(move |_cx| {

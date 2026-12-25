@@ -1,3 +1,4 @@
+use crate::app_bar::APP_BAR_H;
 use crate::chrome_pane::{ChromePanes, LiveAnchor, LiveSlots};
 use crate::dynamic_island::{
     DynamicIslandWindow, IslandCommand, IslandHudIcon, IslandLiveActivity, QueuedLiveActivity,
@@ -3044,6 +3045,12 @@ impl ZefluxAppShell {
     pub fn set_language(&mut self, lang: AppLanguage, cx: &mut Context<Self>) {
         self.settings.language = lang;
         self.services.yt.set_locale_hl(lang.code());
+        // The Info tab shows counts and dates as YouTube wrote them in the previous language.
+        self.video_details_cache.clear();
+        self.video_details_order.clear();
+        if self.inspector_open && self.inspector_tab == InspectorTab::Info {
+            self.ensure_video_info_loaded(cx);
+        }
         self.save_app_settings(cx);
     }
 
@@ -4373,10 +4380,12 @@ impl ZefluxAppShell {
         let lists = &mut self.lists;
         let sorts = &self.library_sorts;
         let channels = &self.subscriptions;
+        let language = self.settings.language;
         match &self.route {
             ActiveRoute::Watch if self.watch_filter == 4 => lists.inbox.sync(
                 &self.inbox_items,
                 channels,
+                language,
                 self.watch_sort,
                 |entries, sort| {
                     if sort == FeedSort::Default {
@@ -4394,13 +4403,15 @@ impl ZefluxAppShell {
                 };
                 if let Some(FeedState::Loaded(items)) = feed {
                     let sort = self.watch_sort;
-                    lists.watch.sync(items, channels, sort, sort_media_indices_by_feed, window);
+                    let order = sort_media_indices_by_feed;
+                    lists.watch.sync(items, channels, language, sort, order, window);
                 }
             }
             ActiveRoute::Channel(_) => {
                 if let FeedState::Loaded(items) = &self.channel_feed {
                     let sort = self.channel_sort;
-                    lists.channel.sync(items, channels, sort, sort_media_indices_by_channel, window);
+                    let order = sort_media_indices_by_channel;
+                    lists.channel.sync(items, channels, language, sort, order, window);
                 }
             }
             ActiveRoute::Library => match self.library_tab {
@@ -10387,13 +10398,14 @@ impl ZefluxAppShell {
             return;
         }
 
+        // The frame fills the whole stage, so any other proportions would stretch it. The engine
+        // bounds its size.
         let vp = window.viewport_size();
         let stage_w = (f32::from(vp.width)
             - self.rail_width_spring.value
-            - self.inspector_width_spring.value
-            - 64.0)
-            .clamp(320.0, 1280.0) as u32;
-        let stage_h = (f32::from(vp.height) - 200.0).clamp(220.0, 760.0) as u32;
+            - self.inspector_width_spring.value)
+            .max(320.0) as u32;
+        let stage_h = (f32::from(vp.height) - APP_BAR_H).max(220.0) as u32;
 
         let dt = self
             .last_shader_render
@@ -10624,19 +10636,6 @@ impl EntityInputHandler for ZefluxAppShell {
     ) -> Option<usize> {
         let text = self.active_input_text()?;
         Some(utf8_offset_to_utf16(text, text.len()))
-    }
-}
-
-/// Format large view counts concisely (`1.2M`, `42K`, `890`).
-pub fn format_views(views: u64) -> String {
-    if views >= 1_000_000_000 {
-        format!("{:.1}B", views as f64 / 1_000_000_000.0)
-    } else if views >= 1_000_000 {
-        format!("{:.1}M", views as f64 / 1_000_000.0)
-    } else if views >= 1_000 {
-        format!("{:.1}K", views as f64 / 1_000.0)
-    } else {
-        views.to_string()
     }
 }
 

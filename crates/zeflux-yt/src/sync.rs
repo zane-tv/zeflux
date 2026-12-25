@@ -8,7 +8,7 @@ use crate::innertube::{
     UpNextPage,
 };
 use crate::json::{Json, JsonDoc, Keys, Walk};
-use crate::text::{contains_any_ignore_case, sanitize_display_text};
+use crate::text::{contains_any_ignore_case, parse_count, sanitize_display_text};
 use anyhow::{anyhow, Context, Result};
 use chrono::Utc;
 use parking_lot::RwLock as SyncRwLock;
@@ -416,10 +416,9 @@ fn extract_lockup_playlist_item_count<'a, J: Json<'a>>(val: J) -> Option<usize> 
         |[badge]| {
             badge?
                 .get("text")?
-                .as_str()?
-                .split_whitespace()
-                .next()
-                .and_then(|tok| tok.replace(',', "").parse::<usize>().ok())
+                .as_str()
+                .and_then(parse_count)
+                .map(|count| count as usize)
         },
     )
 }

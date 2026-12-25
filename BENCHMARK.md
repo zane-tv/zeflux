@@ -48,7 +48,7 @@ CPU power is the energy macOS charges to the process per second (`ri_energy_nj`)
 |---|---|---|
 | **Interface thread waiting for the GPU**, `Orb` on a `100 Hz` display | `50%` of the time | **`< 1%`** |
 | **Idle Dynamic Island** | `21` redraws/s | **`0`** redraws/s |
-| **Memory with 300 videos on Watch** (RSS) | `292 MB` | **`91 MB`** |
+| **Resident memory with 300 videos on Watch** (RSS, which leaves out graphics; section D has the full memory) | `292 MB` | **`91 MB`** |
 | **First frame after launch** | `105 ms` | `105 ms` |
 
 ### C. Audio, Feeds & Store
@@ -63,6 +63,19 @@ CPU power is the energy macOS charges to the process per second (`ri_energy_nj`)
 | **Library screen reads** | `589 µs` | **`98 µs`** | **`6×`** |
 
 SQLite writes, the first read after launch, the `Orb` and `Aurora` shaders and the time to the first frame did not get faster: they wait for the disk, the GPU or the system.
+
+### D. Memory as Activity Monitor Counts It
+
+Physical footprint, graphics included, with live YouTube pages in a `1440×900` window on the built-in Retina display; mean of 2 runs that alternated between the versions.
+
+| State | `v0.7.3` | `v0.8.0` | **`v0.8.1`** |
+|---|---|---|---|
+| **Watch page** | `304 MB` | `271 MB` | **`201 MB`** |
+| **1080p video on the Stage** | `340 MB` | `301 MB` | **`224 MB`** |
+| **The same with its `ffmpeg` decoders** | `392 MB` | `361 MB` | **`278 MB`** |
+| **Music while browsing Watch** | `357 MB` | `291 MB` | **`214 MB`** |
+
+Of the `201 MB`, `60 MB` are the three frames macOS keeps for a Retina window of this size and about `40 MB` the artwork on the graphics chip. `v0.8.1` no longer keeps the four samples per pixel that GPUI uses to smooth paths (`79 MB`) in memory.
 
 ---
 

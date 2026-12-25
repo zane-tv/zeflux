@@ -13,6 +13,9 @@ use zeflux_core::{
 };
 use zeflux_gpu::{paint_brand_mark, paint_glass_panel_rim, paint_mini_bars};
 
+/// Height of the bar above every page.
+pub const APP_BAR_H: f32 = 52.0;
+
 /// Render the 52px Custom Frameless Desktop App Bar (`WindowDecorations::Client`): the glass rim,
 /// brand beam and live bars follow the sound every frame, everything else is a recorded pane.
 pub fn render_app_bar(
@@ -61,7 +64,7 @@ pub fn render_app_bar(
 
     div()
         .id("zeflux-appbar")
-        .h(px(52.0))
+        .h(px(APP_BAR_H))
         .w_full()
         .min_w_0()
         .flex_none()

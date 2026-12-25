@@ -2,13 +2,15 @@ use crate::auth::{AuthManager, YOUTUBE_ORIGIN};
 use crate::http::{read_bounded_bytes, read_bounded_doc, MAX_RESPONSE_BYTES};
 use crate::innertube::is_valid_video_id;
 use crate::json::{Json, Keys};
-use crate::text::{sanitize_display_text, sanitize_multiline_text};
+use crate::text::{parse_count, sanitize_display_text, sanitize_multiline_text};
 use anyhow::{anyhow, bail, Context, Result};
+use parking_lot::RwLock as SyncRwLock;
 use reqwest::Client;
 use serde_json::{json, Value};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use tracing::debug;
 use uuid::Uuid;
 use zeflux_core::{AccountProfile, PagedComments, VideoComment, VideoDetails};
@@ -27,19 +29,31 @@ const MIN_HD_THUMBNAIL_BYTES: usize = 5_000;
 #[derive(Clone)]
 pub struct VideoDetailsClient {
     http: Client,
+    locale_hl: Arc<SyncRwLock<String>>,
 }
 
 impl VideoDetailsClient {
     pub fn new(http: Client) -> Self {
-        Self { http }
+        Self {
+            http,
+            locale_hl: Arc::new(SyncRwLock::new("en".to_string())),
+        }
     }
 
-    fn web_context() -> Value {
+    /// Language in which YouTube writes counts, dates and comment times.
+    pub fn set_locale_hl(&self, hl: &str) {
+        let clean = hl.trim();
+        if !clean.is_empty() {
+            *self.locale_hl.write() = clean.to_string();
+        }
+    }
+
+    fn web_context(&self) -> Value {
         json!({
             "client": {
                 "clientName": "WEB",
                 "clientVersion": "2.20251201.00.00",
-                "hl": "en",
+                "hl": self.locale_hl.read().as_str(),
                 "gl": "US"
             }
         })
@@ -64,11 +78,11 @@ impl VideoDetailsClient {
         let referer = format!("https://www.youtube.com/watch?v={vid}");
 
         let next_body = json!({
-            "context": Self::web_context(),
+            "context": self.web_context(),
             "videoId": vid
         });
         let player_body = json!({
-            "context": Self::web_context(),
+            "context": self.web_context(),
             "videoId": vid
         });
 
@@ -115,7 +129,10 @@ impl VideoDetailsClient {
         let mut details = video_details(vid, next_res?.root());
 
         match player_res {
-            Ok(player) => merge_player_details(&mut details, player.root()),
+            Ok(player) => {
+                let hl = self.locale_hl.read().clone();
+                merge_player_details(&mut details, player.root(), &hl);
+            }
             Err(err) => debug!("InnerTube /player tags lookup skipped for {vid}: {err}"),
         }
 
@@ -139,7 +156,7 @@ impl VideoDetailsClient {
             .unwrap_or_default();
 
         let body = json!({
-            "context": Self::web_context(),
+            "context": self.web_context(),
             "continuation": token
         });
 
@@ -206,7 +223,7 @@ impl VideoDetailsClient {
         }
 
         let body = json!({
-            "context": Self::web_context(),
+            "context": self.web_context(),
             "createCommentParams": params,
             "commentText": trimmed_text
         });
@@ -510,11 +527,11 @@ fn player_tags<'a, J: Json<'a>>(player_json: J) -> Vec<String> {
 }
 
 /// Merge tags and backfill any missing fields in `VideoDetails` from `/youtubei/v1/player` JSON.
-pub fn merge_player_details_json(details: &mut VideoDetails, player_json: &Value) {
-    merge_player_details(details, player_json);
+pub fn merge_player_details_json(details: &mut VideoDetails, player_json: &Value, hl: &str) {
+    merge_player_details(details, player_json, hl);
 }
 
-fn merge_player_details<'a, J: Json<'a>>(details: &mut VideoDetails, player_json: J) {
+fn merge_player_details<'a, J: Json<'a>>(details: &mut VideoDetails, player_json: J, hl: &str) {
     let tags = player_tags(player_json);
     if !tags.is_empty() {
         details.tags = tags;
@@ -550,7 +567,10 @@ fn merge_player_details<'a, J: Json<'a>>(details: &mut VideoDetails, player_json
                 .and_then(J::as_str)
                 .and_then(|s| s.parse::<u64>().ok())
             {
-                details.view_count_text = Some(format!("{} views", format_with_commas(vc)));
+                details.view_count_text = Some(match hl {
+                    "vi" => format!("{} lượt xem", group_thousands(vc, '.')),
+                    _ => format!("{} views", group_thousands(vc, ',')),
+                });
             }
         }
     }
@@ -743,49 +763,10 @@ fn create_comment_response<'a, J: Json<'a>>(
     })
 }
 
-/// Parse compact numeric strings such as `"763"`, `"1,234"`, `"1.2K"`, `"2.5M"`, or `"3 replies"`
-/// into a `u32`.
-pub fn parse_compact_count_u32(raw: &str) -> u32 {
-    let cleaned = sanitize_display_text(raw).to_ascii_uppercase();
-    if cleaned.is_empty() {
-        return 0;
-    }
-
-    // Find the first token starting with a digit (handles "3 replies", "1.2K replies", "763").
-    let token = cleaned
-        .split_whitespace()
-        .find(|tok| tok.chars().next().is_some_and(|c| c.is_ascii_digit()))
-        .unwrap_or(&cleaned);
-
-    let token = token.replace(',', "");
-    if let Some(num) = token.strip_suffix('K') {
-        return num
-            .parse::<f64>()
-            .ok()
-            .map(|v| (v * 1_000.0).round() as u32)
-            .unwrap_or(0);
-    }
-    if let Some(num) = token.strip_suffix('M') {
-        return num
-            .parse::<f64>()
-            .ok()
-            .map(|v| (v * 1_000_000.0).round() as u32)
-            .unwrap_or(0);
-    }
-    if let Some(num) = token.strip_suffix('B') {
-        return num
-            .parse::<f64>()
-            .ok()
-            .map(|v| (v * 1_000_000_000.0).min(u32::MAX as f64).round() as u32)
-            .unwrap_or(0);
-    }
-
-    token
-        .chars()
-        .take_while(|c| c.is_ascii_digit())
-        .collect::<String>()
-        .parse::<u32>()
-        .unwrap_or(0)
+/// Replies announced by a label such as `"173"`, `"1.2K"` or `"3 phản hồi"`.
+fn parse_reply_count(label: &str) -> u32 {
+    let count = parse_count(label).unwrap_or(0);
+    u32::try_from(count).unwrap_or(u32::MAX)
 }
 
 // ---------------------------------------------------------------------------
@@ -901,7 +882,7 @@ fn parse_comment_thread<'a, J: Json<'a>>(
                 .pointer("/viewReplies/buttonRenderer/text")
                 .and_then(|v| extract_single_line_text(Some(v)))
             {
-                let parsed = parse_compact_count_u32(&label);
+                let parsed = parse_reply_count(&label);
                 if parsed > 0 {
                     comment.reply_count = parsed;
                 }
@@ -1028,7 +1009,7 @@ fn parse_comment_entity_payload<'a, J: Json<'a>>(
     let reply_count = payload
         .pointer("/toolbar/replyCount")
         .map(|v| match v.as_str() {
-            Some(s) => parse_compact_count_u32(s),
+            Some(s) => parse_reply_count(s),
             None => v.as_u64().unwrap_or(0) as u32,
         })
         .unwrap_or(0);
@@ -1087,7 +1068,7 @@ fn parse_legacy_comment_renderer<'a, J: Json<'a>>(r: J) -> Option<VideoComment> 
     let reply_count = r
         .get("replyCount")
         .map(|v| match v.as_str() {
-            Some(s) => parse_compact_count_u32(s),
+            Some(s) => parse_reply_count(s),
             None => v.as_u64().unwrap_or(0) as u32,
         })
         .unwrap_or(0);
@@ -1398,13 +1379,13 @@ fn extract_largest_thumbnail_url<'a, J: Json<'a>>(node: Option<J>) -> Option<Str
     normalize_url(best)
 }
 
-fn format_with_commas(n: u64) -> String {
+fn group_thousands(n: u64, mark: char) -> String {
     let digits = n.to_string();
     let len = digits.len();
     let mut out = String::with_capacity(len + len / 3);
     for (idx, ch) in digits.chars().enumerate() {
         if idx > 0 && (len - idx).is_multiple_of(3) {
-            out.push(',');
+            out.push(mark);
         }
         out.push(ch);
     }
@@ -1546,7 +1527,7 @@ mod tests {
         });
 
         let mut details = parse_video_details_json("dQw4w9WgXcQ", &next_json);
-        merge_player_details_json(&mut details, &player_json);
+        merge_player_details_json(&mut details, &player_json, "en");
 
         assert_eq!(details.video_id, "dQw4w9WgXcQ");
         assert_eq!(details.title, "Rick Astley - Never Gonna Give You Up & Live");
@@ -1995,14 +1976,17 @@ mod tests {
     }
 
     #[test]
-    fn compact_counts_thumbnail_candidates_and_image_magic_helpers() {
-        assert_eq!(parse_compact_count_u32("763"), 763);
-        assert_eq!(parse_compact_count_u32("1,234"), 1234);
-        assert_eq!(parse_compact_count_u32("1.2K"), 1200);
-        assert_eq!(parse_compact_count_u32("2.5M"), 2_500_000);
-        assert_eq!(parse_compact_count_u32("3 replies"), 3);
-        assert_eq!(parse_compact_count_u32(""), 0);
+    fn missing_view_counts_are_backfilled_in_the_language_of_the_app() {
+        let player = json!({ "videoDetails": { "viewCount": "9219030998" } });
+        for (hl, text) in [("en", "9,219,030,998 views"), ("vi", "9.219.030.998 lượt xem")] {
+            let mut details = VideoDetails::default();
+            merge_player_details_json(&mut details, &player, hl);
+            assert_eq!(details.view_count_text.as_deref(), Some(text));
+        }
+    }
 
+    #[test]
+    fn thumbnail_candidates_and_image_magic_helpers() {
         let urls = build_thumbnail_hd_candidates(
             "dQw4w9WgXcQ",
             Some("https://i.ytimg.com/vi/dQw4w9WgXcQ/hq720.jpg"),

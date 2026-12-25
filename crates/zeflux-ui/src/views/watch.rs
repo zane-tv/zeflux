@@ -3,7 +3,7 @@ use crate::loading::{render_card_grid_skeleton, render_liquid_arc_spinner};
 use crate::motion::{ease_out_cubic, stagger_progress};
 use crate::shared_list::Entry;
 use crate::state::{
-    format_views, ContextMenuOrigin, FeedState, ScrollTarget, SortMenuTarget, ZefluxAppShell,
+    ContextMenuOrigin, FeedState, ScrollTarget, SortMenuTarget, ZefluxAppShell,
 };
 use crate::text::clean_clamp;
 use crate::tooltip::zeflux_tooltip;
@@ -919,9 +919,7 @@ fn render_cinema_hero(
     if item.duration_sec > 0.0 {
         meta_parts.push(format_duration(item.duration_sec));
     }
-    if let Some(v) = item.view_count {
-        meta_parts.push(format!("{} views", format_views(v)));
-    }
+    meta_parts.extend(s.views(&item));
     if let Some(ref pub_txt) = item.published_text {
         if !pub_txt.is_empty() {
             meta_parts.push(pub_txt.clone());
