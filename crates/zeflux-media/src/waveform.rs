@@ -44,6 +44,110 @@ fn push_bounded_block_peak(block_peaks: &mut Vec<f32>, block_samples: &mut usize
     block_peaks.push(peak);
 }
 
+/// Frames downmixed at a time while scanning PCM.
+const MONO_CHUNK_FRAMES: usize = 1_024;
+
+/// Average interleaved frames (at most [`MONO_CHUNK_FRAMES`]) to mono. Mono input is passed through.
+fn downmix<'a>(
+    interleaved: &'a [f32],
+    channels: usize,
+    mono: &'a mut [f32; MONO_CHUNK_FRAMES],
+) -> &'a [f32] {
+    match channels {
+        1 => return interleaved,
+        2 => {
+            for (out, [l, r]) in mono.iter_mut().zip(interleaved.as_chunks::<2>().0) {
+                *out = (l + r) / 2.0;
+            }
+        }
+        _ => {
+            for (out, frame) in mono.iter_mut().zip(interleaved.chunks_exact(channels)) {
+                *out = frame.iter().sum::<f32>() / channels as f32;
+            }
+        }
+    }
+    &mono[..interleaved.len() / channels]
+}
+
+/// Largest absolute sample, ignoring `NaN`.
+///
+/// Non-negative floats order like their bit patterns, and an integer maximum is free to vectorize
+/// where a float one is not. `NaN` sorts above every number, so its presence is always noticed.
+fn peak_abs(samples: &[f32]) -> f32 {
+    let top = samples
+        .iter()
+        .fold(0u32, |top, sample| top.max(sample.abs().to_bits()));
+    let peak = f32::from_bits(top);
+    if peak.is_nan() {
+        samples
+            .iter()
+            .fold(0.0, |peak, sample| peak.max(sample.abs()))
+    } else {
+        peak
+    }
+}
+
+/// Sum of squared samples, accumulated in explicit lanes because float sums keep their written order.
+fn sum_of_squares(samples: &[f32]) -> f64 {
+    // Out of line so the lanes are stored once, which lets the loop hold them in vector registers
+    #[inline(never)]
+    fn total(lanes: &[f64; 8]) -> f64 {
+        lanes.iter().sum()
+    }
+    let (chunks, rest) = samples.as_chunks::<8>();
+    let mut lanes = [0.0f64; 8];
+    for chunk in chunks {
+        for i in 0..8 {
+            lanes[i] += chunk[i] as f64 * chunk[i] as f64;
+        }
+    }
+    total(&lanes) + rest.iter().map(|&x| x as f64 * x as f64).sum::<f64>()
+}
+
+/// Folds a mono PCM stream into one peak per block, bounded by [`MAX_WAVEFORM_BLOCKS`].
+struct BlockPeaks {
+    peaks: Vec<f32>,
+    block_samples: usize,
+    cur_peak: f32,
+    cur_count: usize,
+}
+
+impl BlockPeaks {
+    fn new(block_samples: usize) -> Self {
+        Self {
+            peaks: Vec::with_capacity(4_096),
+            block_samples,
+            cur_peak: 0.0,
+            cur_count: 0,
+        }
+    }
+
+    fn push(&mut self, mut mono: &[f32]) {
+        while !mono.is_empty() {
+            let (run, rest) = mono.split_at(mono.len().min(self.block_samples - self.cur_count));
+            self.cur_peak = self.cur_peak.max(peak_abs(run));
+            self.cur_count += run.len();
+            if self.cur_count >= self.block_samples {
+                self.flush();
+            }
+            mono = rest;
+        }
+    }
+
+    fn flush(&mut self) {
+        push_bounded_block_peak(&mut self.peaks, &mut self.block_samples, self.cur_peak);
+        self.cur_peak = 0.0;
+        self.cur_count = 0;
+    }
+
+    fn finish(mut self) -> Vec<f32> {
+        if self.cur_count > 0 {
+            self.flush();
+        }
+        self.peaks
+    }
+}
+
 /// Configure a background subprocess `Command` for cross-platform safety:
 /// on Windows, applies `CREATE_NO_WINDOW` (`0x0800_0000`) so spawning `ffmpeg`/`ffprobe`
 /// never flashes a black console window over the native GUI.
@@ -178,6 +282,7 @@ pub fn compute_waveform_peaks_from_samples(
 
     let mut raw = vec![0.0f32; num_bars];
     let mut global_max = 0.0f32;
+    let mut mono_buf = [0.0f32; MONO_CHUNK_FRAMES];
 
     for (bar_idx, out) in raw.iter_mut().enumerate() {
         let start_frame = (bar_idx * total_frames) / num_bars;
@@ -186,24 +291,13 @@ pub fn compute_waveform_peaks_from_samples(
 
         let mut peak = 0.0f32;
         let mut sum_sq = 0.0f64;
-        let mut count = 0usize;
-
-        for frame in start_frame..end_frame {
-            let base = frame * ch;
-            let mut mono = 0.0f32;
-            for c in 0..ch {
-                mono += samples[base + c];
-            }
-            mono /= ch as f32;
-            let abs_m = mono.abs();
-            if abs_m > peak {
-                peak = abs_m;
-            }
-            sum_sq += (mono as f64) * (mono as f64);
-            count += 1;
+        for frames in samples[start_frame * ch..end_frame * ch].chunks(MONO_CHUNK_FRAMES * ch) {
+            let mono = downmix(frames, ch, &mut mono_buf);
+            peak = peak.max(peak_abs(mono));
+            sum_sq += sum_of_squares(mono);
         }
 
-        let rms = (sum_sq / count.max(1) as f64).sqrt() as f32;
+        let rms = (sum_sq / (end_frame - start_frame) as f64).sqrt() as f32;
         let val = 0.70 * peak + 0.30 * rms;
         if val > global_max {
             global_max = val;
@@ -311,14 +405,10 @@ pub fn compute_waveform_ffmpeg(
     let mut reaper = ChildReaper::new(child);
 
     // Downsample on the fly into blocks and coalesce in-place above MAX_WAVEFORM_BLOCKS (strictly <= 256 KB RAM!)
-    let mut block_peaks: Vec<f32> = Vec::with_capacity(4_096);
+    let mut blocks = BlockPeaks::new(64); // 8ms blocks at 8kHz (doubles automatically for multi-hour inputs)
     let mut byte_buf = [0u8; 8192];
-    let mut leftover = [0u8; 4];
-    let mut leftover_len = 0usize;
-
-    let mut cur_peak = 0.0f32;
-    let mut cur_count = 0usize;
-    let mut block_samples: usize = 64; // 8ms blocks at 8kHz (doubles automatically for multi-hour inputs)
+    let mut samples = [0.0f32; 8192 / 4];
+    let mut carried = 0usize; // bytes of a split sample kept at the front of `byte_buf`
 
     loop {
         if let Some(flag) = cancel {
@@ -327,66 +417,25 @@ pub fn compute_waveform_ffmpeg(
                 return Ok(Vec::new());
             }
         }
-        let n = stdout.read(&mut byte_buf)?;
+        let n = stdout.read(&mut byte_buf[carried..])?;
         if n == 0 {
             break;
         }
 
-        let mut offset = 0usize;
-        if leftover_len > 0 {
-            let need = 4 - leftover_len;
-            if n < need {
-                leftover[leftover_len..leftover_len + n].copy_from_slice(&byte_buf[..n]);
-                leftover_len += n;
-                continue;
-            }
-            leftover[leftover_len..4].copy_from_slice(&byte_buf[..need]);
-            let s = f32::from_le_bytes(leftover).abs();
-            if s.is_finite() && s > cur_peak {
-                cur_peak = s;
-            }
-            cur_count += 1;
-            if cur_count >= block_samples {
-                push_bounded_block_peak(&mut block_peaks, &mut block_samples, cur_peak);
-                cur_peak = 0.0;
-                cur_count = 0;
-            }
-            leftover_len = 0;
-            offset = need;
+        let filled = carried + n;
+        let (words, split) = byte_buf[..filled].as_chunks::<4>();
+        for (sample, bytes) in samples.iter_mut().zip(words) {
+            let s = f32::from_le_bytes(*bytes);
+            *sample = if s.is_finite() { s } else { 0.0 };
         }
-
-        while offset + 4 <= n {
-            let bytes = [
-                byte_buf[offset],
-                byte_buf[offset + 1],
-                byte_buf[offset + 2],
-                byte_buf[offset + 3],
-            ];
-            offset += 4;
-            let s = f32::from_le_bytes(bytes).abs();
-            if s.is_finite() && s > cur_peak {
-                cur_peak = s;
-            }
-            cur_count += 1;
-            if cur_count >= block_samples {
-                push_bounded_block_peak(&mut block_peaks, &mut block_samples, cur_peak);
-                cur_peak = 0.0;
-                cur_count = 0;
-            }
-        }
-
-        if offset < n {
-            leftover_len = n - offset;
-            leftover[..leftover_len].copy_from_slice(&byte_buf[offset..n]);
-        }
-    }
-
-    if cur_count > 0 {
-        push_bounded_block_peak(&mut block_peaks, &mut block_samples, cur_peak);
+        blocks.push(&samples[..words.len()]);
+        carried = split.len();
+        byte_buf.copy_within(filled - carried..filled, 0);
     }
 
     drop(stdout);
     reaper.wait_clean();
+    let block_peaks = blocks.finish();
     Ok(compute_waveform_peaks_from_samples(&block_peaks, 1, num_bars))
 }
 
@@ -424,11 +473,9 @@ fn compute_waveform_symphonia(
         .context("symphonia decoder init failed")?;
 
     // Downsample into blocks on the fly and coalesce above MAX_WAVEFORM_BLOCKS (strictly <= 256 KB RAM!)
-    let mut block_peaks: Vec<f32> = Vec::with_capacity(4_096);
+    let mut blocks = BlockPeaks::new(512);
     let mut sample_buf: Option<SampleBuffer<f32>> = None;
-    let mut cur_peak = 0.0f32;
-    let mut cur_count = 0usize;
-    let mut block_frames: usize = 512;
+    let mut mono_buf = [0.0f32; MONO_CHUNK_FRAMES];
 
     loop {
         if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
@@ -467,31 +514,12 @@ fn compute_waveform_symphonia(
             *buf = SampleBuffer::new(decoded.capacity() as u64, spec);
         }
         buf.copy_interleaved_ref(decoded);
-        let samples = buf.samples();
-
-        for frame_idx in 0..frames {
-            let base = frame_idx * channels;
-            let mut mono = 0.0f32;
-            for c in 0..channels {
-                mono += samples[base + c];
-            }
-            mono = (mono / channels as f32).abs();
-            if mono > cur_peak {
-                cur_peak = mono;
-            }
-            cur_count += 1;
-            if cur_count >= block_frames {
-                push_bounded_block_peak(&mut block_peaks, &mut block_frames, cur_peak);
-                cur_peak = 0.0;
-                cur_count = 0;
-            }
+        for chunk in buf.samples().chunks(MONO_CHUNK_FRAMES * channels) {
+            blocks.push(downmix(chunk, channels, &mut mono_buf));
         }
     }
 
-    if cur_count > 0 {
-        push_bounded_block_peak(&mut block_peaks, &mut block_frames, cur_peak);
-    }
-
+    let block_peaks = blocks.finish();
     if block_peaks.is_empty() {
         anyhow::bail!("no audio samples decoded via symphonia");
     }
@@ -592,6 +620,23 @@ mod tests {
             late > early * 2.0,
             "ascending ramp WAV should produce higher peaks at end ({late:.3}) than start ({early:.3})"
         );
+    }
+
+    #[test]
+    fn block_peaks_do_not_depend_on_packet_boundaries() {
+        let mono: Vec<f32> = (0..5_000).map(|n| (n as f32 * 0.37).sin()).collect();
+        let expected: Vec<f32> = mono
+            .chunks(64)
+            .map(|block| block.iter().fold(0.0f32, |peak, s| peak.max(s.abs())))
+            .collect();
+        for packet in [1, 63, 1_152] {
+            let mut blocks = BlockPeaks::new(64);
+            for part in mono.chunks(packet) {
+                blocks.push(part);
+            }
+            assert_eq!(blocks.finish(), expected, "packets of {packet}");
+        }
+        assert_eq!(peak_abs(&[0.2, f32::NAN, -0.6]), 0.6);
     }
 
     #[test]

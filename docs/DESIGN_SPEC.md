@@ -3,7 +3,8 @@
 > **Tài liệu kỹ thuật gốc:** Kế thừa tuyệt đối hệ thống Dual-Atmosphere trong [`DESIGN.md`](../DESIGN.md) và đồng bộ hợp đồng kiến trúc GPUI/Rust với [`ARCHITECTURE.md`](./ARCHITECTURE.md).  
 > **Đối tượng sử dụng:** Kỹ sư GPUI/Rust, Kỹ sư GPU Shader (WGSL/Metal), Product Designer, và QA Visual Verifier.  
 > **Nền tảng mục tiêu:** Native Desktop macOS-first (GPUI 120Hz ProMotion, Apple Silicon/Metal), thiết kế sẵn biên chuẩn cho Windows/Linux.  
-> **Phiên bản:** `1.0 — Locked Product & Visual Systems Spec`
+> **Phiên bản:** `1.0 — Locked Product & Visual Systems Spec`  
+> **Lưu ý:** Đây là đặc tả ban đầu. Các cảnh `Silk` và `Contour` mô tả bên dưới không còn trong app; danh sách hiện hành (`Orb`, `Ridge`, `Aurora`, `Pulse`, `Lyrics`, `Grille`) nằm trong [`DESIGN.md`](../DESIGN.md).
 
 ---
 

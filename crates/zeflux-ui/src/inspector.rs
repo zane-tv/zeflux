@@ -1,3 +1,4 @@
+use crate::chrome_pane::recorded;
 use crate::icons::{render_icon, IconKind};
 use crate::loading::{
     render_comments_skeleton, render_liquid_arc_spinner, render_track_list_skeleton,
@@ -5,19 +6,21 @@ use crate::loading::{
 use crate::state::{
     format_queue_subtitle, format_views, ContextMenuOrigin, InspectorTab, ZefluxAppShell,
 };
-use crate::text::clean_clamp;
+use crate::text::{clean_clamp, DEFAULT_LINE_HEIGHT};
 use crate::tooltip::zeflux_tooltip;
+use crate::views::row_window::ListViewport;
 use gpui::{
-    canvas, div, img, point, prelude::*, px, quad, rgb, rgba, size, BorderStyle, Bounds, BoxShadow,
-    Context, Corners, Edges, ElementInputHandler, FontWeight, Hsla, MouseButton, MouseDownEvent,
-    MouseMoveEvent, ObjectFit, Pixels, Render, RenderImage, Rgba, SharedString, Window,
+    canvas, div, img, point, prelude::*, px, quad, rgb, rgba, size, AnyElement, App, BorderStyle,
+    Bounds, BoxShadow, Context, Corners, Edges, ElementInputHandler, FontWeight, Hsla, MouseButton,
+    MouseDownEvent, MouseMoveEvent, ObjectFit, Pixels, Render, RenderImage, Rgba, SharedString,
+    StyleRefinement, Window,
 };
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
 use zeflux_core::{
     lerp_palette, model::format_duration, parse_rich_text, theme::lerp_hsla_via_rgba, CommentSort,
-    EqPreset, PlaybackMode, RepeatMode, RichTextSegment, VideoComment, ZefluxPalette,
+    EqPreset, MediaItem, PlaybackMode, RepeatMode, RichTextSegment, VideoComment, ZefluxPalette,
     EQ_BAND_LABELS,
 };
 use zeflux_gpu::{
@@ -88,23 +91,18 @@ impl Render for QueueDragGhost {
     }
 }
 
-/// Render the Toggleable 340px Right Inspector with 6-Tab Expandable Vector Bar
-/// (`Info · Queue · Lyrics · Chapters · EQ · Ambient`, #199).
-pub fn render_inspector(
-    shell: &ZefluxAppShell,
-    palette: &ZefluxPalette,
-    cx: &mut Context<ZefluxAppShell>,
-) -> impl IntoElement {
-    let s = shell.strings();
-    let pal = *palette;
-    let active_tab = shell.inspector_tab;
+/// Render the Toggleable 340px Right Inspector: the glass rim and the loudness readout follow the
+/// sound every frame, everything else is a recorded pane.
+pub fn render_inspector(shell: &ZefluxAppShell, palette: &ZefluxPalette) -> impl IntoElement {
     let anim_w = shell.inspector_width_spring.value.clamp(0.0, 340.0);
     let opacity = (anim_w / 340.0).clamp(0.0, 1.0);
-    let tab_spring = shell.inspector_tab_spring.value.clamp(0.0, 5.0);
     let glass_t = shell.glass_t;
     let lighting_aura = shell.active_lighting_aura_rgb();
     let beat_pulse = shell.metrics.beat_pulse;
-    let thumb_fill = palette.cta_fill;
+    let loudness = (shell.inspector_tab == InspectorTab::Info && shell.current_item.is_some())
+        .then(|| live_loudness_text(shell))
+        .flatten()
+        .map(|text| (shell.live.loudness.clone(), text, palette.text_primary));
 
     // Translucent smoked glass Right Inspector (`alpha 0.52`) in Dark Glass so Cinematic
     // Lighting & macOS vibrancy unify the entire window edge-to-edge (#181).
@@ -134,8 +132,6 @@ pub fn render_inspector(
         .bg(inspector_bg)
         .border_l_1()
         .border_color(palette.border_hairline)
-        .flex()
-        .flex_col()
         .when(glass_t > 0.01, |insp| {
             insp.child(
                 div().absolute().inset_0().child(
@@ -156,6 +152,40 @@ pub fn render_inspector(
                 ),
             )
         })
+        .child(recorded(&shell.chrome.inspector, StyleRefinement::default().size_full()))
+        .when_some(loudness, |insp, (slot, text, color)| {
+            insp.child(
+                canvas(
+                    |_, _, _| {},
+                    move |_, _, window, cx| {
+                        slot.paint(window, |bounds, window| {
+                            paint_telemetry_value(bounds, text, color, window, cx);
+                        });
+                    },
+                )
+                .absolute()
+                .size_full(),
+            )
+        })
+}
+
+/// Tab bar and body: `Info · Queue · Lyrics · Chapters · EQ · Ambient` (#199).
+pub fn render_inspector_content(
+    shell: &ZefluxAppShell,
+    palette: &ZefluxPalette,
+    cx: &mut Context<ZefluxAppShell>,
+) -> AnyElement {
+    let s = shell.strings();
+    let pal = *palette;
+    let active_tab = shell.inspector_tab;
+    let tab_spring = shell.inspector_tab_spring.value.clamp(0.0, 5.0);
+    let thumb_fill = palette.cta_fill;
+
+    div()
+        .size_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
         // Top 6-Tab Expandable Vector Icon Bar with 120Hz Liquid Spring Sliding Pill (#199)
         .child(
             div()
@@ -264,6 +294,9 @@ pub fn render_inspector(
                 .id("inspector-body-scroll")
                 .track_scroll(&shell.inspector_scroll)
                 .flex_1()
+                // Without a definite width taffy lays the body out at two widths and keeps stale
+                // sizes for whatever fills a fixed-size box, such as the EQ faders.
+                .w_full()
                 .min_w_0()
                 .overflow_y_scroll()
                 .on_scroll_wheel(cx.listener(|shell, _, _, cx| {
@@ -308,6 +341,18 @@ pub fn render_inspector(
                         }),
                 ),
         )
+        .into_any_element()
+}
+
+/// Momentary level of the output, or `None` while a fixed loudness target is in force.
+fn live_loudness_text(shell: &ZefluxAppShell) -> Option<SharedString> {
+    if shell.snapshot.dsp.lufs_normalize {
+        None
+    } else if shell.metrics.rms > 0.0005 {
+        Some(format!("{:.1} dBFS", 20.0 * shell.metrics.rms.log10()).into())
+    } else {
+        Some(SharedString::new_static("Direct"))
+    }
 }
 
 /// Inspector `Info` Tab (#199): 4 editorial blocks (HD Thumbnail & Channel Header,
@@ -506,14 +551,11 @@ fn render_info_tab(
 
     let dev_sr_khz = shell.services.media.sample_rate() as f32 / 1000.0;
     let output_telemetry = format!("{dev_sr_khz:.1} kHz · 1:1");
-    let loudness_telemetry = if shell.snapshot.dsp.lufs_normalize {
-        format!("{:.1} LUFS", shell.snapshot.dsp.target_lufs)
-    } else if shell.metrics.rms > 0.0005 {
-        let dbfs = 20.0 * shell.metrics.rms.log10();
-        format!("{dbfs:.1} dBFS")
-    } else {
-        "Direct".to_string()
-    };
+    let loudness_telemetry = shell
+        .snapshot
+        .dsp
+        .lufs_normalize
+        .then(|| format!("{:.1} LUFS", shell.snapshot.dsp.target_lufs));
 
     let cur_pos_sec = shell.snapshot.position_sec.max(0.0);
     let cur_pos_label = format!("{} {}", s.copy_at, format_duration(cur_pos_sec));
@@ -931,8 +973,8 @@ fn render_info_tab(
                                 .flex()
                                 .flex_row()
                                 .gap(px(6.0))
-                                .child(render_telemetry_cell(s.video, &video_telemetry, palette))
-                                .child(render_telemetry_cell(s.audio, &audio_telemetry, palette)),
+                                .child(render_telemetry_cell(s.video, video_telemetry, palette))
+                                .child(render_telemetry_cell(s.audio, audio_telemetry, palette)),
                         )
                         .child(
                             div()
@@ -942,12 +984,21 @@ fn render_info_tab(
                                 .gap(px(6.0))
                                 .child(render_telemetry_cell(
                                     s.output_rate,
-                                    &output_telemetry,
+                                    output_telemetry,
                                     palette,
                                 ))
                                 .child(render_telemetry_cell(
                                     s.loudness_label,
-                                    &loudness_telemetry,
+                                    match loudness_telemetry {
+                                        Some(target) => target.into_any_element(),
+                                        None => shell
+                                            .live
+                                            .loudness
+                                            .placeholder()
+                                            .w_full()
+                                            .h(px(TELEMETRY_SIZE * DEFAULT_LINE_HEIGHT))
+                                            .into_any_element(),
+                                    },
                                     palette,
                                 )),
                         ),
@@ -1437,7 +1488,31 @@ fn render_info_tab(
         .into_any_element()
 }
 
-fn render_telemetry_cell(label: &str, value: &str, palette: &ZefluxPalette) -> impl IntoElement {
+const TELEMETRY_SIZE: f32 = 10.5;
+const TELEMETRY_FONT: &str = "Geist Mono";
+
+/// Paint a telemetry value the way `render_telemetry_cell` sets it.
+fn paint_telemetry_value(
+    bounds: Bounds<Pixels>,
+    text: SharedString,
+    color: Hsla,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let mut style = window.text_style();
+    style.font_family = TELEMETRY_FONT.into();
+    style.font_weight = FontWeight::MEDIUM;
+    style.color = color;
+    let run = style.to_run(text.len());
+    let line = window.text_system().shape_line(text, px(TELEMETRY_SIZE), &[run], None);
+    let _ = line.paint(bounds.origin, px(TELEMETRY_SIZE * DEFAULT_LINE_HEIGHT), window, cx);
+}
+
+fn render_telemetry_cell(
+    label: &str,
+    value: impl IntoElement,
+    palette: &ZefluxPalette,
+) -> impl IntoElement {
     div()
         .flex_1()
         .min_w_0()
@@ -1464,11 +1539,11 @@ fn render_telemetry_cell(label: &str, value: &str, palette: &ZefluxPalette) -> i
                 .min_w_0()
                 .pr(px(2.0))
                 .line_clamp(1)
-                .text_size(px(10.5))
-                .font_family("Geist Mono")
+                .text_size(px(TELEMETRY_SIZE))
+                .font_family(TELEMETRY_FONT)
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(palette.text_primary)
-                .child(value.to_string()),
+                .child(value),
         )
 }
 
@@ -1957,6 +2032,10 @@ fn render_comment_card(
         })
 }
 
+/// Queue and autoplay rows: 32px artwork, 5px padding and a hairline border on both sides.
+const QUEUE_ROW_H: f32 = 44.0;
+const QUEUE_ROW_GAP: f32 = 5.0;
+
 /// 2-Section Queue (`Your Queue` + Smart `Autoplay` Up Next, #248):
 /// - Compact 1-line Crossfade slider (`32px` tall) + dense `32×32` circular-art rows (`10–14` visible).
 /// - Strictly omits `· 0:00` when track duration is unknown.
@@ -1970,7 +2049,7 @@ fn render_queue_tab(
     let s = shell.strings();
     let pal = *palette;
     let crossfade = shell.snapshot.dsp.crossfade_sec.clamp(0.0, 12.0);
-    let current_id = shell.current_item.as_ref().map(|i| i.id.clone());
+    let current_id = shell.current_item.as_ref().map(|i| i.id.as_str());
     let has_yt_track = shell
         .current_item
         .as_ref()
@@ -1987,6 +2066,28 @@ fn render_queue_tab(
         && (shell.autoplay_continuation.is_some()
             || !shell.autoplay_suggestions.is_empty()
             || shell.autoplay_loading_more);
+
+    let queue = &shell.queue;
+    let queue_rows = shell.lists.queue_anchor.window(
+        &ListViewport::new(&shell.inspector_scroll, shell.view_size, "queue"),
+        queue.len(),
+        QUEUE_ROW_GAP,
+        |_| QUEUE_ROW_H,
+    );
+    let suggestions = &shell.autoplay_suggestions;
+    let suggestion_rows = shell.lists.autoplay_anchor.window(
+        &ListViewport::new(&shell.inspector_scroll, shell.view_size, ("autoplay", queue.len())),
+        suggestions.len(),
+        QUEUE_ROW_GAP,
+        |_| QUEUE_ROW_H,
+    );
+    for item in queue_rows
+        .nearby()
+        .filter_map(|idx| queue.get(idx))
+        .chain(suggestion_rows.nearby().filter_map(|idx| suggestions.get(idx)))
+    {
+        shell.warm_circle(ZefluxAppShell::effective_thumbnail_url(item).as_deref());
+    }
 
     div()
         .w_full()
@@ -2187,7 +2288,7 @@ fn render_queue_tab(
                 .min_w_0()
                 .flex()
                 .flex_col()
-                .gap(px(5.0))
+                .gap(px(QUEUE_ROW_GAP))
                 .when(shell.queue.is_empty(), |col| {
                     col.child(
                         div()
@@ -2202,11 +2303,14 @@ fn render_queue_tab(
                             .child(s.queue_empty),
                     )
                 })
-                .children(shell.queue.iter().enumerate().map(|(idx, item)| {
-                    let is_cur = current_id.as_deref() == Some(item.id.as_str());
+                .children(queue_rows.children(|idx| {
+                    let Some(item) = queue.entry(idx) else {
+                        return div().id("insp-q-row-gone");
+                    };
+                    let is_cur = current_id == Some(item.id.as_str());
                     let play_item = item.clone();
                     let ctx_item = item.clone();
-                    let eff_url = ZefluxAppShell::effective_thumbnail_url(item);
+                    let eff_url = ZefluxAppShell::effective_thumbnail_url(&item);
                     let circle_art = shell.thumbnail_circle(eff_url.as_deref());
                     let default_mode = if item.is_music {
                         PlaybackMode::AudioStudio
@@ -2279,7 +2383,7 @@ fn render_queue_tab(
                             cx.listener(move |shell, ev: &MouseDownEvent, _, cx| {
                                 cx.stop_propagation();
                                 shell.open_context_menu(
-                                    ctx_item.clone(),
+                                    MediaItem::clone(&ctx_item),
                                     ev.position,
                                     ContextMenuOrigin::Queue(idx),
                                     None,
@@ -2290,7 +2394,7 @@ fn render_queue_tab(
                         .on_click(cx.listener(move |shell, _, _, cx| {
                             shell.queue_index = Some(idx);
                             let mode = shell.mode_for_track_switch(default_mode);
-                            shell.play_item(play_item.clone(), mode, true, cx);
+                            shell.play_item(MediaItem::clone(&play_item), mode, true, cx);
                         }))
                         // Subtle 6-dot drag grip
                         .child(
@@ -2558,11 +2662,14 @@ fn render_queue_tab(
                         .min_w_0()
                         .flex()
                         .flex_col()
-                        .gap(px(5.0))
-                        .children(shell.autoplay_suggestions.iter().enumerate().map(
-                            |(idx, item)| {
+                        .gap(px(QUEUE_ROW_GAP))
+                        .children(suggestion_rows.children(
+                            |idx| {
+                                let Some(item) = suggestions.entry(idx) else {
+                                    return div().id("insp-auto-row-gone");
+                                };
                                 let ctx_item = item.clone();
-                                let eff_url = ZefluxAppShell::effective_thumbnail_url(item);
+                                let eff_url = ZefluxAppShell::effective_thumbnail_url(&item);
                                 let circle_art = shell.thumbnail_circle(eff_url.as_deref());
                                 let orb_colors = [
                                     palette.spark_violet,
@@ -2593,7 +2700,7 @@ fn render_queue_tab(
                                         cx.listener(move |shell, ev: &MouseDownEvent, _, cx| {
                                             cx.stop_propagation();
                                             shell.open_context_menu(
-                                                ctx_item.clone(),
+                                                MediaItem::clone(&ctx_item),
                                                 ev.position,
                                                 ContextMenuOrigin::General,
                                                 None,

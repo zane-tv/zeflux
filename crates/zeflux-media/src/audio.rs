@@ -17,7 +17,7 @@
 //! - Automatic software clock fallback if no physical audio device is available (headless CI safety).
 
 use crate::ambient::AmbientSynth;
-use crate::dsp::{AtomicDspState, RtDspGraph, SAMPLE_RATE};
+use crate::dsp::{AtomicDspState, RtDspGraph, DSP_BLOCK_FRAMES, SAMPLE_RATE};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{BufferSize, SampleFormat, Stream, StreamConfig};
 use parking_lot::{Condvar, Mutex};
@@ -220,94 +220,67 @@ impl RtRenderKernel {
         self.idle_silent_frames >= IDLE_SILENT_SETTLE_FRAMES
     }
 
-    /// Pop the next frame matching `active_epoch`, discarding any stale frames from older epochs.
-    #[inline]
-    fn pop_current_epoch_frame(&mut self, active_epoch: u32) -> Option<(f32, f32)> {
-        while let Some(frame) = self.pcm_cons.try_pop() {
-            if frame.epoch == active_epoch {
-                return Some((frame.l, frame.r));
+    /// Fill `frames` with the next queued frames of `active_epoch`, discarding stale ones and leaving
+    /// silence after an underrun. Returns how many track frames were consumed.
+    fn pop_epoch_frames(&mut self, active_epoch: u32, frames: &mut [[f32; 2]]) -> usize {
+        let mut filled = 0;
+        while filled < frames.len() {
+            // Taking no more than are still needed keeps every frame behind the last used one queued
+            let vacant = &mut frames[filled..];
+            let queued = self.pcm_cons.as_slices().0;
+            let queued = &queued[..queued.len().min(vacant.len())];
+            if queued.is_empty() {
+                break;
             }
+            if queued
+                .iter()
+                .fold(true, |fresh, frame| fresh & (frame.epoch == active_epoch))
+            {
+                for (slot, frame) in vacant.iter_mut().zip(queued) {
+                    *slot = [frame.l, frame.r];
+                }
+                filled += queued.len();
+            } else {
+                let fresh = queued.iter().filter(|frame| frame.epoch == active_epoch);
+                for (slot, frame) in vacant.iter_mut().zip(fresh) {
+                    *slot = [frame.l, frame.r];
+                    filled += 1;
+                }
+            }
+            let taken = queued.len();
+            self.pcm_cons.skip(taken);
         }
-        None
+        frames[filled..].fill([0.0; 2]);
+        filled
     }
 
     /// Immediately discard all queued stale frames whose epoch differs from `active_epoch`.
-    #[inline]
     fn drain_stale_epochs(&mut self, active_epoch: u32) {
-        while let Some(front) = self.pcm_cons.try_peek() {
-            if front.epoch != active_epoch {
-                let _ = self.pcm_cons.try_pop();
-            } else {
+        loop {
+            let queued = self.pcm_cons.as_slices().0;
+            let stale = queued
+                .iter()
+                .position(|frame| frame.epoch == active_epoch)
+                .unwrap_or(queued.len());
+            if stale == 0 {
                 break;
             }
+            self.pcm_cons.skip(stale);
         }
     }
 
-    /// Render one native-rate stereo frame through DSP, FFT tap, ambient mixer & volume.
-    /// Returns `(speaker_l, speaker_r, consumed_track_frame)`.
-    #[inline]
-    #[allow(clippy::too_many_arguments)]
-    fn render_one_native_frame(
-        &mut self,
-        is_playing: bool,
-        fft_active: bool,
-        active_epoch: u32,
-        target_volume: f32,
-        sleep_gain: f32,
-        ambient_levels: (f32, f32, f32),
-        tap_chunk: &mut [f32; 256],
-        tap_len: &mut usize,
-    ) -> (f32, f32, bool) {
-        let mut consumed_track = false;
-        let (raw_l, raw_r) = if is_playing {
-            if let Some((l, r)) = self.pop_current_epoch_frame(active_epoch) {
-                consumed_track = true;
-                (l, r)
-            } else {
-                (0.0, 0.0)
-            }
-        } else {
-            (0.0, 0.0)
-        };
-
-        // 1. Run full Pre-Amp + 10-Band EQ + M/S Width + LUFS/Anti-Clipping Limiter at native device rate
-        let (mut post_l, mut post_r) = self
-            .dsp
-            .process_track_frame(raw_l, raw_r, &self.shared.dsp);
-
-        // Apply click-free ~4ms micro-fade tail right after an epoch switch/seek
-        if self.micro_fade_rem > 0 {
+    /// Apply the click-free ~4ms micro-fade tail right after an epoch switch/seek.
+    fn apply_micro_fade(&mut self, frames: &mut [[f32; 2]]) {
+        let start = [self.fade_start_l, self.fade_start_r];
+        for frame in frames.iter_mut().take(self.micro_fade_rem as usize) {
             let t = self.micro_fade_rem as f32 / self.micro_fade_frames as f32;
             let fade_out = t * t;
             let fade_in = 1.0 - fade_out;
-            post_l = post_l * fade_in + self.fade_start_l * fade_out;
-            post_r = post_r * fade_in + self.fade_start_r * fade_out;
+            for (x, start) in frame.iter_mut().zip(start) {
+                *x = *x * fade_in + start * fade_out;
+            }
             self.micro_fade_rem -= 1;
         }
-        self.last_post_l = post_l;
-        self.last_post_r = post_r;
-
-        // 2. Tap 100% live post-EQ mono signal to FFT BEFORE volume & speaker mute (only when FFT is active!)
-        if is_playing && fft_active {
-            tap_chunk[*tap_len] = 0.5 * (post_l + post_r);
-            *tap_len += 1;
-            if *tap_len == tap_chunk.len() {
-                let _ = self.tap_prod.push_slice(tap_chunk);
-                *tap_len = 0;
-            }
-        }
-
-        // 3. Procedural Ambient Soundscape (Vinyl Crackle / Warm Rain / Brown Noise)
-        let (amb_l, amb_r) =
-            self.ambient
-                .next_stereo(ambient_levels.0, ambient_levels.1, ambient_levels.2);
-
-        // 4. Click-free smoothed master volume + cosine sleep timer fade-out
-        let vol = self.dsp.next_smoothed_volume(target_volume) * sleep_gain;
-        let mix_l = sanitize_rt_sample((post_l + amb_l) * vol);
-        let mix_r = sanitize_rt_sample((post_r + amb_r) * vol);
-
-        (mix_l, mix_r, consumed_track)
     }
 
     /// Fill an interleaved output buffer (`f32`, `channels >= 1`) strictly 1:1 at `device_sample_rate`
@@ -375,46 +348,66 @@ impl RtRenderKernel {
             1.0
         };
 
-        let mute_gain = if speaker_muted { 0.0f32 } else { 1.0f32 };
-        let mut tap_chunk = [0.0f32; 256];
-        let mut tap_len = 0usize;
-        let mut consumed_frames = 0u64;
-
-        for frame_idx in 0..out_frames {
-            let (l, r, consumed) = self.render_one_native_frame(
-                is_playing,
-                fft_active,
-                active_epoch,
-                target_volume,
-                sleep_gain,
-                ambient_levels,
-                &mut tap_chunk,
-                &mut tap_len,
-            );
-            if consumed {
-                consumed_frames += 1;
+        let mut consumed_frames = 0usize;
+        for out in output[..out_frames * ch].chunks_mut(DSP_BLOCK_FRAMES * ch) {
+            let mut block = [[0.0f32; 2]; DSP_BLOCK_FRAMES];
+            let frames = &mut block[..out.len() / ch];
+            if is_playing {
+                consumed_frames += self.pop_epoch_frames(active_epoch, frames);
             }
-            let out_l = sanitize_rt_sample(l * mute_gain);
-            let out_r = sanitize_rt_sample(r * mute_gain);
-            let base = frame_idx * ch;
-            if ch == 1 {
-                output[base] = 0.5 * (out_l + out_r);
-            } else {
-                output[base] = out_l;
-                output[base + 1] = out_r;
-                for extra in 2..ch {
-                    output[base + extra] = 0.0;
+
+            // 1. Run full Pre-Amp + 10-Band EQ + M/S Width + LUFS/Anti-Clipping Limiter at native device rate
+            self.dsp.process_track_block(frames);
+            self.apply_micro_fade(frames);
+            if let Some([l, r]) = frames.last() {
+                (self.last_post_l, self.last_post_r) = (*l, *r);
+            }
+
+            // 2. Tap 100% live post-EQ mono signal to FFT BEFORE volume & speaker mute (only when FFT is active!)
+            if is_playing && fft_active {
+                let mut tap = [0.0f32; DSP_BLOCK_FRAMES];
+                for (mono, [l, r]) in tap.iter_mut().zip(&*frames) {
+                    *mono = 0.5 * (l + r);
+                }
+                let _ = self.tap_prod.push_slice(&tap[..frames.len()]);
+            }
+
+            // 3. Procedural Ambient Soundscape (Vinyl Crackle / Warm Rain / Brown Noise)
+            self.ambient.mix_into(frames, ambient_levels);
+
+            // 4. Click-free smoothed master volume + cosine sleep timer fade-out
+            let mut volumes = [0.0f32; DSP_BLOCK_FRAMES];
+            self.dsp
+                .fill_smoothed_volume(target_volume, &mut volumes[..frames.len()]);
+            if speaker_muted {
+                out.fill(0.0);
+                continue;
+            }
+            for (frame, volume) in frames.iter_mut().zip(&volumes) {
+                let gain = volume * sleep_gain;
+                frame[0] = sanitize_rt_sample(frame[0] * gain);
+                frame[1] = sanitize_rt_sample(frame[1] * gain);
+            }
+            match ch {
+                1 => {
+                    for (out, [l, r]) in out.iter_mut().zip(&*frames) {
+                        *out = 0.5 * (l + r);
+                    }
+                }
+                2 => out.copy_from_slice(frames.as_flattened()),
+                _ => {
+                    for (out, frame) in out.chunks_exact_mut(ch).zip(&*frames) {
+                        out[..2].copy_from_slice(frame);
+                        out[2..].fill(0.0);
+                    }
                 }
             }
         }
 
-        if tap_len > 0 {
-            let _ = self.tap_prod.push_slice(&tap_chunk[..tap_len]);
-        }
         if consumed_frames > 0 {
             self.shared
                 .played_frames
-                .fetch_add(consumed_frames, Ordering::Relaxed);
+                .fetch_add(consumed_frames as u64, Ordering::Relaxed);
         }
 
         if truly_idle {
@@ -784,6 +777,58 @@ mod tests {
             "expected fresh negative epoch 2 sample, got {}",
             out[450]
         );
+    }
+
+    #[test]
+    fn stale_frames_inside_a_block_are_skipped_without_gaps_or_overconsumption() {
+        let shared = Arc::new(AudioSharedState::new(false));
+        shared.is_playing.store(true, Ordering::Release);
+        // Unity chain, so the FFT tap reports exactly which frames were rendered
+        shared.dsp.apply_dsp_settings(&zeflux_core::DspSettings {
+            lufs_normalize: false,
+            ..Default::default()
+        });
+        let epoch = shared.active_epoch.load(Ordering::Acquire);
+
+        let (mut pcm_prod, pcm_cons) = HeapRb::<TaggedStereoFrame>::new(1024).split();
+        let (tap_prod, mut tap_cons) = HeapRb::<f32>::new(1024).split();
+        // Stale runs of varying length straddle block boundaries between consecutively numbered frames
+        let mut fresh = 0u32;
+        for n in 0..700u32 {
+            let stale = n % 97 < n % 13;
+            if !stale {
+                fresh += 1;
+            }
+            let value = if stale { 0.7 } else { fresh as f32 * 1e-3 };
+            let _ = pcm_prod.try_push(TaggedStereoFrame {
+                l: value,
+                r: value,
+                epoch: if stale { epoch + 1 } else { epoch },
+            });
+        }
+
+        let mut kernel = RtRenderKernel::new(SAMPLE_RATE, pcm_cons, tap_prod, Arc::clone(&shared));
+        let mut out = vec![0.0f32; 300 * 2];
+        kernel.process_output_buffer(&mut out, 2);
+        assert_eq!(shared.played_frames.load(Ordering::Relaxed), 300);
+        kernel.process_output_buffer(&mut out, 2);
+        kernel.process_output_buffer(&mut out, 2);
+
+        // Frames left queued by one callback open the next one; the underrun then renders silence
+        assert_eq!(shared.played_frames.load(Ordering::Relaxed), fresh as u64);
+        let mut tapped = vec![0.0f32; 900];
+        assert_eq!(tap_cons.pop_slice(&mut tapped), 900);
+        for (n, &sample) in tapped.iter().enumerate() {
+            let expected = if n < fresh as usize {
+                (n + 1) as f32 * 1e-3
+            } else {
+                0.0
+            };
+            assert!(
+                (sample - expected).abs() < 1e-6,
+                "frame {n}: expected {expected}, got {sample}"
+            );
+        }
     }
 
     #[test]

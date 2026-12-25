@@ -2,6 +2,7 @@ pub mod account_ui;
 pub mod actions;
 pub mod app_bar;
 pub mod capsule;
+pub mod chrome_pane;
 pub mod command_palette;
 pub mod context_menu;
 pub mod dynamic_island;
@@ -16,6 +17,7 @@ pub mod motion;
 pub mod pip;
 pub mod rail;
 pub mod settings_modal;
+pub mod shared_list;
 pub mod state;
 pub mod text;
 pub mod tooltip;
@@ -35,10 +37,13 @@ use crate::actions::{
     NavListen, NavStage, NavWatch, OpenSettings, QuitApp, SeekBackward, SeekForward,
     ToggleAtmosphere, ToggleCommandPalette, ToggleDynamicIsland, ToggleFullscreen, ToggleInspector,
     ToggleMute, TogglePip, TogglePlayPause, ToggleRail, ToggleShuffle, UndoSponsorSkip, VizAurora,
-    VizLyrics,
-    VizOrb, VizPulse, VizSilk, VolumeDown, VolumeUp,
+    VizGrille, VizLyrics, VizOrb, VizPulse, VizRidge, VolumeDown, VolumeUp,
 };
-use gpui::{canvas, div, prelude::*, px, rgb, Context, Hsla, MouseButton, Render, Rgba, Window};
+use crate::chrome_pane::recorded;
+use gpui::{
+    canvas, div, prelude::*, px, rgb, AnyView, Context, Hsla, MouseButton, Render, Rgba,
+    StyleRefinement, Window,
+};
 use zeflux_core::{
     lerp_palette, theme::lerp_hsla_via_rgba, EcoRenderPolicy, PlaybackMode, VisualizerMode,
 };
@@ -63,10 +68,12 @@ impl Render for ZefluxAppShell {
 
         // Update zero-leak Video / Lazy Metal Shader surfaces & drain LRU-evicted thumbnails
         self.update_stage_surfaces(window);
-        // Check Infinite Scroll proximity & LRU thumbnail warmth
+        // Check Infinite Scroll proximity
         self.check_infinite_scroll(cx);
         // True 0 FPS idle gating: wake tick loop strictly on demand when animations/playback active
         self.ensure_tick_loop(cx);
+        self.view_size = window.viewport_size();
+        self.sync_view_lists(window);
 
         let palette = self.palette();
         let is_video_fs = self.is_video_fullscreen_active();
@@ -90,15 +97,9 @@ impl Render for ZefluxAppShell {
         };
         let text_input_active = self.is_any_text_focused(window);
         let route_enter = self.route_enter_progress();
-        let show_inspector = self.inspector_open || self.inspector_width_spring.value > 1.0;
-        let content_width = (f32::from(window.viewport_size().width)
-            - self.rail_width_spring.value
-            - if show_inspector {
-                self.inspector_width_spring.value
-            } else {
-                0.0
-            })
-        .max(320.0);
+        let show_inspector = self.is_inspector_shown();
+        let show_page = !is_video_fs && self.route != ActiveRoute::Stage;
+        self.chrome.release_hidden(show_page, show_inspector && !is_video_fs, cx);
 
         let mut root = div()
             .id("zeflux-root-shell")
@@ -248,8 +249,8 @@ impl Render for ZefluxAppShell {
                 .on_action(cx.listener(|shell, _: &VizOrb, _, cx| {
                     shell.set_visualizer_mode(VisualizerMode::Orb, cx);
                 }))
-                .on_action(cx.listener(|shell, _: &VizSilk, _, cx| {
-                    shell.set_visualizer_mode(VisualizerMode::Silk, cx);
+                .on_action(cx.listener(|shell, _: &VizRidge, _, cx| {
+                    shell.set_visualizer_mode(VisualizerMode::Ridge, cx);
                 }))
                 .on_action(cx.listener(|shell, _: &VizAurora, _, cx| {
                     shell.set_visualizer_mode(VisualizerMode::Aurora, cx);
@@ -259,8 +260,15 @@ impl Render for ZefluxAppShell {
                 }))
                 .on_action(cx.listener(|shell, _: &VizLyrics, _, cx| {
                     shell.set_visualizer_mode(VisualizerMode::Lyrics, cx);
+                }))
+                .on_action(cx.listener(|shell, _: &VizGrille, _, cx| {
+                    shell.set_visualizer_mode(VisualizerMode::Grille, cx);
                 }));
         }
+
+        root = root.child(
+            AnyView::from(self.live_anchor.clone()).cached(StyleRefinement::default().absolute()),
+        );
 
         if is_video_fs {
             // True Video-Only Fullscreen (#217): pure `#000000` edge-to-edge video canvas + Hover Glass HUD,
@@ -341,7 +349,7 @@ impl Render for ZefluxAppShell {
                         .flex_row()
                         .overflow_hidden()
                         // Left Collapsible Editorial Rail (spring-animated 224 <-> 64px)
-                        .child(rail::render_rail(self, &palette, cx))
+                        .child(rail::render_rail(self, &palette))
                         // Center Main Workspace + Floating 68px Playback Capsule
                         .child(
                             div()
@@ -364,49 +372,21 @@ impl Render for ZefluxAppShell {
                                         .overflow_hidden()
                                         .pt(px(10.0 * (1.0 - route_enter)))
                                         .opacity(0.65 + 0.35 * route_enter)
-                                        .child(match &self.route {
-                                            ActiveRoute::Watch => views::watch::render_watch_view(
-                                                self,
-                                                content_width,
-                                                &palette,
-                                                cx,
+                                        .child(match self.route {
+                                            ActiveRoute::Stage => views::stage::render_stage_view(
+                                                self, &palette, window, cx,
                                             )
                                             .into_any_element(),
+                                            // The page moves with the sound, so it is never replayed.
                                             ActiveRoute::Listen => {
-                                                views::listen::render_listen_view(
-                                                    self,
-                                                    content_width,
-                                                    &palette,
-                                                    cx,
-                                                )
-                                                .into_any_element()
+                                                AnyView::from(self.chrome.page.clone())
+                                                    .into_any_element()
                                             }
-                                            ActiveRoute::Stage => {
-                                                views::stage::render_stage_view(
-                                                    self, &palette, window, cx,
-                                                )
-                                                .into_any_element()
-                                            }
-                                            ActiveRoute::Library => {
-                                                views::library::render_library_view(
-                                                    self,
-                                                    content_width,
-                                                    &palette,
-                                                    cx,
-                                                )
-                                                .into_any_element()
-                                            }
-                                            ActiveRoute::Channel(ch) => {
-                                                let channel = ch.clone();
-                                                views::channel::render_channel_view(
-                                                    self,
-                                                    &channel,
-                                                    content_width,
-                                                    &palette,
-                                                    cx,
-                                                )
-                                                .into_any_element()
-                                            }
+                                            _ => recorded(
+                                                &self.chrome.page,
+                                                StyleRefinement::default().size_full(),
+                                            )
+                                            .into_any_element(),
                                         }),
                                 )
                                 // Floating Playback Capsule anchored 14px above workspace bottom
@@ -421,7 +401,7 @@ impl Render for ZefluxAppShell {
                         )
                         // Right Toggleable Inspector (spring-animated 0 <-> 340px)
                         .when(show_inspector, |row| {
-                            row.child(inspector::render_inspector(self, &palette, cx))
+                            row.child(inspector::render_inspector(self, &palette))
                         }),
                 );
         }

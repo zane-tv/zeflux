@@ -896,19 +896,16 @@ impl DownloadManager {
     where
         F: FnOnce(&mut DownloadRecord),
     {
-        let snapshot = {
+        let to_persist = {
             let mut jobs = self.inner.jobs.write();
-            if let Some(job) = jobs.iter_mut().find(|j| j.id == job_id) {
-                mutate(job);
-                Some(job.clone())
-            } else {
-                None
-            }
+            let Some(job) = jobs.iter_mut().find(|j| j.id == job_id) else {
+                return;
+            };
+            mutate(job);
+            persist.then(|| job.clone())
         };
-        if persist {
-            if let Some(rec) = snapshot {
-                self.persist_record(&rec);
-            }
+        if let Some(rec) = to_persist {
+            self.persist_record(&rec);
         }
     }
 

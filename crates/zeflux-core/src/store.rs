@@ -6,10 +6,13 @@ use crate::model::{
 };
 use anyhow::{Context, Result};
 use chrono::Utc;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, MutexGuard};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
+use std::cmp::Reverse;
+use std::collections::VecDeque;
+use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use uuid::Uuid;
@@ -29,6 +32,10 @@ pub const WAVEFORM_CACHE_TTL_SECS: i64 = 90 * 24 * 3600;
 pub const INBOX_SEEN_TTL_SECS: i64 = 180 * 24 * 3600;
 /// Periodic write interval for opportunistic background cap pruning.
 const PRUNE_WRITE_INTERVAL: u32 = 64;
+/// Most history rows kept decoded in memory.
+const HISTORY_WINDOW_ROWS: usize = 256;
+/// Longest playlist whose tracks are kept decoded in memory.
+const CACHED_PLAYLIST_TRACKS: usize = 1_000;
 
 /// Summary of rows removed during SQLite maintenance pruning.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -85,8 +92,18 @@ pub fn default_logs_dir() -> PathBuf {
     }
 }
 
+#[cfg(unix)]
+fn has_mode(meta: &std::fs::Metadata, mode: u32) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    meta.permissions().mode() & 0o7777 == mode
+}
+
 /// Creates `dir` (including missing parents) and enforces owner-only `0o700` permissions on Unix.
 pub fn ensure_private_dir(dir: &Path) -> Result<()> {
+    #[cfg(unix)]
+    if std::fs::metadata(dir).is_ok_and(|meta| meta.is_dir() && has_mode(&meta, 0o700)) {
+        return Ok(());
+    }
     std::fs::create_dir_all(dir)
         .with_context(|| format!("failed to create directory {}", dir.display()))?;
     #[cfg(unix)]
@@ -102,7 +119,7 @@ pub fn harden_file_permissions(path: &Path) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        if path.exists() {
+        if std::fs::metadata(path).is_ok_and(|meta| !has_mode(&meta, 0o600)) {
             let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
         }
     }
@@ -294,11 +311,170 @@ CREATE INDEX IF NOT EXISTS idx_inbox_seen_account
     ON inbox_seen(account_id, seen_at DESC);
 "#;
 
+/// The newest `history` rows in `played_at DESC, rowid ASC` order.
+#[derive(Default)]
+struct HistoryWindow {
+    /// Row IDs and entries; every row's `item_id` is its entry's `item.id`.
+    rows: VecDeque<(i64, HistoryEntry)>,
+    /// `rows` is the whole table.
+    complete: bool,
+}
+
+impl HistoryWindow {
+    fn is_loaded(&self) -> bool {
+        self.complete || !self.rows.is_empty()
+    }
+
+    fn newest(&self, limit: usize) -> Option<Vec<HistoryEntry>> {
+        (self.complete || limit <= self.rows.len()).then(|| {
+            self.rows
+                .iter()
+                .take(limit)
+                .map(|(_, e)| e.clone())
+                .collect()
+        })
+    }
+
+    fn take(&mut self, item_id: &str) -> Option<(i64, HistoryEntry)> {
+        let at = self.rows.iter().position(|(_, e)| e.item.id == item_id)?;
+        self.rows.remove(at)
+    }
+
+    /// Puts a row that was just written where the table order has it.
+    fn place(&mut self, rowid: i64, entry: HistoryEntry) {
+        let at = self.rows.partition_point(|(id, e)| {
+            (Reverse(e.played_at), *id) < (Reverse(entry.played_at), rowid)
+        });
+        // Behind a partial window follow rows that were never read, and some may sort before
+        // this one.
+        if at < self.rows.len() || self.complete {
+            self.rows.insert(at, (rowid, entry));
+        }
+        if self.rows.len() > HISTORY_WINDOW_ROWS {
+            self.rows.truncate(HISTORY_WINDOW_ROWS);
+            self.complete = false;
+        }
+    }
+}
+
+/// Decoded copies of the lists the UI reads again after nearly every action.
+///
+/// They are exact for one database state, named by two counters SQLite maintains itself: rows
+/// changed through this connection and commits made by any other. `StoreWriter` moves the
+/// first one along with the writes it attributes; every other difference empties the cache.
+#[derive(Default)]
+struct ReadCache {
+    total_changes: u64,
+    data_version: i64,
+    history: HistoryWindow,
+    subscriptions: Option<Vec<ChannelSubscription>>,
+    playlists: Option<Vec<Playlist>>,
+    /// The playlist that was read last, with its tracks once it was read a second time:
+    /// browsing from playlist to playlist does not pay for copies nobody asks for.
+    playlist_items: Option<(String, Option<Vec<MediaItem>>)>,
+}
+
+/// Cached lists a write can change.
+#[derive(Clone, Copy)]
+enum Affects {
+    /// No cached list, or one the writer updated itself.
+    Nothing,
+    History,
+    Subscriptions,
+    /// Playlists and their tracks.
+    Playlists,
+}
+
+/// SQLite connection together with the lists decoded from it.
+struct StoreConnection {
+    conn: Connection,
+    cache: ReadCache,
+}
+
+impl StoreConnection {
+    /// The connection and a cache that matches the current database state.
+    fn read(&mut self) -> Result<(&Connection, &mut ReadCache)> {
+        let data_version = self
+            .conn
+            .prepare_cached("PRAGMA data_version")?
+            .query_row([], |row| row.get(0))?;
+        self.match_cache_to(data_version);
+        Ok((&self.conn, &mut self.cache))
+    }
+
+    fn match_cache_to(&mut self, data_version: i64) {
+        let total_changes = self.conn.total_changes();
+        if (self.cache.total_changes, self.cache.data_version) != (total_changes, data_version) {
+            self.cache = ReadCache {
+                total_changes,
+                data_version,
+                ..Default::default()
+            };
+        }
+    }
+}
+
+impl Deref for StoreConnection {
+    type Target = Connection;
+
+    fn deref(&self) -> &Connection {
+        &self.conn
+    }
+}
+
+impl DerefMut for StoreConnection {
+    fn deref_mut(&mut self) -> &mut Connection {
+        &mut self.conn
+    }
+}
+
+/// Exclusive connection for one write. If any row changed by the time it is dropped, even by a
+/// statement whose caller failed later, the affected lists are forgotten and the remaining
+/// ones are marked as matching the new state.
+struct StoreWriter<'a> {
+    db: MutexGuard<'a, StoreConnection>,
+    affects: Affects,
+}
+
+impl Deref for StoreWriter<'_> {
+    type Target = StoreConnection;
+
+    fn deref(&self) -> &StoreConnection {
+        &self.db
+    }
+}
+
+impl DerefMut for StoreWriter<'_> {
+    fn deref_mut(&mut self) -> &mut StoreConnection {
+        &mut self.db
+    }
+}
+
+impl Drop for StoreWriter<'_> {
+    fn drop(&mut self) {
+        let total_changes = self.db.conn.total_changes();
+        let cache = &mut self.db.cache;
+        if cache.total_changes == total_changes {
+            return;
+        }
+        cache.total_changes = total_changes;
+        match self.affects {
+            Affects::Nothing => {}
+            Affects::History => cache.history = HistoryWindow::default(),
+            Affects::Subscriptions => cache.subscriptions = None,
+            Affects::Playlists => {
+                cache.playlists = None;
+                cache.playlist_items = None;
+            }
+        }
+    }
+}
+
 /// Local-first SQLite persistence layer for Zeflux (`WAL` mode).
 ///
 /// Thread-safe (`Send + Sync`) so it can be shared directly via `Arc<ZefluxStore>`.
 pub struct ZefluxStore {
-    conn: Mutex<Connection>,
+    conn: Mutex<StoreConnection>,
     db_path: Option<PathBuf>,
     writes_since_prune: AtomicU32,
 }
@@ -387,10 +563,21 @@ impl ZefluxStore {
                 .context("failed to stamp Zeflux SQLite schema version")?;
         }
         Ok(Self {
-            conn: Mutex::new(conn),
+            conn: Mutex::new(StoreConnection {
+                conn,
+                cache: ReadCache::default(),
+            }),
             db_path,
             writes_since_prune: AtomicU32::new(0),
         })
+    }
+
+    fn write(&self, affects: Affects) -> StoreWriter<'_> {
+        let mut db = self.conn.lock();
+        // Changes made outside of a `StoreWriter` must not be mistaken for this one's.
+        let data_version = db.cache.data_version;
+        db.match_cache_to(data_version);
+        StoreWriter { db, affects }
     }
 
     fn migrate_playlists_table(conn: &Connection) -> Result<()> {
@@ -446,7 +633,7 @@ impl ZefluxStore {
 
     /// Prunes playback history beyond `max_rows` (retaining the most recently played entries).
     pub fn prune_history(&self, max_rows: usize) -> Result<usize> {
-        let conn = self.conn.lock();
+        let conn = self.write(Affects::History);
         let total: i64 = conn
             .prepare_cached("SELECT COUNT(*) FROM history")?
             .query_row([], |row| row.get(0))?;
@@ -456,10 +643,10 @@ impl ZefluxStore {
         let deleted = conn
             .prepare_cached(
                 "DELETE FROM history
-                 WHERE item_id NOT IN (
-                     SELECT item_id FROM history
+                 WHERE rowid IN (
+                     SELECT rowid FROM history
                      ORDER BY played_at DESC
-                     LIMIT ?1
+                     LIMIT -1 OFFSET ?1
                  )",
             )?
             .execute(params![max_rows as i64])?;
@@ -468,7 +655,7 @@ impl ZefluxStore {
 
     /// Expires stale waveform caches older than `max_age_secs` and trims rows beyond `max_rows`.
     pub fn prune_waveform_cache(&self, max_rows: usize, max_age_secs: i64) -> Result<usize> {
-        let conn = self.conn.lock();
+        let conn = self.write(Affects::Nothing);
         let cutoff = Utc::now().timestamp().saturating_sub(max_age_secs.max(0));
         let expired = conn
             .prepare_cached("DELETE FROM waveform_peaks WHERE updated_at < ?1")?
@@ -479,10 +666,10 @@ impl ZefluxStore {
         let capped = if total > max_rows as i64 {
             conn.prepare_cached(
                 "DELETE FROM waveform_peaks
-                 WHERE media_id NOT IN (
-                     SELECT media_id FROM waveform_peaks
+                 WHERE rowid IN (
+                     SELECT rowid FROM waveform_peaks
                      ORDER BY updated_at DESC
-                     LIMIT ?1
+                     LIMIT -1 OFFSET ?1
                  )",
             )?
             .execute(params![max_rows as i64])?
@@ -495,7 +682,7 @@ impl ZefluxStore {
     /// Expires stale Smart Subscription Inbox seen markers older than `max_age_secs`
     /// and trims rows beyond `max_rows`.
     pub fn prune_inbox_seen(&self, max_rows: usize, max_age_secs: i64) -> Result<usize> {
-        let conn = self.conn.lock();
+        let conn = self.write(Affects::Nothing);
         let cutoff = Utc::now().timestamp().saturating_sub(max_age_secs.max(0));
         let expired = conn
             .prepare_cached("DELETE FROM inbox_seen WHERE seen_at < ?1")?
@@ -538,10 +725,12 @@ impl ZefluxStore {
         })
     }
 
-    /// Releases unused SQLite page-cache, lookaside, and temporary heap allocations back to
-    /// the OS allocator (`PRAGMA shrink_memory;`). Safe and microsecond-fast to call on idle.
+    /// Releases decoded list copies and unused SQLite page-cache, lookaside, and temporary heap
+    /// allocations back to the OS allocator (`PRAGMA shrink_memory;`). Safe and
+    /// microsecond-fast to call on idle.
     pub fn shrink_memory(&self) {
-        let conn = self.conn.lock();
+        let mut conn = self.conn.lock();
+        conn.cache = ReadCache::default();
         let _ = conn.execute_batch("PRAGMA shrink_memory;");
     }
 
@@ -618,13 +807,29 @@ impl ZefluxStore {
     // -------------------------------------------------------------------------
 
     pub fn upsert_subscription(&self, sub: &ChannelSubscription) -> Result<()> {
-        let conn = self.conn.lock();
+        let mut conn = self.write(Affects::Subscriptions);
+        let keeps = |new: &Option<String>, stored: &Option<String>| new.is_none() || new == stored;
+        // Position of the stored row, unless the list order changes with its name.
+        let known = conn.read()?.1.subscriptions.as_ref().and_then(|rows| {
+            let at = rows.iter().position(|r| r.channel_id == sub.channel_id)?;
+            (rows[at].name == sub.name).then_some((at, &rows[at]))
+        });
+        // Account sync upserts every channel; most rows would be rewritten with equal values.
+        if known.is_some_and(|(_, row)| {
+            row.unread == sub.unread
+                && keeps(&sub.handle, &row.handle)
+                && keeps(&sub.avatar_url, &row.avatar_url)
+        }) {
+            return Ok(());
+        }
+        let known = known.map(|(at, _)| at);
+
         let ts = if sub.subscribed_at > 0 {
             sub.subscribed_at
         } else {
             Utc::now().timestamp()
         };
-        conn.execute(
+        conn.prepare_cached(
             "INSERT INTO subscriptions (channel_id, name, handle, avatar_url, subscribed_at, unread)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT(channel_id) DO UPDATE SET
@@ -632,24 +837,35 @@ impl ZefluxStore {
                  handle = COALESCE(excluded.handle, subscriptions.handle),
                  avatar_url = COALESCE(excluded.avatar_url, subscriptions.avatar_url),
                  unread = excluded.unread",
-            params![
-                sub.channel_id,
-                sub.name,
-                sub.handle,
-                sub.avatar_url,
-                ts,
-                i32::from(sub.unread),
-            ],
-        )?;
+        )?
+        .execute(params![
+            sub.channel_id,
+            sub.name,
+            sub.handle,
+            sub.avatar_url,
+            ts,
+            i32::from(sub.unread),
+        ])?;
+
+        let rows = conn.cache.subscriptions.as_mut();
+        if let Some(row) = known.and_then(|at| rows?.get_mut(at)) {
+            row.unread = sub.unread;
+            if sub.handle.is_some() {
+                row.handle.clone_from(&sub.handle);
+            }
+            if sub.avatar_url.is_some() {
+                row.avatar_url.clone_from(&sub.avatar_url);
+            }
+            conn.affects = Affects::Nothing;
+        }
         Ok(())
     }
 
     pub fn remove_subscription(&self, channel_id: &str) -> Result<bool> {
-        let conn = self.conn.lock();
-        let deleted = conn.execute(
-            "DELETE FROM subscriptions WHERE channel_id = ?1",
-            params![channel_id],
-        )?;
+        let conn = self.write(Affects::Subscriptions);
+        let deleted = conn
+            .prepare_cached("DELETE FROM subscriptions WHERE channel_id = ?1")?
+            .execute(params![channel_id])?;
         Ok(deleted > 0)
     }
 
@@ -663,7 +879,11 @@ impl ZefluxStore {
     }
 
     pub fn list_subscriptions(&self) -> Result<Vec<ChannelSubscription>> {
-        let conn = self.conn.lock();
+        let mut db = self.conn.lock();
+        let (conn, cache) = db.read()?;
+        if let Some(rows) = &cache.subscriptions {
+            return Ok(rows.clone());
+        }
         let mut stmt = conn.prepare_cached(
             "SELECT channel_id, name, handle, avatar_url, subscribed_at, unread
              FROM subscriptions
@@ -680,16 +900,15 @@ impl ZefluxStore {
                 unread: unread != 0,
             })
         })?;
-        rows.collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(Into::into)
+        let rows = rows.collect::<std::result::Result<Vec<_>, _>>()?;
+        cache.subscriptions = Some(rows.clone());
+        Ok(rows)
     }
 
     pub fn mark_subscription_read(&self, channel_id: &str) -> Result<()> {
-        let conn = self.conn.lock();
-        conn.execute(
-            "UPDATE subscriptions SET unread = 0 WHERE channel_id = ?1",
-            params![channel_id],
-        )?;
+        let conn = self.write(Affects::Subscriptions);
+        conn.prepare_cached("UPDATE subscriptions SET unread = 0 WHERE channel_id = ?1")?
+            .execute(params![channel_id])?;
         Ok(())
     }
 
@@ -698,14 +917,14 @@ impl ZefluxStore {
     // -------------------------------------------------------------------------
 
     pub fn create_playlist(&self, name: &str, description: Option<&str>) -> Result<Playlist> {
-        let conn = self.conn.lock();
+        let conn = self.write(Affects::Playlists);
         let now = Utc::now().timestamp();
         let id = Uuid::new_v4().to_string();
-        conn.execute(
+        conn.prepare_cached(
             "INSERT INTO playlists (id, name, description, created_at, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![id, name, description, now, now],
-        )?;
+        )?
+        .execute(params![id, name, description, now, now])?;
         Ok(Playlist {
             id,
             name: name.to_string(),
@@ -721,35 +940,40 @@ impl ZefluxStore {
     }
 
     pub fn rename_playlist(&self, playlist_id: &str, new_name: &str) -> Result<bool> {
-        let conn = self.conn.lock();
+        let conn = self.write(Affects::Playlists);
         let now = Utc::now().timestamp();
-        let updated = conn.execute(
-            "UPDATE playlists SET name = ?1, updated_at = ?2 WHERE id = ?3",
-            params![new_name, now, playlist_id],
-        )?;
+        let updated = conn
+            .prepare_cached("UPDATE playlists SET name = ?1, updated_at = ?2 WHERE id = ?3")?
+            .execute(params![new_name, now, playlist_id])?;
         Ok(updated > 0)
     }
 
     pub fn delete_playlist(&self, playlist_id: &str) -> Result<bool> {
-        let conn = self.conn.lock();
-        let deleted = conn.execute("DELETE FROM playlists WHERE id = ?1", params![playlist_id])?;
+        let conn = self.write(Affects::Playlists);
+        let deleted = conn
+            .prepare_cached("DELETE FROM playlists WHERE id = ?1")?
+            .execute(params![playlist_id])?;
         Ok(deleted > 0)
     }
 
     pub fn list_playlists(&self) -> Result<Vec<Playlist>> {
-        let conn = self.conn.lock();
+        let mut db = self.conn.lock();
+        let (conn, cache) = db.read()?;
+        if let Some(playlists) = &cache.playlists {
+            return Ok(playlists.clone());
+        }
         let mut stmt = conn.prepare_cached(
             "SELECT p.id, p.name, p.description, p.created_at, p.updated_at,
-                    COUNT(pi.item_id) AS item_count,
+                    (SELECT COUNT(*) FROM playlist_items WHERE playlist_id = p.id) AS item_count,
                     p.source_playlist_id, p.source_url, p.source_thumbnail_url, p.last_synced_at
              FROM playlists p
-             LEFT JOIN playlist_items pi ON pi.playlist_id = p.id
-             GROUP BY p.id
-             ORDER BY p.updated_at DESC, p.name COLLATE NOCASE ASC",
+             ORDER BY p.updated_at DESC, p.name COLLATE NOCASE ASC, p.id ASC",
         )?;
-        let rows = stmt.query_map([], Self::read_playlist_row)?;
-        rows.collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(Into::into)
+        let playlists = stmt
+            .query_map([], Self::read_playlist_row)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        cache.playlists = Some(playlists.clone());
+        Ok(playlists)
     }
 
     /// Finds an imported local playlist linked to `source_playlist_id`, if any.
@@ -782,7 +1006,7 @@ impl ZefluxStore {
         source_thumbnail_url: Option<&str>,
         items: &[MediaItem],
     ) -> Result<(Playlist, usize)> {
-        let mut conn = self.conn.lock();
+        let mut conn = self.write(Affects::Playlists);
         let tx = conn.transaction()?;
         let now = Utc::now().timestamp();
 
@@ -856,7 +1080,7 @@ impl ZefluxStore {
         playlist_id: &str,
         items: &[MediaItem],
     ) -> Result<usize> {
-        let mut conn = self.conn.lock();
+        let mut conn = self.write(Affects::Playlists);
         let tx = conn.transaction()?;
         let now = Utc::now().timestamp();
         let newly_added = Self::insert_playlist_items_dedup_tx(&tx, playlist_id, items, now)?;
@@ -926,47 +1150,48 @@ impl ZefluxStore {
     }
 
     pub fn add_to_playlist(&self, playlist_id: &str, item: &MediaItem) -> Result<()> {
-        let conn = self.conn.lock();
+        let conn = self.write(Affects::Playlists);
         let now = Utc::now().timestamp();
-        let next_pos: i64 = conn.query_row(
-            "SELECT COALESCE(MAX(position), -1) + 1 FROM playlist_items WHERE playlist_id = ?1",
-            params![playlist_id],
-            |row| row.get(0),
-        )?;
+        let next_pos: i64 = conn
+            .prepare_cached(
+                "SELECT COALESCE(MAX(position), -1) + 1 FROM playlist_items WHERE playlist_id = ?1",
+            )?
+            .query_row(params![playlist_id], |row| row.get(0))?;
         let item_json = serialize_media_item_for_store(item)?;
-        conn.execute(
+        conn.prepare_cached(
             "INSERT INTO playlist_items (playlist_id, position, item_id, item_json, added_at)
              VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT(playlist_id, item_id) DO UPDATE SET
                  item_json = excluded.item_json,
                  added_at = excluded.added_at",
-            params![playlist_id, next_pos, item.id, item_json, now],
-        )?;
-        conn.execute(
-            "UPDATE playlists SET updated_at = ?1 WHERE id = ?2",
-            params![now, playlist_id],
-        )?;
+        )?
+        .execute(params![playlist_id, next_pos, item.id, item_json, now])?;
+        conn.prepare_cached("UPDATE playlists SET updated_at = ?1 WHERE id = ?2")?
+            .execute(params![now, playlist_id])?;
         Ok(())
     }
 
     pub fn remove_from_playlist(&self, playlist_id: &str, item_id: &str) -> Result<bool> {
-        let conn = self.conn.lock();
-        let deleted = conn.execute(
-            "DELETE FROM playlist_items WHERE playlist_id = ?1 AND item_id = ?2",
-            params![playlist_id, item_id],
-        )?;
+        let conn = self.write(Affects::Playlists);
+        let deleted = conn
+            .prepare_cached("DELETE FROM playlist_items WHERE playlist_id = ?1 AND item_id = ?2")?
+            .execute(params![playlist_id, item_id])?;
         if deleted > 0 {
             let now = Utc::now().timestamp();
-            conn.execute(
-                "UPDATE playlists SET updated_at = ?1 WHERE id = ?2",
-                params![now, playlist_id],
-            )?;
+            conn.prepare_cached("UPDATE playlists SET updated_at = ?1 WHERE id = ?2")?
+                .execute(params![now, playlist_id])?;
         }
         Ok(deleted > 0)
     }
 
     pub fn list_playlist_items(&self, playlist_id: &str) -> Result<Vec<MediaItem>> {
-        let conn = self.conn.lock();
+        let mut db = self.conn.lock();
+        let (conn, cache) = db.read()?;
+        let read_before = match &cache.playlist_items {
+            Some((id, Some(items))) if id == playlist_id => return Ok(items.clone()),
+            Some((id, None)) => id == playlist_id,
+            _ => false,
+        };
         let mut stmt = conn.prepare_cached(
             "SELECT item_json FROM playlist_items
              WHERE playlist_id = ?1
@@ -979,6 +1204,8 @@ impl ZefluxStore {
             let item: MediaItem = serde_json::from_str(json)?;
             items.push(item);
         }
+        let copy = read_before && items.len() <= CACHED_PLAYLIST_TRACKS;
+        cache.playlist_items = Some((playlist_id.to_string(), copy.then(|| items.clone())));
         Ok(items)
     }
 
@@ -988,7 +1215,7 @@ impl ZefluxStore {
 
     pub fn record_history(&self, item: &MediaItem, position_sec: f64) -> Result<()> {
         {
-            let conn = self.conn.lock();
+            let mut conn = self.write(Affects::History);
             let now = Utc::now().timestamp();
             let item_json = serialize_media_item_for_store(item)?;
             let safe_pos = sanitize_non_negative_f64(position_sec);
@@ -1002,19 +1229,43 @@ impl ZefluxStore {
                      play_count = history.play_count + 1",
             )?
             .execute(params![item.id, item_json, safe_pos, now])?;
+            if conn.cache.history.is_loaded() {
+                let row = conn
+                    .prepare_cached("SELECT rowid, play_count FROM history WHERE item_id = ?1")?
+                    .query_row(params![item.id], |row| Ok((row.get(0)?, row.get(1)?)));
+                // Decoding the stored text gives exactly what reading the row back would.
+                if let (Ok((rowid, play_count)), Ok(item)) = (row, serde_json::from_str(&item_json))
+                {
+                    let entry = HistoryEntry {
+                        item,
+                        position_sec: safe_pos,
+                        played_at: now,
+                        play_count,
+                    };
+                    conn.cache.history.take(&entry.item.id);
+                    conn.cache.history.place(rowid, entry);
+                    conn.affects = Affects::Nothing;
+                }
+            }
         }
         self.maybe_opportunistic_prune();
         Ok(())
     }
 
     pub fn update_playback_position(&self, item_id: &str, position_sec: f64) -> Result<()> {
-        let conn = self.conn.lock();
+        let mut conn = self.write(Affects::History);
         let now = Utc::now().timestamp();
         let safe_pos = sanitize_non_negative_f64(position_sec);
         conn.prepare_cached(
             "UPDATE history SET position_sec = ?1, played_at = ?2 WHERE item_id = ?3",
         )?
         .execute(params![safe_pos, now, item_id])?;
+        if let Some((rowid, mut entry)) = conn.cache.history.take(item_id) {
+            entry.position_sec = safe_pos;
+            entry.played_at = now;
+            conn.cache.history.place(rowid, entry);
+            conn.affects = Affects::Nothing;
+        }
         Ok(())
     }
 
@@ -1028,31 +1279,51 @@ impl ZefluxStore {
     }
 
     pub fn list_history(&self, limit: usize) -> Result<Vec<HistoryEntry>> {
-        let conn = self.conn.lock();
+        let mut db = self.conn.lock();
+        let (conn, cache) = db.read()?;
+        if let Some(entries) = cache.history.newest(limit) {
+            return Ok(entries);
+        }
         let mut stmt = conn.prepare_cached(
-            "SELECT item_json, position_sec, played_at, play_count
+            "SELECT item_json, position_sec, played_at, play_count, rowid, item_id
              FROM history
              ORDER BY played_at DESC
              LIMIT ?1",
         )?;
         let mut rows = stmt.query(params![limit as i64])?;
         let mut out = Vec::with_capacity(limit.min(256));
+        let mut rowids: Vec<i64> = Vec::with_capacity(out.capacity());
+        let mut keyed_by_item = true;
         while let Some(row) = rows.next()? {
             let json = row.get_ref(0)?.as_str()?;
             let item: MediaItem = serde_json::from_str(json)?;
+            keyed_by_item &= row.get_ref(5)?.as_str().is_ok_and(|id| id == item.id);
             out.push(HistoryEntry {
                 item,
                 position_sec: row.get(1)?,
                 played_at: row.get(2)?,
                 play_count: row.get(3)?,
             });
+            rowids.push(row.get(4)?);
+        }
+        if keyed_by_item {
+            cache.history = HistoryWindow {
+                complete: out.len() < limit && out.len() <= HISTORY_WINDOW_ROWS,
+                rows: rowids
+                    .into_iter()
+                    .zip(out.iter().cloned())
+                    .take(HISTORY_WINDOW_ROWS)
+                    .collect(),
+            };
         }
         Ok(out)
     }
 
     pub fn remove_history_item(&self, item_id: &str) -> Result<bool> {
-        let conn = self.conn.lock();
-        let deleted = conn.execute("DELETE FROM history WHERE item_id = ?1", params![item_id])?;
+        let conn = self.write(Affects::History);
+        let deleted = conn
+            .prepare_cached("DELETE FROM history WHERE item_id = ?1")?
+            .execute(params![item_id])?;
         Ok(deleted > 0)
     }
 
@@ -1061,7 +1332,7 @@ impl ZefluxStore {
     }
 
     pub fn clear_history(&self) -> Result<()> {
-        let conn = self.conn.lock();
+        let conn = self.write(Affects::History);
         conn.execute("DELETE FROM history", [])?;
         let _ = conn.execute_batch("PRAGMA shrink_memory;");
         Ok(())
@@ -1073,7 +1344,7 @@ impl ZefluxStore {
 
     pub fn save_waveform_peaks(&self, media_id: &str, peaks: &[f32]) -> Result<()> {
         {
-            let conn = self.conn.lock();
+            let conn = self.write(Affects::Nothing);
             let now = Utc::now().timestamp();
             let mut blob = Vec::with_capacity(peaks.len().saturating_mul(4));
             for &p in peaks {
@@ -1118,17 +1389,17 @@ impl ZefluxStore {
     // -------------------------------------------------------------------------
 
     pub fn save_dsp_preset(&self, name: &str, settings: &DspSettings) -> Result<()> {
-        let conn = self.conn.lock();
+        let conn = self.write(Affects::Nothing);
         let now = Utc::now().timestamp();
         let json = serde_json::to_string(settings)?;
-        conn.execute(
+        conn.prepare_cached(
             "INSERT INTO dsp_presets (name, settings_json, updated_at)
              VALUES (?1, ?2, ?3)
              ON CONFLICT(name) DO UPDATE SET
                  settings_json = excluded.settings_json,
                  updated_at = excluded.updated_at",
-            params![name, json, now],
-        )?;
+        )?
+        .execute(params![name, json, now])?;
         Ok(())
     }
 
@@ -1162,8 +1433,10 @@ impl ZefluxStore {
     }
 
     pub fn delete_dsp_preset(&self, name: &str) -> Result<bool> {
-        let conn = self.conn.lock();
-        let deleted = conn.execute("DELETE FROM dsp_presets WHERE name = ?1", params![name])?;
+        let conn = self.write(Affects::Nothing);
+        let deleted = conn
+            .prepare_cached("DELETE FROM dsp_presets WHERE name = ?1")?
+            .execute(params![name])?;
         Ok(deleted > 0)
     }
 
@@ -1184,16 +1457,16 @@ impl ZefluxStore {
         }
         let now = Utc::now().timestamp();
         let gains_json = serde_json::to_string(&clamped_gains)?;
-        let conn = self.conn.lock();
-        conn.execute(
+        let conn = self.write(Affects::Nothing);
+        conn.prepare_cached(
             "INSERT INTO custom_eq_presets (name, preamp_db, gains_json, updated_at)
              VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(name) DO UPDATE SET
                  preamp_db = excluded.preamp_db,
                  gains_json = excluded.gains_json,
                  updated_at = excluded.updated_at",
-            params![name, clamped_preamp, gains_json, now],
-        )?;
+        )?
+        .execute(params![name, clamped_preamp, gains_json, now])?;
         Ok(CustomEqPreset {
             name: name.to_string(),
             preamp_db: clamped_preamp,
@@ -1225,11 +1498,10 @@ impl ZefluxStore {
     }
 
     pub fn delete_custom_eq_preset(&self, name: &str) -> Result<bool> {
-        let conn = self.conn.lock();
-        let deleted = conn.execute(
-            "DELETE FROM custom_eq_presets WHERE name = ?1",
-            params![name],
-        )?;
+        let conn = self.write(Affects::Nothing);
+        let deleted = conn
+            .prepare_cached("DELETE FROM custom_eq_presets WHERE name = ?1")?
+            .execute(params![name])?;
         Ok(deleted > 0)
     }
 
@@ -1238,7 +1510,7 @@ impl ZefluxStore {
     // -------------------------------------------------------------------------
 
     pub fn upsert_download(&self, record: &DownloadRecord) -> Result<()> {
-        let conn = self.conn.lock();
+        let conn = self.write(Affects::Nothing);
         let kind_json = serde_json::to_string(&record.kind)?;
         let status_json = serde_json::to_string(&record.status)?;
         let output_path_str = record
@@ -1251,7 +1523,7 @@ impl ZefluxStore {
         } else {
             Utc::now().timestamp()
         };
-        conn.execute(
+        conn.prepare_cached(
             "INSERT INTO downloads (
                  id, media_id, title, channel, thumbnail_url, kind_json, status_json,
                  progress_pct, speed_text, eta_text, output_path, file_size_bytes, created_at
@@ -1269,22 +1541,22 @@ impl ZefluxStore {
                  eta_text = excluded.eta_text,
                  output_path = COALESCE(excluded.output_path, downloads.output_path),
                  file_size_bytes = COALESCE(excluded.file_size_bytes, downloads.file_size_bytes)",
-            params![
-                record.id,
-                record.media_id,
-                record.title,
-                record.channel,
-                record.thumbnail_url,
-                kind_json,
-                status_json,
-                sanitize_clamped_f32(record.progress_pct, 0.0, 100.0, 0.0),
-                record.speed_text,
-                record.eta_text,
-                output_path_str,
-                file_size,
-                created_at,
-            ],
-        )?;
+        )?
+        .execute(params![
+            record.id,
+            record.media_id,
+            record.title,
+            record.channel,
+            record.thumbnail_url,
+            kind_json,
+            status_json,
+            sanitize_clamped_f32(record.progress_pct, 0.0, 100.0, 0.0),
+            record.speed_text,
+            record.eta_text,
+            output_path_str,
+            file_size,
+            created_at,
+        ])?;
         Ok(())
     }
 
@@ -1329,8 +1601,10 @@ impl ZefluxStore {
     }
 
     pub fn delete_download(&self, id: &str) -> Result<bool> {
-        let conn = self.conn.lock();
-        let deleted = conn.execute("DELETE FROM downloads WHERE id = ?1", params![id])?;
+        let conn = self.write(Affects::Nothing);
+        let deleted = conn
+            .prepare_cached("DELETE FROM downloads WHERE id = ?1")?
+            .execute(params![id])?;
         Ok(deleted > 0)
     }
 
@@ -1426,7 +1700,7 @@ impl ZefluxStore {
     // -------------------------------------------------------------------------
 
     pub fn set_pref_raw<T: Serialize>(&self, key: &str, value: &T) -> Result<()> {
-        let conn = self.conn.lock();
+        let conn = self.write(Affects::Nothing);
         let now = Utc::now().timestamp();
         let json = serde_json::to_string(value)?;
         conn.prepare_cached(
@@ -1486,7 +1760,7 @@ impl ZefluxStore {
     // -------------------------------------------------------------------------
 
     pub fn upsert_account(&self, profile: &AccountProfile) -> Result<()> {
-        let mut conn = self.conn.lock();
+        let mut conn = self.write(Affects::Nothing);
         let tx = conn.transaction()?;
         if profile.is_active {
             tx.execute("UPDATE accounts SET is_active = 0", [])?;
@@ -1568,7 +1842,7 @@ impl ZefluxStore {
     }
 
     pub fn set_active_account(&self, id: &str) -> Result<bool> {
-        let mut conn = self.conn.lock();
+        let mut conn = self.write(Affects::Nothing);
         let tx = conn.transaction()?;
         let exists: Option<i32> = tx
             .query_row(
@@ -1587,13 +1861,13 @@ impl ZefluxStore {
     }
 
     pub fn clear_active_account(&self) -> Result<()> {
-        let conn = self.conn.lock();
+        let conn = self.write(Affects::Nothing);
         conn.execute("UPDATE accounts SET is_active = 0", [])?;
         Ok(())
     }
 
     pub fn update_account_synced_at(&self, id: &str, synced_at: i64) -> Result<bool> {
-        let conn = self.conn.lock();
+        let conn = self.write(Affects::Nothing);
         let updated = conn.execute(
             "UPDATE accounts SET last_synced_at = ?1 WHERE id = ?2",
             params![synced_at, id],
@@ -1602,7 +1876,7 @@ impl ZefluxStore {
     }
 
     pub fn delete_account(&self, id: &str) -> Result<bool> {
-        let mut conn = self.conn.lock();
+        let mut conn = self.write(Affects::Nothing);
         let tx = conn.transaction()?;
         tx.execute("DELETE FROM inbox_seen WHERE account_id = ?1", params![id])?;
         let deleted = tx.execute("DELETE FROM accounts WHERE id = ?1", params![id])?;
@@ -1674,7 +1948,9 @@ impl ZefluxStore {
             added_at,
             last_synced_at,
         ) = raw;
-        let auth_method: AuthMethod = serde_json::from_str(&auth_method_json)?;
+        // An account imported from a browser that is no longer supported keeps its saved login;
+        // it just cannot be refreshed from there.
+        let auth_method = serde_json::from_str(&auth_method_json).unwrap_or(AuthMethod::CookiesFile);
         Ok(AccountProfile {
             id,
             display_name,
@@ -1696,24 +1972,23 @@ impl ZefluxStore {
     // -------------------------------------------------------------------------
 
     pub fn mark_inbox_seen(&self, account_id: &str, video_id: &str) -> Result<()> {
-        let conn = self.conn.lock();
+        let conn = self.write(Affects::Nothing);
         let now = Utc::now().timestamp();
-        conn.execute(
+        conn.prepare_cached(
             "INSERT INTO inbox_seen (account_id, video_id, seen_at)
              VALUES (?1, ?2, ?3)
              ON CONFLICT(account_id, video_id) DO UPDATE SET
                  seen_at = excluded.seen_at",
-            params![account_id, video_id, now],
-        )?;
+        )?
+        .execute(params![account_id, video_id, now])?;
         Ok(())
     }
 
     pub fn unmark_inbox_seen(&self, account_id: &str, video_id: &str) -> Result<bool> {
-        let conn = self.conn.lock();
-        let deleted = conn.execute(
-            "DELETE FROM inbox_seen WHERE account_id = ?1 AND video_id = ?2",
-            params![account_id, video_id],
-        )?;
+        let conn = self.write(Affects::Nothing);
+        let deleted = conn
+            .prepare_cached("DELETE FROM inbox_seen WHERE account_id = ?1 AND video_id = ?2")?
+            .execute(params![account_id, video_id])?;
         Ok(deleted > 0)
     }
 
@@ -1850,7 +2125,7 @@ mod tests {
 
         let updated = UserPreferences {
             atmosphere: Atmosphere::ObsidianCinema,
-            visualizer_mode: VisualizerMode::Silk,
+            visualizer_mode: VisualizerMode::Ridge,
             eco_policy: EcoRenderPolicy::Balanced60Fps,
             volume: 0.62,
             sponsorblock_enabled: false,
@@ -1931,6 +2206,7 @@ mod tests {
         assert!(store.list_downloads().unwrap().is_empty());
     }
 
+    /// Arc could be imported from up to v0.7.3. Its accounts must not take the others down.
     #[test]
     fn accounts_multi_account_switching_and_delete() {
         use crate::auth::{AuthMethod, BrowserKind};
@@ -2379,5 +2655,250 @@ mod tests {
         assert!(pl_items[0].audio_stream.is_none());
         assert!(pl_items[0].video_stream.is_none());
         assert!(pl_items[1].video_stream.is_some());
+    }
+
+    type CachedLists = (
+        Vec<HistoryEntry>,
+        Vec<ChannelSubscription>,
+        Vec<Playlist>,
+        Vec<Vec<MediaItem>>,
+    );
+
+    fn read_cached_lists(store: &ZefluxStore, history_limit: usize) -> CachedLists {
+        let playlists = store.list_playlists().unwrap();
+        let tracks = playlists
+            .iter()
+            .map(|p| store.list_playlist_items(&p.id).unwrap())
+            .collect();
+        (
+            store.list_history(history_limit).unwrap(),
+            store.list_subscriptions().unwrap(),
+            playlists,
+            tracks,
+        )
+    }
+
+    /// Reads every cached list until it is served from memory, then once more from SQLite.
+    fn assert_cache_matches_database(store: &ZefluxStore, history_limit: usize) -> CachedLists {
+        let cached = (0..3)
+            .map(|_| read_cached_lists(store, history_limit))
+            .last()
+            .unwrap();
+        store.shrink_memory();
+        assert_eq!(cached, read_cached_lists(store, history_limit));
+        cached
+    }
+
+    fn track(id: &str) -> MediaItem {
+        let mut item = MediaItem::from_youtube(id, format!("Title {id}"), "Artist");
+        // Changes in its last digit when it takes the way through JSON.
+        item.duration_sec = 1_234.567_890_123_456_7;
+        item
+    }
+
+    fn channel(id: &str, name: &str) -> ChannelSubscription {
+        ChannelSubscription {
+            channel_id: id.into(),
+            name: name.into(),
+            handle: Some(format!("@{id}")),
+            avatar_url: None,
+            subscribed_at: 1_700_000_000,
+            unread: true,
+        }
+    }
+
+    #[test]
+    fn cached_lists_notice_raw_writes_and_other_connections() {
+        let dir = std::env::temp_dir().join(format!("zeflux-cache-{}", Uuid::new_v4()));
+        let path = dir.join("zeflux.db");
+        let store = ZefluxStore::open(&path).unwrap();
+        store.record_history(&track("a"), 1.0).unwrap();
+        store.upsert_subscription(&channel("UC1", "One")).unwrap();
+        let mix = store.create_playlist("Mix", None).unwrap();
+        store.add_to_playlist(&mix.id, &track("a")).unwrap();
+        assert_cache_matches_database(&store, 10);
+        read_cached_lists(&store, 10);
+
+        // A statement that bypasses the store's own bookkeeping.
+        store
+            .conn
+            .lock()
+            .execute("UPDATE subscriptions SET unread = 0", [])
+            .unwrap();
+        assert!(!store.list_subscriptions().unwrap()[0].unread);
+        // The same, followed by an attributed write before anything is read.
+        store
+            .conn
+            .lock()
+            .execute("DELETE FROM subscriptions", [])
+            .unwrap();
+        store.record_history(&track("b"), 1.0).unwrap();
+        assert!(store.list_subscriptions().unwrap().is_empty());
+
+        // Another connection commits while everything is cached here, once followed by a read
+        // and once by a write of this connection.
+        let other = ZefluxStore::open(&path).unwrap();
+        for (id, name) in [("c", "Renamed"), ("d", "Renamed again")] {
+            read_cached_lists(&store, 10);
+            let before = read_cached_lists(&store, 10);
+            other.record_history(&track(id), 3.0).unwrap();
+            other.rename_playlist(&mix.id, name).unwrap();
+            other.add_to_playlist(&mix.id, &track(id)).unwrap();
+            if id == "d" {
+                store.update_playback_position("a", 9.0).unwrap();
+            }
+            let after = read_cached_lists(&store, 10);
+            assert_eq!(after, read_cached_lists(&other, 10));
+            assert_eq!(after.0.len(), before.0.len() + 1);
+            assert_eq!(after.2[0].name, name);
+            assert_eq!(after.3[0].len(), before.3[0].len() + 1);
+        }
+
+        drop((store, other));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cached_history_keeps_sqlite_order_for_ties_clock_skew_and_partial_reads() {
+        let store = ZefluxStore::open_in_memory().unwrap();
+        for i in 0..8 {
+            store.record_history(&track(&format!("t{i}")), 0.0).unwrap();
+        }
+        // The clock used to be ahead for one row and behind for another.
+        store
+            .conn
+            .lock()
+            .execute_batch(
+                "UPDATE history SET played_at = played_at + 500 WHERE item_id = 't2';
+                 UPDATE history SET played_at = played_at - 500 WHERE item_id = 't6';",
+            )
+            .unwrap();
+        for limit in [1, 3, 8, 50] {
+            store.list_history(limit).unwrap();
+            store.record_history(&track("t4"), 1.0).unwrap();
+            store.record_history(&track("t6"), 2.0).unwrap();
+            store.update_playback_position("t2", 3.0).unwrap();
+            store
+                .record_history(&track(&format!("new{limit}")), 4.0)
+                .unwrap();
+            assert_cache_matches_database(&store, limit);
+        }
+        assert_eq!(store.list_history(50).unwrap().len(), 12);
+
+        // A row whose key differs from the ID inside its JSON is a row of its own.
+        store
+            .conn
+            .lock()
+            .execute(
+                "UPDATE history SET item_id = 'moved' WHERE item_id = 't1'",
+                [],
+            )
+            .unwrap();
+        store.list_history(50).unwrap();
+        store.record_history(&track("t1"), 5.0).unwrap();
+        assert_eq!(assert_cache_matches_database(&store, 50).0.len(), 13);
+    }
+
+    #[test]
+    fn deletes_and_prunes_reach_cached_lists() {
+        let store = ZefluxStore::open_in_memory().unwrap();
+        for i in 0..6 {
+            store.record_history(&track(&format!("t{i}")), 0.0).unwrap();
+        }
+        let mix = store.create_playlist("Mix", None).unwrap();
+        store
+            .append_playlist_items_dedup(&mix.id, &[track("a"), track("b")])
+            .unwrap();
+        read_cached_lists(&store, 10);
+        read_cached_lists(&store, 10);
+
+        assert_eq!(store.prune_history(4).unwrap(), 2);
+        assert_eq!(assert_cache_matches_database(&store, 10).0.len(), 4);
+        read_cached_lists(&store, 10);
+        assert!(store.remove_history_item("t0").unwrap());
+        assert_eq!(assert_cache_matches_database(&store, 10).0.len(), 3);
+        read_cached_lists(&store, 10);
+        store.clear_history().unwrap();
+        assert!(store.list_history(10).unwrap().is_empty());
+        store.record_history(&track("again"), 0.0).unwrap();
+        assert_eq!(assert_cache_matches_database(&store, 10).0.len(), 1);
+
+        // Tracks are kept for the playlist read last, never for the one read next.
+        let other = store.create_playlist("Other", None).unwrap();
+        store.add_to_playlist(&other.id, &track("c")).unwrap();
+        for _ in 0..3 {
+            assert_eq!(store.list_playlist_items(&mix.id).unwrap().len(), 2);
+        }
+        assert_eq!(store.list_playlist_items(&other.id).unwrap()[0].id, "c");
+        for _ in 0..3 {
+            store.list_playlist_items(&mix.id).unwrap();
+        }
+        assert!(store.delete_playlist(&mix.id).unwrap());
+        assert_eq!(store.list_playlists().unwrap().len(), 1);
+        assert!(store.list_playlist_items(&mix.id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn failed_writes_leave_cached_lists_matching_the_database() {
+        let store = ZefluxStore::open_in_memory().unwrap();
+        store.record_history(&track("a"), 1.0).unwrap();
+        let mix = store.create_playlist("Mix", None).unwrap();
+        store.add_to_playlist(&mix.id, &track("a")).unwrap();
+        // The first trigger fails the commit of an insert that itself succeeded, the second
+        // one a transaction that already changed rows.
+        store
+            .conn
+            .lock()
+            .execute_batch(
+                "CREATE TABLE guard (
+                     id TEXT REFERENCES playlists(id) DEFERRABLE INITIALLY DEFERRED
+                 );
+                 CREATE TRIGGER fail_commit AFTER INSERT ON history
+                     BEGIN INSERT INTO guard VALUES ('missing'); END;
+                 CREATE TRIGGER fail_insert BEFORE INSERT ON playlist_items
+                     WHEN NEW.item_id = 'bad'
+                     BEGIN SELECT RAISE(ABORT, 'rejected'); END;",
+            )
+            .unwrap();
+        let before = read_cached_lists(&store, 10);
+        read_cached_lists(&store, 10);
+
+        assert!(store.record_history(&track("b"), 1.0).is_err());
+        assert!(store
+            .append_playlist_items_dedup(&mix.id, &[track("good"), track("bad")])
+            .is_err());
+        assert_eq!(assert_cache_matches_database(&store, 10), before);
+    }
+
+    #[test]
+    fn repeated_subscription_upserts_write_only_changes_and_merge_like_sqlite() {
+        let store = ZefluxStore::open_in_memory().unwrap();
+        store.upsert_subscription(&channel("UC1", "Beta")).unwrap();
+        store.upsert_subscription(&channel("UC2", "alpha")).unwrap();
+        let before = store.list_subscriptions().unwrap();
+        let changes = |store: &ZefluxStore| store.conn.lock().total_changes();
+
+        let written = changes(&store);
+        let mut sparse = channel("UC1", "Beta");
+        sparse.handle = None;
+        sparse.subscribed_at = 5;
+        store.upsert_subscription(&sparse).unwrap();
+        assert_eq!(changes(&store), written);
+        assert_eq!(store.list_subscriptions().unwrap(), before);
+
+        // Merged in place: a missing handle keeps the stored one.
+        sparse.unread = false;
+        sparse.avatar_url = Some("https://example.invalid/a.jpg".into());
+        store.upsert_subscription(&sparse).unwrap();
+        assert_eq!(changes(&store), written + 1);
+        let merged = assert_cache_matches_database(&store, 0).1;
+        assert_eq!(merged[1].handle.as_deref(), Some("@UC1"));
+        assert_eq!(merged[1].subscribed_at, 1_700_000_000);
+        assert!(!merged[1].unread);
+
+        // A new name moves the row.
+        read_cached_lists(&store, 0);
+        store.upsert_subscription(&channel("UC1", "Aaron")).unwrap();
+        assert_eq!(assert_cache_matches_database(&store, 0).1[0].name, "Aaron");
     }
 }

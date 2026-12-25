@@ -1,4 +1,5 @@
 use crate::innertube::is_valid_video_id;
+use crate::json::JsonDoc;
 use anyhow::{anyhow, bail, Context, Result};
 use reqwest::Client;
 use serde::de::DeserializeOwned;
@@ -157,6 +158,9 @@ pub fn shared_http_client() -> Client {
     SHARED_HTTP_CLIENT.get_or_init(build_http_client).clone()
 }
 
+/// First allocation for bodies of unknown length; compressed responses never announce theirs.
+const UNKNOWN_BODY_CAPACITY: usize = 64 * 1024;
+
 /// Stream an HTTP response body into memory while enforcing a hard `max_bytes` ceiling.
 /// Checks `Content-Length` upfront AND enforces the cap on every incoming chunk.
 pub async fn read_bounded_bytes(
@@ -173,8 +177,8 @@ pub async fn read_bounded_bytes(
 
     let initial_cap = resp
         .content_length()
-        .map(|n| (n as usize).min(max_bytes).min(256 * 1024))
-        .unwrap_or(0);
+        .map_or(UNKNOWN_BODY_CAPACITY, |n| n as usize)
+        .min(max_bytes);
     let mut buf = Vec::with_capacity(initial_cap);
 
     while let Some(chunk) = resp
@@ -204,6 +208,12 @@ pub async fn read_bounded_json<T: DeserializeOwned>(
 ) -> Result<T> {
     let bytes = read_bounded_bytes(resp, max_bytes).await?;
     serde_json::from_slice(&bytes).context("HTTP response JSON decode failed")
+}
+
+/// Stream and index an HTTP JSON response within `max_bytes` for the InnerTube parsers.
+pub(crate) async fn read_bounded_doc(resp: reqwest::Response, max_bytes: usize) -> Result<JsonDoc> {
+    let bytes = read_bounded_bytes(resp, max_bytes).await?;
+    JsonDoc::parse(bytes).context("HTTP response JSON decode failed")
 }
 
 /// Captured output from a bounded, timeout-enforced subprocess invocation.
@@ -278,18 +288,13 @@ pub async fn run_command_with_timeout(
 }
 
 async fn drain_bounded<R: AsyncRead + Unpin>(mut reader: R, max_bytes: usize) -> Result<Vec<u8>> {
-    let mut out = Vec::new();
-    let mut chunk = [0u8; 8192];
-    loop {
-        let n = reader.read(&mut chunk).await?;
-        if n == 0 {
-            break;
-        }
-        let remaining = max_bytes.saturating_sub(out.len());
-        if remaining > 0 {
-            out.extend_from_slice(&chunk[..n.min(remaining)]);
-        }
-    }
+    let mut out = Vec::with_capacity(8 * 1024);
+    (&mut reader)
+        .take(max_bytes as u64)
+        .read_to_end(&mut out)
+        .await?;
+    // Keep reading past the limit so the child never blocks on a full pipe.
+    tokio::io::copy(&mut reader, &mut tokio::io::sink()).await?;
     Ok(out)
 }
 

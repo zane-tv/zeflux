@@ -12,7 +12,7 @@
 
 Zeflux rejects the generic "dark gray grid of thumbnails with neon green bars" template shared by mainstream media players. Instead, Zeflux behaves like a **physical acoustic & optical instrument** (inspired by Dieter Rams' Braun audio hardware, ElevenLabs' Bauhaus print restraint, and film cinema projection rooms):
 
-1. **97% Achromatic Chrome, 100% Chromatic Sound & Film:** Navigation, borders, text, and controls remain strictly warm achromatic (`Eggshell / Taupe / Stone / Ink` in Light; `Obsidian / Basalt / Charcoal / Chalk` in Cinema). Color enters the frame exclusively through **artwork, video frames, and the 5 GPU audio-reactive visuals**.
+1. **97% Achromatic Chrome, 100% Chromatic Sound & Film:** Navigation, borders, text, and controls remain strictly warm achromatic (`Eggshell / Taupe / Stone / Ink` in Light; `Obsidian / Basalt / Charcoal / Chalk` in Cinema). Color enters the frame exclusively through **artwork, video frames, and the audio-reactive visuals**.
 2. **Dual-Atmosphere Optical Morph:**
    - **Editorial Studio (Light — Default for Watch Browse, Listen Browse, Library, and Light Audio Studio):** Feels like archival cream paper (`#fdfcfc`), crisp black ink (`#000000`), hairline `1px` warm stone dividers (`#ebe8e4`), zero heavy drop shadows.
    - **Obsidian Cinema (Dark — Automatic on Cinema Video Stage, Fullscreen Visualizer, and Cinema Audio Studio):** Morphs via a `520ms` GPU optical exposure/iris transition into warm filmic obsidian (`#0b0a09`) with a real-time perimeter **Ambient Cinema Aura** extracted from the active video/album artwork and subtle blue-noise film grain (`2.5%` opacity).
@@ -52,8 +52,8 @@ Zeflux rejects the generic "dark gray grid of thumbnails with neon green bars" t
 
 | Name | Hex | Token | Role |
 |---|---|---|---|
-| **Violet Spark** | `#0447ff` | `--spark-violet` | Primary shader energy band (sub-bass / core refraction in Resonant Orb, Silk Ribbon, Contour) |
-| **Ember Orange** | `#ff4704` | `--spark-ember` | High-energy harmonic spark (vocal peak / beat onset dispersion in Orb, Silk Ribbon, active waveform spark) |
+| **Violet Spark** | `#0447ff` | `--spark-violet` | Low end of the spectrum in every visual (sub-bass / core refraction in Orb, bass in Pulse, Ridge and Grille) |
+| **Ember Orange** | `#ff4704` | `--spark-ember` | High end of the spectrum and beat onsets (Orb dispersion, treble in Pulse, Ridge and Grille), active waveform spark |
 | **Rose Harmonic** | `#ff3d8b` | `--spark-rose` | Mid-harmonic blend bridge inside multi-gradient shader spheres only |
 | **Sponsor Skip Mint** | `#12a574` | `--semantic-sponsor` | Subtle 3px segment marker on the Tactile Waveform Scrubber indicating SponsorBlock segments |
 | **Live Signal** | `#e53935` | `--semantic-live` | Tiny `6px` dot exclusively on live-stream badges and active recording/mic-tap indicator |
@@ -79,7 +79,7 @@ Zeflux displays English, Vietnamese (full stacked diacritics), and CJK YouTube t
 | Token | Size | Weight | Line Height | Letter Spacing | Usage |
 |---|---|---|---|---|---|
 | `--text-hero` | `48px` | `300` | `1.08` | `-0.02em` (`-0.96px`) | Editorial Hero title, Full-Stage Track Title |
-| `--text-lyric-active` | `38px` | `300` | `1.22` | `-0.02em` (`-0.76px`) | Kinetic Synced Lyrics (active line) |
+| `--text-lyric` | `31px` at `1100px` wide, scales with the Stage (`22px` – `44px`) | `700` | `1.24` | `0` | Synced Lyrics on the Stage (every line; distance is shown by dimming and defocus, not size) |
 | `--text-heading` | `36px` | `300` | `1.16` | `-0.02em` (`-0.72px`) | Workspace section headings (`Watch`, `Listen`) |
 | `--text-heading-sm` | `28px` | `300` | `1.18` | `-0.02em` (`-0.56px`) | Stage video title, Album modal title |
 | `--text-subheading` | `18px` | `400` | `1.45` | `0` | Curated row titles, Queue/Inspector headers |
@@ -149,15 +149,18 @@ Zeflux avoids heavy muddy drop shadows. Depth is communicated via **surface step
 
 ---
 
-## 6. Five Signature Audio-Reactive GPU Visual Systems
+## 6. Signature Audio Visual Systems
 
 | # | Visual Name | Where Used | Acoustic Mapping (Real-Time FFT) | Dual-Atmosphere Adaptation |
 |---|---|---|---|---|
-| **1** | **Resonant Chromatic Orb** | Audio Studio Scene 1 & Quick Picks | `Sub-bass (20–80Hz)` warps liquid SDF radius; `Mid/Vocal` drives internal curl swirl; `Beat Onset` triggers RGB Fresnel chromatic dispersion | Light: Luminous ink-refraction & `#0447ff`/`#ff4704` glass sphere floating on `#fdfcfc` paper. Cinema: Glowing radiant nebula orb casting soft bloom on `#0b0a09` |
-| **2** | **Silk Harmonic Ribbon** | Audio Studio Scene 2 & Transition Veil | 6 layered cubic spline strands mapped to 6 Bark frequency bands; `Vocal Presence` lifts central amplitude; `Treble` drives shimmer velocity | Light: Deep indigo/ember translucent ink-silk ribbons on warm eggshell. Cinema: Luminous additive optical filaments with subtle persistence trail |
-| **3** | **Tactile Waveform Scrubber** | Always-on in Floating Capsule, Stage Bar & Menu Bar | Full-track amplitude envelope + live playhead energy halo + beat pulse on active bar + SponsorBlock mint segments + chapter magnetic detents | Light: Stone `#dcd8d2` unplayed, Ink `#000000` played, Ember `#ff4704` live cursor spark. Cinema: `#2e2b27` unplayed, Chalk `#f7f5f2` played, glowing spark tip |
-| **4** | **Ambient Cinema Aura & Reactive Grain** | Cinema Video Stage | Downsampled 16×9 perimeter frame color extraction (temporally smoothed) + subtle `Sub-bass` breathing expansion (`±3%`) + blue-noise film grain | Activates automatically in Obsidian Cinema; smoothly fades to `0%` opacity when morphing back to Editorial Light |
-| **5** | **Kinetic Lyrics & Bauhaus Contour Field** | Audio Studio Scenes 3 & 4 (can layer together) | **Contour:** 2D Perlin topographic elevation rings displaced by bass/mids. **Lyrics:** Active line scales `1.0 → 1.04` with vocal RMS luminance & optical depth-of-field blur on distant lines | Light: Fine hairline charcoal topography & stark black whisper-300 lyrics. Cinema: Soft luminous contour wireframes & glowing chalk lyrics with subtle orb backdrop |
+| **1** | **Resonant Chromatic Orb** | Audio Studio, `Orb` scene (shader) | `Sub-bass (20–80Hz)` warps liquid SDF radius; `Mid/Vocal` drives internal curl swirl; `Beat Onset` triggers RGB Fresnel chromatic dispersion | Light: Luminous ink-refraction & `#0447ff`/`#ff4704` glass sphere floating on `#fdfcfc` paper. Cinema: Glowing radiant nebula orb casting soft bloom on `#0b0a09` |
+| **2** | **Polar Aurora** | Audio Studio, `Aurora` scene (shader) | 64 Bark bands set curtain brightness across the sky; `RMS` and `Vocal` lift the overall glow; `Sub-bass` ripples the mirror lake; beat onsets flare ember along the lower folds | Light: Translucent prism curtains over a misty horizon. Cinema: Raymarched curtains above a dark lake with a micro-starfield |
+| **3** | **Pulse** | Audio Studio, `Pulse` scene (vector) | 64 Bark bands form a radial needle crown with falling peak caps around the album disc; beats launch shockwaves; the bezel arc shows track progress | Light: Ink, cobalt and ember print of a precision dial. Cinema: Jewel-lit instrument. Glass: floats on the wallpaper |
+| **4** | **Ridge** | Audio Studio, `Ridge` scene (vector) | Recent spectrum history recedes as stacked ridgelines, newest in front; bass at the centre, treble at the edges; beats travel back through the rows | Light: Printed terrain on eggshell. Cinema: Luminous contour lines on obsidian. Glass: lines only, no slab |
+| **5** | **Grille** | Audio Studio, `Grille` scene (vector) | Loudspeaker perforations swell as sound travels outward from the centre: radius is time since the sound, angle is frequency | Light: Ink dots on paper. Cinema: Lit perforations. Glass: dots only |
+| **6** | **Tactile Waveform Scrubber** | Always-on in Floating Capsule, Stage Bar & Menu Bar | Full-track amplitude envelope + live playhead energy halo + beat pulse on active bar + SponsorBlock mint segments + chapter magnetic detents | Light: Stone `#dcd8d2` unplayed, Ink `#000000` played, Ember `#ff4704` live cursor spark. Cinema: `#2e2b27` unplayed, Chalk `#f7f5f2` played, glowing spark tip |
+| **7** | **Ambient Cinema Aura & Reactive Grain** | Cinema Video Stage | Downsampled 16×9 perimeter frame color extraction (temporally smoothed) + subtle `Sub-bass` breathing expansion (`±3%`) + blue-noise film grain | Activates automatically in Obsidian Cinema; smoothly fades to `0%` opacity when morphing back to Editorial Light |
+| **8** | **Synced Lyrics** | Audio Studio, `Lyrics` scene | Follows the track clock, not the spectrum: the active line fills from left to right as it is sung, later lines dim and defocus with distance | Same in every atmosphere: large square cover and white text on a dark wash taken from the artwork |
 
 ---
 
@@ -213,7 +216,7 @@ pub fn lerp_palette(light: &ZefluxPalette, cinema: &ZefluxPalette, t: f32) -> Ze
 ## 9. Do's and Don'ts
 
 ### Do
-- Keep UI chrome 97% warm achromatic in both atmospheres; let video frames, album art, and the 5 audio-reactive GPU shaders carry all chromatic richness.
+- Keep UI chrome 97% warm achromatic in both atmospheres; let video frames, album art, and the audio-reactive visuals carry all chromatic richness.
 - Use `300` light weight with `-0.02em` tracking for all display titles (`≥28px`), and `Inter 400/500` for UI copy.
 - Keep all buttons, tabs, filter chips, and the Floating Playback Capsule strictly `9999px` pill-shaped.
 - Apply `tabular-nums` on every timecode, frequency label, bitrate badge, and queue duration.

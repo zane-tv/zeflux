@@ -1,11 +1,18 @@
 use crate::icons::{render_icon, IconKind};
 use crate::loading::{render_card_grid_skeleton, render_liquid_arc_spinner};
 use crate::motion::{ease_out_cubic, stagger_progress};
+use crate::shared_list::Entry;
 use crate::state::{
     format_views, ContextMenuOrigin, FeedState, ScrollTarget, SortMenuTarget, ZefluxAppShell,
 };
 use crate::text::clean_clamp;
 use crate::tooltip::zeflux_tooltip;
+use crate::views::action_pill::{render_action_pill, PillButton, PillLook};
+use crate::views::lists::{
+    Card, CardDeck, CardSource, MediaRef, CAPTION_AVATAR, CAPTION_AVATAR_GAP, CAPTION_MAX_H,
+    CAPTION_PAD_X, CAPTION_TOP, SUBTITLE_LINE, TITLE_LINE, TITLE_SIZE, TITLE_SUBTITLE_GAP,
+};
+use crate::views::row_window::ListViewport;
 use crate::views::{
     feed_sort_label, grid_16_9_thumb_height, inner_content_w, is_scrolled_past_top_threshold,
     render_back_to_top_pill, render_sort_pill, responsive_continue_cols, responsive_video_cols,
@@ -13,14 +20,11 @@ use crate::views::{
 };
 use gpui::{
     canvas, div, fill, img, linear_color_stop, linear_gradient, point, prelude::*, px, quad, rgb,
-    rgba, size, BorderStyle, Bounds, Context, Corners, Edges, FontWeight, Hsla, MouseButton,
-    ObjectFit, Pixels, Rgba, SharedString,
+    rgba, size, AnyElement, BorderStyle, Bounds, Context, Corners, Edges, ElementId, FontWeight,
+    Hsla, MouseButton, ObjectFit, Pixels, Rgba, SharedString,
 };
-use zeflux_core::{
-    model::format_duration, sort_media_indices_by_feed, FeedSort, MediaItem, PlaybackMode,
-    ZefluxPalette,
-};
-use zeflux_yt::InboxItem;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use zeflux_core::{model::format_duration, FeedSort, MediaItem, PlaybackMode, ZefluxPalette};
 
 /// Apple TV+ × MUBI × Criterion Editorial Watch Home (#141):
 /// - Full-bleed `360px` Cinema Backdrop Hero with aspect-matched zero-corner-bleed artwork,
@@ -246,7 +250,8 @@ pub fn render_watch_view(
                 })
                 // Main Feed Body OR Smart Subscription Inbox
                 .child(if active_filter == 4 {
-                    render_subscription_inbox_section(shell, inner_w, palette, cx).into_any_element()
+                    render_subscription_inbox_section(shell, content_width, palette, cx)
+                        .into_any_element()
                 } else {
                     match shell.active_watch_feed() {
                         FeedState::Loading => render_card_grid_skeleton(
@@ -498,42 +503,35 @@ pub fn render_watch_view(
                                     )
                                     .into_any_element()
                             } else {
+                                let deck = &shell.lists.watch;
                                 let featured_count = items.len().min(5);
                                 let hero_idx = shell.watch_hero_index % featured_count;
-                                let hero = items[hero_idx].clone();
 
                                 let video_cols = responsive_video_cols(inner_w);
                                 let strip_thumb_h =
                                     grid_16_9_thumb_height(inner_w, video_cols, 16.0);
                                 let grid_thumb_h =
-                                    grid_16_9_thumb_height(inner_w, video_cols, 18.0);
+                                    grid_16_9_thumb_height(inner_w, video_cols, CARD_COL_GAP);
                                 let cont_cols = responsive_continue_cols(inner_w);
 
                                 // Exclude only the active hero item so switching picks keeps the rest alive cleanly
-                                let remaining_raw: Vec<MediaItem> = items
-                                    .iter()
-                                    .enumerate()
-                                    .filter(|(i, _)| *i != hero_idx)
-                                    .map(|(_, it)| it.clone())
-                                    .collect();
-                                let sorted_rem_indices =
-                                    sort_media_indices_by_feed(&remaining_raw, shell.watch_sort);
-                                let remaining: Vec<MediaItem> = sorted_rem_indices
-                                    .into_iter()
-                                    .map(|idx| remaining_raw[idx].clone())
-                                    .collect();
-                                let strip_items: Vec<MediaItem> =
-                                    remaining.iter().take(video_cols).cloned().collect();
-                                let grid_items: Vec<MediaItem> =
-                                    remaining.iter().skip(video_cols).cloned().collect();
+                                let hero_at = deck.position_of(hero_idx).unwrap_or(0);
+                                let below_hero = move |at: usize| at + usize::from(at >= hero_at);
+                                let below_hero_len = items.len() - 1;
+                                let strip_len = below_hero_len.min(video_cols);
+                                let grid_len = below_hero_len - strip_len;
 
-                                let continue_items: Vec<(MediaItem, f64)> = shell
+                                let continue_items: Vec<(MediaRef, f64)> = shell
                                     .history
                                     .iter()
-                                    .filter(|h| !h.item.is_music && h.position_sec > 2.0)
+                                    .enumerate()
+                                    .filter(|(_, h)| !h.item.is_music && h.position_sec > 2.0)
                                     .take(cont_cols)
-                                    .map(|h| (h.item.clone(), h.position_sec))
+                                    .filter_map(|(idx, h)| {
+                                        Some((MediaRef::History(shell.history.entry(idx)?), h.position_sec))
+                                    })
                                     .collect();
+                                let continue_len = continue_items.len();
 
                                 div()
                                     .w_full()
@@ -542,18 +540,20 @@ pub fn render_watch_view(
                                     .flex_col()
                                     .gap(px(34.0))
                                     // 1. Full-Bleed Cinema Backdrop Hero + Ambient Hero Aura Bleed + 5-Pick Switcher
-                                    .child(render_cinema_hero(
-                                        shell,
-                                        &hero,
-                                        hero_idx,
-                                        featured_count,
-                                        inner_w,
-                                        palette,
-                                        cx,
-                                    ))
+                                    .children(items.entry(hero_idx).map(|hero| {
+                                        render_cinema_hero(
+                                            shell,
+                                            hero,
+                                            hero_idx,
+                                            featured_count,
+                                            inner_w,
+                                            palette,
+                                            cx,
+                                        )
+                                    }))
                                     // 2. Continue Watching Resume Filmstrip (1/2/3 cols, 3px Ember progress bar)
-                                    .when(!continue_items.is_empty(), |col| {
-                                        let missing = cont_cols.saturating_sub(continue_items.len());
+                                    .when(continue_len > 0, |col| {
+                                        let missing = cont_cols.saturating_sub(continue_len);
                                         col.child(
                                             div()
                                                 .w_full()
@@ -579,7 +579,7 @@ pub fn render_watch_view(
                                                         .children(continue_items.into_iter().map(
                                                             |(item, pos)| {
                                                                 render_continue_watching_card(
-                                                                    shell, &item, pos, cont_cols,
+                                                                    shell, item, pos, cont_cols,
                                                                     palette, cx,
                                                                 )
                                                             },
@@ -591,8 +591,8 @@ pub fn render_watch_view(
                                         )
                                     })
                                     // 3. Up Next (Frameless Cinema Poster Strip, 1 → 5 cols)
-                                    .when(!strip_items.is_empty(), |col| {
-                                        let missing = video_cols.saturating_sub(strip_items.len());
+                                    .when(strip_len > 0, |col| {
+                                        let missing = video_cols.saturating_sub(strip_len);
                                         col.child(
                                             div()
                                                 .w_full()
@@ -615,34 +615,31 @@ pub fn render_watch_view(
                                                         .flex()
                                                         .flex_row()
                                                         .gap(px(16.0))
-                                                        .children(
-                                                            strip_items
-                                                                .iter()
-                                                                .enumerate()
-                                                                .map(|(idx, item)| {
-                                                                    let p = stagger_progress(
-                                                                        shell.route_enter_elapsed_ms(),
-                                                                        idx,
-                                                                        22.0,
-                                                                        180.0,
-                                                                    );
-                                                                    div()
-                                                                        .flex_1()
-                                                                        .min_w_0()
-                                                                        .pt(px(10.0 * (1.0 - p)))
-                                                                        .opacity(0.35 + 0.65 * p)
-                                                                        .child(render_frameless_video_card(
+                                                        .children((0..strip_len).map(|idx| {
+                                                            let p = stagger_progress(
+                                                                shell.route_enter_elapsed_ms(),
+                                                                idx,
+                                                                22.0,
+                                                                180.0,
+                                                            );
+                                                            div()
+                                                                .flex_1()
+                                                                .min_w_0()
+                                                                .pt(px(10.0 * (1.0 - p)))
+                                                                .opacity(0.35 + 0.65 * p)
+                                                                .children(deck.card(below_hero(idx)).map(
+                                                                    |card| {
+                                                                        render_frameless_video_card(
                                                                             shell,
-                                                                            item,
+                                                                            card,
                                                                             strip_thumb_h,
-                                                                            &format!("strip-{idx}"),
-                                                                            ContextMenuOrigin::General,
-                                                                            false,
+                                                                            ("watch-strip", idx),
                                                                             palette,
                                                                             cx,
-                                                                        ))
-                                                                }),
-                                                        )
+                                                                        )
+                                                                    },
+                                                                ))
+                                                        }))
                                                         .children((0..missing).map(|_| {
                                                             div().flex_1().min_w_0()
                                                         })),
@@ -650,11 +647,32 @@ pub fn render_watch_view(
                                         )
                                     })
                                     // 4. Responsive 1 → 5 Column Frameless Cinema Video Grid
-                                    .when(!grid_items.is_empty(), |col| {
-                                        let rows: Vec<Vec<MediaItem>> = grid_items
-                                            .chunks(video_cols)
-                                            .map(|c| c.to_vec())
-                                            .collect();
+                                    .when(grid_len > 0, |col| {
+                                        let rows = render_card_rows(
+                                            shell,
+                                            deck,
+                                            CardGrid {
+                                                slot: "watch-grid",
+                                                cells: grid_len,
+                                                cols: video_cols,
+                                                content_width,
+                                                thumb_h: grid_thumb_h,
+                                                row_gap: 26.0,
+                                            },
+                                            &ListViewport::new(
+                                                &shell.watch_scroll,
+                                                shell.view_size,
+                                                (
+                                                    active_filter,
+                                                    content_width.to_bits(),
+                                                    continue_len,
+                                                    shell.is_account_session_expired(),
+                                                ),
+                                            ),
+                                            |cell| below_hero(strip_len + cell),
+                                            palette,
+                                            cx,
+                                        );
                                         col.child(
                                             div()
                                                 .w_full()
@@ -676,40 +694,7 @@ pub fn render_watch_view(
                                                         .flex()
                                                         .flex_col()
                                                         .gap(px(26.0))
-                                                        .children(rows.into_iter().enumerate().map(
-                                                            |(r_idx, row_items)| {
-                                                                let missing = video_cols
-                                                                    .saturating_sub(row_items.len());
-                                                                div()
-                                                                    .w_full()
-                                                                    .min_w_0()
-                                                                    .flex()
-                                                                    .flex_row()
-                                                                    .gap(px(18.0))
-                                                                    .children(
-                                                                        row_items
-                                                                            .into_iter()
-                                                                            .enumerate()
-                                                                            .map(|(c_idx, it)| {
-                                                                                render_frameless_video_card(
-                                                                                    shell,
-                                                                                    &it,
-                                                                                    grid_thumb_h,
-                                                                                    &format!(
-                                                                                        "g-{r_idx}-{c_idx}"
-                                                                                    ),
-                                                                                    ContextMenuOrigin::General,
-                                                                                    false,
-                                                                                    palette,
-                                                                                    cx,
-                                                                                )
-                                                                            }),
-                                                                    )
-                                                                    .children((0..missing).map(
-                                                                        |_| div().flex_1().min_w_0(),
-                                                                    ))
-                                                            },
-                                                        )),
+                                                        .children(rows),
                                                 ),
                                         )
                                     })
@@ -890,7 +875,7 @@ fn paint_hero_cinema_scrim(window: &mut gpui::Window, bounds: Bounds<Pixels>, ra
 /// Full-Bleed `360px` Cinema Backdrop Hero + Ambient Hero Aura Bleed + Featured 5-Pick Switcher (#141).
 fn render_cinema_hero(
     shell: &ZefluxAppShell,
-    item: &MediaItem,
+    item: Entry<MediaItem>,
     hero_idx: usize,
     featured_count: usize,
     inner_w: f32,
@@ -902,7 +887,7 @@ fn render_cinema_hero(
     let atmo_t = shell.atmosphere_t;
     let hero_h = if inner_w < 720.0 { 300.0_f32 } else { 360.0_f32 };
     let hero_aspect = (inner_w / hero_h).clamp(1.6, 4.6);
-    let eff_url = ZefluxAppShell::effective_thumbnail_url(item);
+    let eff_url = ZefluxAppShell::effective_thumbnail_url(&item);
     let backdrop = shell.thumbnail_hero_backdrop(eff_url.as_deref(), hero_aspect);
     // Smooth 120Hz spring-morphed ambient hero RGB (#158)
     let aura_rgb = shell.hero_aura_spring.value();
@@ -917,7 +902,7 @@ fn render_cinema_hero(
     let current_backdrop_for_next = backdrop_img.clone();
     let current_backdrop_for_dots = backdrop_img.clone();
 
-    let hero_ch_avatar_url = shell.channel_avatar_for_item(item);
+    let hero_ch_avatar_url = shell.channel_avatar_for_item(&item);
     let hero_ch_avatar = shell.thumbnail_avatar(hero_ch_avatar_url.as_deref());
     let hero_ch_initial = item
         .channel
@@ -926,10 +911,10 @@ fn render_cinema_hero(
         .unwrap_or('·')
         .to_uppercase()
         .to_string();
-    let hero_ch_name = item.channel.clone();
+    let item_ch_name = item.clone();
     let item_ch_open = item.clone();
 
-    let is_subbed = shell.is_item_channel_subscribed(item);
+    let is_subbed = shell.is_item_channel_subscribed(&item);
     let mut meta_parts = vec![clean_clamp(&item.channel, 34)];
     if item.duration_sec > 0.0 {
         meta_parts.push(format_duration(item.duration_sec));
@@ -967,7 +952,7 @@ fn render_cinema_hero(
             cx.listener(move |shell, ev: &gpui::MouseDownEvent, _, cx| {
                 cx.stop_propagation();
                 shell.open_context_menu(
-                    item_ctx.clone(),
+                    MediaItem::clone(&item_ctx),
                     ev.position,
                     ContextMenuOrigin::General,
                     None,
@@ -976,7 +961,7 @@ fn render_cinema_hero(
             }),
         )
         .on_click(cx.listener(move |shell, _, _, cx| {
-            shell.play_item(item_bg_click.clone(), PlaybackMode::CinemaVideo, true, cx);
+            shell.play_item(MediaItem::clone(&item_bg_click), PlaybackMode::CinemaVideo, true, cx);
         }))
         // Layer 1a: Ambient Hero Aura Bleed + Backing Plate + Outgoing Hero Backdrop (320ms optical crossfade #158)
         .child(
@@ -1091,7 +1076,7 @@ fn render_cinema_hero(
                                         .justify_center()
                                         .cursor_pointer()
                                         .tooltip(move |_, cx| {
-                                            zeflux_tooltip(hero_ch_name.clone(), None, pal, cx)
+                                            zeflux_tooltip(item_ch_name.channel.clone(), None, pal, cx)
                                         })
                                         .on_click(cx.listener(move |shell, _, _, cx| {
                                             cx.stop_propagation();
@@ -1176,7 +1161,7 @@ fn render_cinema_hero(
                                         .on_click(cx.listener(move |shell, _, _, cx| {
                                             cx.stop_propagation();
                                             shell.play_item(
-                                                item_watch.clone(),
+                                                MediaItem::clone(&item_watch),
                                                 PlaybackMode::CinemaVideo,
                                                 true,
                                                 cx,
@@ -1212,7 +1197,7 @@ fn render_cinema_hero(
                                         .on_click(cx.listener(move |shell, _, _, cx| {
                                             cx.stop_propagation();
                                             shell.play_item(
-                                                item_audio.clone(),
+                                                MediaItem::clone(&item_audio),
                                                 PlaybackMode::AudioStudio,
                                                 true,
                                                 cx,
@@ -1245,7 +1230,7 @@ fn render_cinema_hero(
                                         })
                                         .on_click(cx.listener(move |shell, _, _, cx| {
                                             cx.stop_propagation();
-                                            shell.open_download_picker(item_dl.clone(), cx);
+                                            shell.open_download_picker(MediaItem::clone(&item_dl), cx);
                                         }))
                                         .child(render_icon(
                                             IconKind::Download,
@@ -1427,19 +1412,50 @@ fn render_cinema_hero(
         )
 }
 
+const POSTER_PILL: PillLook = PillLook {
+    button: 26.0,
+    icon: 13.0,
+    pad: 3.0,
+    inset: 8.0,
+    fill: 0x0b0a09c4,
+    rim: 0xffffff2c,
+    hover: 0xffffff2a,
+};
+
+const CONTINUE_PILL: PillLook = PillLook {
+    button: 24.0,
+    icon: 12.5,
+    pad: 2.0,
+    inset: 6.0,
+    fill: 0x0b0a09b8,
+    rim: 0xffffff26,
+    hover: 0xffffff28,
+};
+
+/// Widest a Continue Watching card gets: a single column just below the two-column breakpoint.
+const CONTINUE_CARD_MAX_W: f32 = 760.0;
+
+fn listen_to_item(shell: &mut ZefluxAppShell, item: &MediaItem, cx: &mut Context<ZefluxAppShell>) {
+    shell.play_item(item.clone(), PlaybackMode::AudioStudio, true, cx);
+}
+
+fn pick_download(shell: &mut ZefluxAppShell, item: &MediaItem, cx: &mut Context<ZefluxAppShell>) {
+    shell.open_download_picker(item.clone(), cx);
+}
+
 /// Sleek `Continue Watching` Resume Card (`1`/`2`/`3` responsive cols) with exact `16:9` thumbnail
 /// (`216×122` / `176×99`), ultra-crisp `3px` Ember `#ff4704` progress bar along the bottom thumbnail edge,
 /// hover-only frosted glass quick-action icons, and clean resume time (`5:14 / 5:23`).
 fn render_continue_watching_card(
     shell: &ZefluxAppShell,
-    item: &MediaItem,
+    item: MediaRef,
     resume_pos: f64,
     cont_cols: usize,
     palette: &ZefluxPalette,
     cx: &mut Context<ZefluxAppShell>,
 ) -> impl IntoElement {
     let s = shell.strings();
-    let eff_url = ZefluxAppShell::effective_thumbnail_url(item);
+    let eff_url = ZefluxAppShell::effective_thumbnail_url(&item);
     let thumb = shell.thumbnail_image(eff_url.as_deref());
     let (thumb_w, thumb_h) = if cont_cols >= 3 {
         (176.0_f32, 99.0_f32)
@@ -1462,15 +1478,11 @@ fn render_continue_watching_card(
     };
 
     let item_play = item.clone();
-    let item_audio = item.clone();
-    let item_dl = item.clone();
     let item_ctx = item.clone();
-    let id = item.id.clone();
-    let grp = SharedString::from(format!("cont-grp-{id}"));
-    let pal = *palette;
+    let grp = SharedString::new_static("watch-cont");
 
     div()
-        .id(SharedString::from(format!("watch-cont-{id}")))
+        .id(SharedString::from(format!("watch-cont-{}", item.id)))
         .group(grp.clone())
         .flex_1()
         .min_w_0()
@@ -1490,7 +1502,7 @@ fn render_continue_watching_card(
             cx.listener(move |shell, ev: &gpui::MouseDownEvent, _, cx| {
                 cx.stop_propagation();
                 shell.open_context_menu(
-                    item_ctx.clone(),
+                    MediaItem::clone(&item_ctx),
                     ev.position,
                     ContextMenuOrigin::History,
                     (resume_pos >= 1.0).then_some(resume_pos),
@@ -1499,7 +1511,7 @@ fn render_continue_watching_card(
             }),
         )
         .on_click(cx.listener(move |shell, _, _, cx| {
-            shell.play_item(item_play.clone(), PlaybackMode::CinemaVideo, true, cx);
+            shell.play_item(MediaItem::clone(&item_play), PlaybackMode::CinemaVideo, true, cx);
             if resume_pos > 2.0 {
                 shell.seek_to(resume_pos, cx);
             }
@@ -1524,71 +1536,32 @@ fn render_continue_watching_card(
                             .object_fit(ObjectFit::Cover),
                     )
                 })
-                // Hover-only top-right frosted glass quick-action icons
-                .child(
-                    div()
-                        .absolute()
-                        .top(px(6.0))
-                        .right(px(6.0))
-                        .p(px(2.0))
-                        .rounded_full()
-                        .bg(rgba(0x0b0a09b8))
-                        .border_1()
-                        .border_color(rgba(0xffffff26))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(2.0))
-                        .opacity(0.0)
-                        .group_hover(grp, |st| st.opacity(1.0))
-                        .child(
-                            div()
-                                .id(SharedString::from(format!("watch-cont-aud-{id}")))
-                                .w(px(24.0))
-                                .h(px(24.0))
-                                .rounded_full()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .hover(|st| st.bg(rgba(0xffffff28)))
-                                .tooltip(move |_, cx| zeflux_tooltip(s.audio, None, pal, cx))
-                                .on_click(cx.listener(move |shell, _, _, cx| {
-                                    cx.stop_propagation();
-                                    shell.play_item(
-                                        item_audio.clone(),
-                                        PlaybackMode::AudioStudio,
-                                        true,
-                                        cx,
-                                    );
-                                }))
-                                .child(render_icon(
-                                    IconKind::AudioWave,
-                                    px(12.5),
-                                    rgba(0xfdfcfcff).into(),
-                                )),
-                        )
-                        .child(
-                            div()
-                                .id(SharedString::from(format!("watch-cont-dl-{id}")))
-                                .w(px(24.0))
-                                .h(px(24.0))
-                                .rounded_full()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .hover(|st| st.bg(rgba(0xffffff28)))
-                                .tooltip(move |_, cx| zeflux_tooltip(s.download, None, pal, cx))
-                                .on_click(cx.listener(move |shell, _, _, cx| {
-                                    cx.stop_propagation();
-                                    shell.open_download_picker(item_dl.clone(), cx);
-                                }))
-                                .child(render_icon(
-                                    IconKind::Download,
-                                    px(12.5),
-                                    rgba(0xfdfcfcff).into(),
-                                )),
-                        ),
-                )
+                .child(render_action_pill(
+                    &CONTINUE_PILL,
+                    grp,
+                    Edges {
+                        top: 10.0,
+                        right: CONTINUE_CARD_MAX_W,
+                        bottom: thumb_h + 10.0,
+                        left: thumb_w + 10.0,
+                    },
+                    &item,
+                    [
+                        PillButton {
+                            id: "watch-cont-aud",
+                            icon: IconKind::AudioWave,
+                            tip: s.audio,
+                            run: listen_to_item,
+                        },
+                        PillButton {
+                            id: "watch-cont-dl",
+                            icon: IconKind::Download,
+                            tip: s.download,
+                            run: pick_download,
+                        },
+                    ],
+                    cx,
+                ))
                 // Ultra-crisp 3px Ember #ff4704 luminous progress bar flush along bottom edge
                 .child(
                     div()
@@ -1660,60 +1633,33 @@ fn render_continue_watching_card(
 /// - Top: exact `16:9` `rounded(px(16.))` poster with subtle specular hairline border brightening on hover,
 ///   bottom-right duration pill, and Hover-Only Frosted Glass Quick-Action Pill (`AudioWave` / `QueueAdd` / `Download`).
 /// - Bottom: zero box border, `pt(px(10.))`, clean 2-line title + quiet single-line `channel · views · published`.
-#[allow(clippy::too_many_arguments)]
-pub fn render_frameless_video_card(
+fn render_frameless_video_card(
     shell: &ZefluxAppShell,
-    item: &MediaItem,
+    card: Card,
     thumb_h: f32,
-    tag: &str,
-    origin: ContextMenuOrigin,
-    dimmed_seen: bool,
+    (slot, position): (&'static str, usize),
     palette: &ZefluxPalette,
     cx: &mut Context<ZefluxAppShell>,
 ) -> impl IntoElement {
     let s = shell.strings();
-    let eff_url = ZefluxAppShell::effective_thumbnail_url(item);
-    let thumb = shell.thumbnail_image(eff_url.as_deref());
-    let ch_avatar_url = shell.channel_avatar_for_item(item);
-    let ch_avatar_img = shell.thumbnail_avatar(ch_avatar_url.as_deref());
-    let ch_initial = item
-        .channel
-        .chars()
-        .next()
-        .unwrap_or('·')
-        .to_uppercase()
-        .to_string();
-    let ch_name_tip = item.channel.clone();
-    let item_ch_click = item.clone();
+    let Card { item, face, origin, dimmed } = card;
+    let thumb = shell.thumbnail_image(face.thumbnail_url.as_deref());
+    let ch_avatar_img = shell.thumbnail_avatar(face.avatar_url.as_deref());
     let pal = *palette;
 
-    let mut sub_parts = vec![clean_clamp(&item.channel, 28)];
-    if let Some(v) = item.view_count {
-        sub_parts.push(format!("{} views", format_views(v)));
-    }
-    if let Some(ref pub_txt) = item.published_text {
-        if !pub_txt.is_empty() {
-            sub_parts.push(pub_txt.clone());
-        }
-    }
-    let subtitle = sub_parts.join(" · ");
-
+    let item_ch_tip = item.clone();
+    let item_ch_click = item.clone();
     let item_play = item.clone();
-    let item_audio = item.clone();
-    let item_q = item.clone();
-    let item_dl = item.clone();
     let item_ctx = item.clone();
-    let id = item.id.clone();
-    let grp = SharedString::from(format!("vid-grp-{tag}-{id}"));
+    let grp = SharedString::new_static("video-card");
     let is_inbox = matches!(origin, ContextMenuOrigin::Inbox);
-    let seen_id = item.id.clone();
 
     div()
-        .id(SharedString::from(format!("watch-card-{tag}-{id}")))
+        .id(card_element_id(slot, position, &item.id))
         .group(grp.clone())
         .flex_1()
         .min_w_0()
-        .opacity(if dimmed_seen { 0.56 } else { 1.0 })
+        .opacity(if dimmed { 0.56 } else { 1.0 })
         .flex()
         .flex_col()
         .cursor_pointer()
@@ -1721,14 +1667,20 @@ pub fn render_frameless_video_card(
             MouseButton::Right,
             cx.listener(move |shell, ev: &gpui::MouseDownEvent, _, cx| {
                 cx.stop_propagation();
-                shell.open_context_menu(item_ctx.clone(), ev.position, origin.clone(), None, cx);
+                shell.open_context_menu(
+                    MediaItem::clone(&item_ctx),
+                    ev.position,
+                    origin.clone(),
+                    None,
+                    cx,
+                );
             }),
         )
         .on_click(cx.listener(move |shell, _, _, cx| {
             if is_inbox {
-                shell.mark_inbox_item_seen(&seen_id, cx);
+                shell.mark_inbox_item_seen(&item_play.id, cx);
             }
-            shell.play_item(item_play.clone(), PlaybackMode::CinemaVideo, true, cx);
+            shell.play_item(MediaItem::clone(&item_play), PlaybackMode::CinemaVideo, true, cx);
         }))
         // 1. Frameless Exact 16:9 Cinema Poster (`rounded(16px)`) + Hover-Only Frosted Glass Quick-Action Pill
         .child(
@@ -1752,96 +1704,40 @@ pub fn render_frameless_video_card(
                             .object_fit(ObjectFit::Cover),
                     )
                 })
-                // Hover-Only Top-Right Frosted Glass Quick-Action Pill (hidden completely at rest!)
-                .child(
-                    div()
-                        .absolute()
-                        .top(px(8.0))
-                        .right(px(8.0))
-                        .p(px(3.0))
-                        .rounded_full()
-                        .bg(rgba(0x0b0a09c4))
-                        .border_1()
-                        .border_color(rgba(0xffffff2c))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(2.0))
-                        .opacity(0.0)
-                        .group_hover(grp, |st| st.opacity(1.0))
-                        .child(
-                            div()
-                                .id(SharedString::from(format!("card-aud-{tag}-{id}")))
-                                .w(px(26.0))
-                                .h(px(26.0))
-                                .rounded_full()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .hover(|st| st.bg(rgba(0xffffff2a)))
-                                .tooltip(move |_, cx| zeflux_tooltip(s.audio, None, pal, cx))
-                                .on_click(cx.listener(move |shell, _, _, cx| {
-                                    cx.stop_propagation();
-                                    shell.play_item(
-                                        item_audio.clone(),
-                                        PlaybackMode::AudioStudio,
-                                        true,
-                                        cx,
-                                    );
-                                }))
-                                .child(render_icon(
-                                    IconKind::AudioWave,
-                                    px(13.0),
-                                    rgba(0xfdfcfcff).into(),
-                                )),
-                        )
-                        .child(
-                            div()
-                                .id(SharedString::from(format!("card-q-{tag}-{id}")))
-                                .w(px(26.0))
-                                .h(px(26.0))
-                                .rounded_full()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .hover(|st| st.bg(rgba(0xffffff2a)))
-                                .tooltip(move |_, cx| {
-                                    zeflux_tooltip(s.tt_add_to_queue, None, pal, cx)
-                                })
-                                .on_click(cx.listener(move |shell, _, _, cx| {
-                                    cx.stop_propagation();
-                                    shell.enqueue_item(item_q.clone(), cx);
-                                }))
-                                .child(render_icon(
-                                    IconKind::QueueAdd,
-                                    px(13.0),
-                                    rgba(0xfdfcfcff).into(),
-                                )),
-                        )
-                        .child(
-                            div()
-                                .id(SharedString::from(format!("card-dl-{tag}-{id}")))
-                                .w(px(26.0))
-                                .h(px(26.0))
-                                .rounded_full()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .hover(|st| st.bg(rgba(0xffffff2a)))
-                                .tooltip(move |_, cx| zeflux_tooltip(s.download, None, pal, cx))
-                                .on_click(cx.listener(move |shell, _, _, cx| {
-                                    cx.stop_propagation();
-                                    shell.open_download_picker(item_dl.clone(), cx);
-                                }))
-                                .child(render_icon(
-                                    IconKind::Download,
-                                    px(13.0),
-                                    rgba(0xfdfcfcff).into(),
-                                )),
-                        ),
-                )
+                .child(render_action_pill(
+                    &POSTER_PILL,
+                    grp,
+                    Edges {
+                        top: 4.0,
+                        right: 4.0,
+                        bottom: thumb_h + CAPTION_MAX_H,
+                        left: thumb_h * 16.0 / 9.0 + 4.0,
+                    },
+                    &item,
+                    [
+                        PillButton {
+                            id: "card-aud",
+                            icon: IconKind::AudioWave,
+                            tip: s.audio,
+                            run: listen_to_item,
+                        },
+                        PillButton {
+                            id: "card-q",
+                            icon: IconKind::QueueAdd,
+                            tip: s.tt_add_to_queue,
+                            run: |shell, item, cx| shell.enqueue_item(item.clone(), cx),
+                        },
+                        PillButton {
+                            id: "card-dl",
+                            icon: IconKind::Download,
+                            tip: s.download,
+                            run: pick_download,
+                        },
+                    ],
+                    cx,
+                ))
                 // Clean Duration / Live Badge Bottom-Right
-                .when(item.is_live || item.duration_sec > 0.0, |d| {
+                .when_some(face.badge.clone(), |d, badge| {
                     d.child(
                         div()
                             .absolute()
@@ -1858,11 +1754,7 @@ pub fn render_frameless_video_card(
                             .text_size(px(10.5))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(rgba(0xf7f5f2ff))
-                            .child(if item.is_live {
-                                "LIVE".to_string()
-                            } else {
-                                format_duration(item.duration_sec)
-                            }),
+                            .child(badge),
                     )
                 }),
         )
@@ -1871,18 +1763,18 @@ pub fn render_frameless_video_card(
             div()
                 .w_full()
                 .min_w_0()
-                .pt(px(10.0))
-                .px(px(2.0))
+                .pt(px(CAPTION_TOP))
+                .px(px(CAPTION_PAD_X))
                 .flex()
                 .flex_row()
                 .items_start()
-                .gap(px(10.0))
+                .gap(px(CAPTION_AVATAR_GAP))
                 // Clickable 28×28 Circular Real Channel Avatar -> opens Editorial Channel Page!
                 .child(
                     div()
-                        .id(SharedString::from(format!("card-ch-av-{tag}-{id}")))
-                        .w(px(28.0))
-                        .h(px(28.0))
+                        .id("card-ch-av")
+                        .w(px(CAPTION_AVATAR))
+                        .h(px(CAPTION_AVATAR))
                         .mt(px(2.0))
                         .flex_none()
                         .rounded_full()
@@ -1896,7 +1788,7 @@ pub fn render_frameless_video_card(
                         .cursor_pointer()
                         .hover(|st| st.border_color(palette.border_strong))
                         .tooltip(move |_, cx| {
-                            zeflux_tooltip(ch_name_tip.clone(), None, pal, cx)
+                            zeflux_tooltip(item_ch_tip.channel.clone(), None, pal, cx)
                         })
                         .on_click(cx.listener(move |shell, _, _, cx| {
                             cx.stop_propagation();
@@ -1913,7 +1805,7 @@ pub fn render_frameless_video_card(
                                 .text_size(px(11.0))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(palette.text_secondary)
-                                .child(ch_initial)
+                                .child(channel_initial(&item.channel))
                                 .into_any_element()
                         }),
                 )
@@ -1923,17 +1815,17 @@ pub fn render_frameless_video_card(
                         .min_w_0()
                         .flex()
                         .flex_col()
-                        .gap(px(4.0))
+                        .gap(px(TITLE_SUBTITLE_GAP))
                         .child(
                             div()
                                 .w_full()
                                 .min_w_0()
                                 .line_clamp(2)
-                                .text_size(px(14.0))
-                                .line_height(px(19.5))
+                                .text_size(px(TITLE_SIZE))
+                                .line_height(px(TITLE_LINE))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(palette.text_primary)
-                                .child(clean_clamp(&item.title, 76)),
+                                .child(face.title.clone()),
                         )
                         .child(
                             div()
@@ -1941,22 +1833,90 @@ pub fn render_frameless_video_card(
                                 .min_w_0()
                                 .line_clamp(1)
                                 .text_size(px(12.0))
-                                .line_height(px(16.5))
+                                .line_height(px(SUBTITLE_LINE))
                                 .text_color(palette.text_muted)
-                                .child(subtitle),
+                                .child(face.subtitle.clone()),
                         ),
                 ),
         )
 }
 
+/// Identity of a card slot: a new item in the same slot must not inherit hover or press state.
+fn card_element_id(slot: &'static str, position: usize, item_id: &str) -> ElementId {
+    let mut hasher = DefaultHasher::new();
+    (position, item_id).hash(&mut hasher);
+    ElementId::NamedInteger(SharedString::new_static(slot), hasher.finish())
+}
+
+fn channel_initial(channel: &str) -> String {
+    channel.chars().next().unwrap_or('·').to_uppercase().to_string()
+}
+
+/// Shape of a responsive card grid that shares one scroll container with the sections above it.
+pub struct CardGrid {
+    pub slot: &'static str,
+    pub cells: usize,
+    pub cols: usize,
+    pub content_width: f32,
+    pub thumb_h: f32,
+    pub row_gap: f32,
+}
+
+/// Horizontal gap between the cards of a grid row.
+pub const CARD_COL_GAP: f32 = 18.0;
+
+/// Flex rows of a card grid, limited to what `view` can show. `at` maps a grid cell to its display
+/// position in `deck`.
+pub fn render_card_rows<T: CardSource, S: Copy + PartialEq>(
+    shell: &ZefluxAppShell,
+    deck: &CardDeck<T, S>,
+    grid: CardGrid,
+    view: &ListViewport,
+    at: impl Fn(usize) -> usize,
+    palette: &ZefluxPalette,
+    cx: &mut Context<ZefluxAppShell>,
+) -> Vec<AnyElement> {
+    let cols = grid.cols.max(1);
+    let gaps = CARD_COL_GAP * (cols - 1) as f32;
+    let card_w = (grid.content_width.max(320.0) - 64.0 - gaps) / cols as f32;
+    let cells_of = |row: usize| row * cols..((row + 1) * cols).min(grid.cells);
+    let rows = deck.anchor.window(view, grid.cells.div_ceil(cols), grid.row_gap, |row| {
+        grid.thumb_h + deck.caption_h(cells_of(row).map(&at), card_w)
+    });
+    for cell in rows.nearby().flat_map(cells_of) {
+        if let Some(face) = deck.face(at(cell)) {
+            shell.warm_thumbnail(face.thumbnail_url.as_deref());
+            shell.warm_avatar(face.avatar_url.as_deref());
+        }
+    }
+    rows.children(|row| {
+        let cells = cells_of(row);
+        let missing = cols - cells.len();
+        div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_row()
+            .gap(px(CARD_COL_GAP))
+            .children(cells.filter_map(|cell| {
+                let card = deck.card(at(cell))?;
+                let slot = (grid.slot, cell);
+                Some(render_frameless_video_card(shell, card, grid.thumb_h, slot, palette, cx))
+            }))
+            .children((0..missing).map(|_| div().flex_1().min_w_0()))
+    })
+    .collect()
+}
+
 /// Smart Subscription Inbox (chronological FEsubscriptions feed, Shorts filter, frameless responsive grid).
 fn render_subscription_inbox_section(
     shell: &ZefluxAppShell,
-    inner_w: f32,
+    content_width: f32,
     palette: &ZefluxPalette,
     cx: &mut Context<ZefluxAppShell>,
 ) -> impl IntoElement {
     let s = shell.strings();
+    let inner_w = inner_content_w(content_width);
 
     if shell.active_account.is_none() || shell.incognito_mode {
         return div()
@@ -2006,19 +1966,35 @@ fn render_subscription_inbox_section(
     }
 
     let cols = responsive_video_cols(inner_w);
-    let thumb_h = grid_16_9_thumb_height(inner_w, cols, 18.0);
+    let thumb_h = grid_16_9_thumb_height(inner_w, cols, CARD_COL_GAP);
     let loading_phase = shell.loading_anim_phase;
     let reduced_motion = shell.is_reduced_motion();
-    let inbox_sorted: Vec<InboxItem> = if shell.watch_sort == FeedSort::Default {
-        shell.inbox_items.clone()
-    } else {
-        let media: Vec<MediaItem> = shell.inbox_items.iter().map(|e| e.item.clone()).collect();
-        sort_media_indices_by_feed(&media, shell.watch_sort)
-            .into_iter()
-            .map(|idx| shell.inbox_items[idx].clone())
-            .collect()
-    };
-    let rows: Vec<Vec<InboxItem>> = inbox_sorted.chunks(cols).map(|c| c.to_vec()).collect();
+    let deck = &shell.lists.inbox;
+    let rows = render_card_rows(
+        shell,
+        deck,
+        CardGrid {
+            slot: "inbox-grid",
+            cells: deck.len(),
+            cols,
+            content_width,
+            thumb_h,
+            row_gap: 20.0,
+        },
+        &ListViewport::new(
+            &shell.watch_scroll,
+            shell.view_size,
+            (
+                "inbox",
+                content_width.to_bits(),
+                shell.inbox_loading,
+                shell.is_account_session_expired(),
+            ),
+        ),
+        |cell| cell,
+        palette,
+        cx,
+    );
 
     div()
         .w_full()
@@ -2093,28 +2069,7 @@ fn render_subscription_inbox_section(
                     .child(s.inbox_empty),
             )
         })
-        .children(rows.into_iter().enumerate().map(|(r_idx, row_items)| {
-            let missing = cols.saturating_sub(row_items.len());
-            div()
-                .w_full()
-                .min_w_0()
-                .flex()
-                .flex_row()
-                .gap(px(18.0))
-                .children(row_items.into_iter().enumerate().map(|(c_idx, entry)| {
-                    render_frameless_video_card(
-                        shell,
-                        &entry.item,
-                        thumb_h,
-                        &format!("inb-{r_idx}-{c_idx}"),
-                        ContextMenuOrigin::Inbox,
-                        entry.is_seen,
-                        palette,
-                        cx,
-                    )
-                }))
-                .children((0..missing).map(|_| div().flex_1().min_w_0()))
-        }))
+        .children(rows)
         .when(
             shell.inbox_loading_more || shell.inbox_continuation.is_some(),
             |col| {

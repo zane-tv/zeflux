@@ -3,6 +3,7 @@ pub mod details;
 pub mod download;
 pub mod http;
 pub mod innertube;
+mod json;
 pub mod local;
 pub mod lyrics;
 pub mod sponsorblock;

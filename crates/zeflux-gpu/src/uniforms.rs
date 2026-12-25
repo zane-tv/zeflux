@@ -46,7 +46,7 @@ pub struct AudioFrameUniforms {
     pub scene_seed: f32,        // 76  (deterministic per-track visual phase offset)
 
     // --- Block 5 (Offset 80..96): Mode & Eco Quality Flags ---
-    pub visualizer_mode: u32, // 80  (0=Orb, 1=Silk, 2=Aurora, 3=Lyrics)
+    pub visualizer_mode: u32, // 80  (0=Orb, 1=Aurora)
     pub eco_quality: u32,     // 84  (0=Full120, 1=Balanced60, 2=Eco30)
     pub _pad0: u32,           // 88
     pub _pad1: u32,           // 92
@@ -165,15 +165,9 @@ impl AudioFrameUniforms {
         self.track_accent_c = rgb_to_vec4(palette[2]);
     }
 
-    /// Encode active `VisualizerMode` into uniform flag (`0=Orb, 1=Silk, 2=Aurora, 3=Lyrics, 4=Pulse`).
+    /// Encode the active shader scene into the uniform flag (`0=Orb, 1=Aurora`).
     pub fn set_visualizer_mode(&mut self, mode: VisualizerMode) {
-        self.visualizer_mode = match mode {
-            VisualizerMode::Orb => 0,
-            VisualizerMode::Silk => 1,
-            VisualizerMode::Aurora => 2,
-            VisualizerMode::Lyrics => 3,
-            VisualizerMode::Pulse => 4,
-        };
+        self.visualizer_mode = u32::from(mode == VisualizerMode::Aurora);
     }
 
     /// Encode active `EcoRenderPolicy` into shader quality tier.

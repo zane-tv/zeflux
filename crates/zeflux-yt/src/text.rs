@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 /// Sanitize external display text (YouTube titles, channel names, chapters, lyrics)
 /// for clean native macOS CoreText rendering:
 /// - Decodes HTML entities (`&amp;`, `&quot;`, `&#39;`, `&#x...;`, `&#...;`, etc.)
@@ -6,22 +8,17 @@
 /// - Composes common NFD Vietnamese/Latin combining sequences into NFC precomposed codepoints
 /// - Collapses abnormal whitespace cleanly
 pub fn sanitize_display_text(raw: &str) -> String {
-    if raw.is_empty() {
-        return String::new();
+    clean_display_text(raw).into_owned()
+}
+
+/// `sanitize_display_text` that borrows text which is already clean.
+pub(crate) fn clean_display_text(raw: &str) -> Cow<'_, str> {
+    if is_clean_display_text(raw) {
+        return Cow::Borrowed(raw);
     }
 
-    // Decode HTML entities (up to 2 passes to catch double-encoded `&amp;quot;`).
-    let decoded_once = decode_html_entities(raw);
-    let decoded = if decoded_once.contains('&') {
-        decode_html_entities(&decoded_once)
-    } else {
-        decoded_once
-    };
-
-    // Normalize common NFD combining diacritics (especially Vietnamese) to precomposed NFC.
-    let composed = compose_latin_vietnamese_nfc(&decoded);
-
     // Strip invisible/control/private-use/replacement characters and collapse whitespace.
+    let composed = decode_and_compose(raw);
     let mut out = String::with_capacity(composed.len());
     let mut pending_space = false;
 
@@ -42,7 +39,97 @@ pub fn sanitize_display_text(raw: &str) -> String {
         out.push(ch);
     }
 
-    out
+    Cow::Owned(out)
+}
+
+/// True when `raw` holds only plain characters separated by single inner spaces, which every
+/// sanitizing step returns unchanged.
+fn is_clean_display_text(raw: &str) -> bool {
+    let mut at_gap = true;
+    for ch in raw.chars() {
+        if ch == ' ' && !at_gap {
+            at_gap = true;
+        } else if is_plain_char(ch) {
+            at_gap = false;
+        } else {
+            return false;
+        }
+    }
+    !at_gap || raw.is_empty()
+}
+
+/// Characters that are never an entity start, combining mark, whitespace or dropped. The list
+/// is not exhaustive; anything else merely takes the slow path.
+fn is_plain_char(ch: char) -> bool {
+    match ch {
+        '&' | '\u{AD}' => false,
+        '!'..='~'
+        | '\u{A1}'..='\u{2FF}'
+        | '\u{370}'..='\u{61B}'
+        | '\u{61D}'..='\u{167F}'
+        | '\u{1681}'..='\u{1FFF}'
+        | '\u{2010}'..='\u{2027}'
+        | '\u{2030}'..='\u{205E}'
+        | '\u{20A0}'..='\u{2FFF}'
+        | '\u{3001}'..='\u{D7FF}'
+        | '\u{F900}'..='\u{FDFF}'
+        | '\u{FF00}'..='\u{FFEF}'
+        | '\u{1F000}'..='\u{1FAFF}'
+        | '\u{20000}'..='\u{2FFFF}' => true,
+        _ => false,
+    }
+}
+
+/// Whether `text` contains any of `words`.
+///
+/// Meant for labels, titles and URLs: `str::contains` prepares a search table on every call,
+/// which takes longer than reading a text this short.
+pub(crate) fn contains_any<const N: usize>(text: &str, words: [&str; N]) -> bool {
+    find_any(text, words, |byte| byte)
+}
+
+/// `contains_any` for lowercase `words`, ignoring ASCII case.
+///
+/// Equals a search in `text.to_lowercase()` for words without `k` and without a final `i`, the
+/// only ASCII letters that other characters (`K`, `İ`) are lowercased to.
+pub(crate) fn contains_any_ignore_case<const N: usize>(text: &str, words: [&str; N]) -> bool {
+    find_any(text, words, |byte| byte.to_ascii_lowercase())
+}
+
+#[inline(always)]
+fn find_any<const N: usize>(text: &str, words: [&str; N], fold: impl Fn(u8) -> u8) -> bool {
+    let text = text.as_bytes();
+    text.iter().enumerate().any(|(at, &byte)| {
+        let first = fold(byte);
+        words.iter().any(|word| {
+            let word = word.as_bytes();
+            word.first() == Some(&first)
+                && text
+                    .get(at..at + word.len())
+                    .is_some_and(|part| part.iter().zip(word).all(|(&a, &b)| fold(a) == b))
+        })
+    })
+}
+
+pub(crate) fn ends_with_ignore_case(text: &str, suffix: &str) -> bool {
+    let (text, suffix) = (text.as_bytes(), suffix.as_bytes());
+    text.len() >= suffix.len() && text[text.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+}
+
+/// Decodes HTML entities and composes NFD combining diacritics (especially Vietnamese) to NFC.
+fn decode_and_compose(raw: &str) -> String {
+    // Up to 2 passes to catch double-encoded `&amp;quot;`.
+    let decoded_once = decode_html_entities(raw);
+    let decoded = if decoded_once.contains('&') {
+        decode_html_entities(&decoded_once)
+    } else {
+        decoded_once
+    };
+    if decoded.contains(is_composing_mark) {
+        compose_latin_vietnamese_nfc(&decoded)
+    } else {
+        decoded
+    }
 }
 
 /// Sanitize multiline external text (YouTube video descriptions and comments) while
@@ -54,28 +141,28 @@ pub fn sanitize_multiline_text(raw: &str) -> String {
         return String::new();
     }
 
-    let decoded_once = decode_html_entities(raw);
-    let decoded = if decoded_once.contains('&') {
-        decode_html_entities(&decoded_once)
-    } else {
-        decoded_once
-    };
-
-    let composed = compose_latin_vietnamese_nfc(&decoded);
-    let normalized = composed.replace("\r\n", "\n").replace('\r', "\n");
-
-    let mut out = String::with_capacity(normalized.len());
-    for ch in normalized.chars() {
-        if ch == '\n' {
-            out.push('\n');
-        } else if ch == '\t' || ch == '\u{00A0}' {
-            out.push(' ');
-        } else if !is_dropped_char(ch) {
-            out.push(ch);
+    let composed = decode_and_compose(raw);
+    let mut out = String::with_capacity(composed.len());
+    let mut chars = composed.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' => {
+                chars.next_if_eq(&'\n');
+                out.push('\n');
+            }
+            '\n' => out.push('\n'),
+            '\t' | '\u{00A0}' => out.push(' '),
+            _ if is_dropped_char(ch) => {}
+            _ => out.push(ch),
         }
     }
 
-    out.trim().to_string()
+    let trimmed = out.trim();
+    if trimmed.len() == out.len() {
+        out
+    } else {
+        trimmed.to_string()
+    }
 }
 
 fn is_dropped_char(ch: char) -> bool {
@@ -193,6 +280,11 @@ fn compose_latin_vietnamese_nfc(input: &str) -> String {
         out.push(ch);
     }
     out.into_iter().collect()
+}
+
+/// Holds for every `mark` that `combine_pair` knows.
+fn is_composing_mark(ch: char) -> bool {
+    matches!(ch, '\u{0300}'..='\u{0323}')
 }
 
 fn combine_pair(base: char, mark: char) -> Option<char> {

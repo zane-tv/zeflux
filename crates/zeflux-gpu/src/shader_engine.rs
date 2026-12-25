@@ -4,20 +4,18 @@ use crate::uniforms::{
 };
 use gpui::{RenderImage, Window};
 use image::{Frame, RgbaImage};
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use smallvec::smallvec;
 use std::sync::{
     atomic::{AtomicBool, AtomicI8, AtomicU8, Ordering},
-    Arc, OnceLock,
+    Arc, OnceLock, Weak,
 };
 use tracing::{error, info, warn};
 use zeflux_core::{AudioMetrics, EcoRenderPolicy, VisualizerMode};
 
 pub const COMMON_WGSL: &str = include_str!("shaders/common.wgsl");
 pub const ORB_WGSL: &str = include_str!("shaders/orb.wgsl");
-pub const SILK_WGSL: &str = include_str!("shaders/silk.wgsl");
 pub const AURORA_WGSL: &str = include_str!("shaders/aurora.wgsl");
-pub const LYRICS_BG_WGSL: &str = include_str!("shaders/lyrics_bg.wgsl");
 
 const MAP_PENDING: i8 = 0;
 const MAP_OK: i8 = 1;
@@ -31,10 +29,6 @@ const BACKEND_CPU_FALLBACK: u8 = 1;
 /// target texture/staging buffer vs 6.82 MiB at 1600x1066 -> ~40% less Metal VRAM & churn).
 const MAX_OFFSCREEN_WIDTH: u32 = 1280;
 const MAX_OFFSCREEN_HEIGHT: u32 = 800;
-/// Soft peripheral optical backdrop (`Lyrics`) needs only low-frequency gradients that Metal
-/// bilinear-upscales invisibly (<= 0.27M px, <= 1.07 MiB -> ~84% less VRAM & readback bandwidth).
-const MAX_LYRICS_WIDTH: u32 = 640;
-const MAX_LYRICS_HEIGHT: u32 = 420;
 const MIN_OFFSCREEN_DIM: u32 = 64;
 const MAX_LOGICAL_DIM_INPUT: u32 = 16_384;
 
@@ -144,17 +138,18 @@ impl RenderedShaderFrame {
     }
 }
 
-/// Returns the complete combined WGSL source (shared uniforms + vertex + fragment shader) for `mode`.
-/// Note: `VisualizerMode::Pulse` is pure GPUI vector canvas (zero `wgpu` shader) and maps to
-/// the lightweight backdrop source only if queried directly.
-pub fn combined_wgsl_source(mode: VisualizerMode) -> String {
+/// Returns the complete combined WGSL source (shared uniforms + vertex + fragment shader) for
+/// `mode`, or `None` for modes drawn without a `wgpu` shader.
+pub fn combined_wgsl_source(mode: VisualizerMode) -> Option<String> {
     let frag = match mode {
         VisualizerMode::Orb => ORB_WGSL,
-        VisualizerMode::Silk => SILK_WGSL,
         VisualizerMode::Aurora => AURORA_WGSL,
-        VisualizerMode::Lyrics | VisualizerMode::Pulse => LYRICS_BG_WGSL,
+        VisualizerMode::Ridge
+        | VisualizerMode::Pulse
+        | VisualizerMode::Lyrics
+        | VisualizerMode::Grille => return None,
     };
-    format!("{COMMON_WGSL}\n{frag}")
+    Some(format!("{COMMON_WGSL}\n{frag}"))
 }
 
 /// Compute bounded, aspect-ratio-preserving offscreen dimensions according to `EcoRenderPolicy`.
@@ -167,53 +162,6 @@ pub fn resolve_target_extent(
     logical_height: u32,
     dpi_scale: f32,
     eco_policy: EcoRenderPolicy,
-) -> Option<(u32, u32)> {
-    resolve_bounded_extent(
-        logical_width,
-        logical_height,
-        dpi_scale,
-        eco_policy,
-        1.0,
-        MAX_OFFSCREEN_WIDTH,
-        MAX_OFFSCREEN_HEIGHT,
-    )
-}
-
-/// Mode-aware offscreen target resolution: uses full crisp Retina bounds (`<= 1280x800`) for
-/// sharp geometric/volumetric shaders (`Orb`, `Silk`, `Aurora`) and an ultra-light soft-gradient
-/// cap (`<= 640x420`, ~84% less VRAM/readback) for `Lyrics` optical backdrop.
-pub fn resolve_target_extent_for_mode(
-    mode: VisualizerMode,
-    logical_width: u32,
-    logical_height: u32,
-    dpi_scale: f32,
-    eco_policy: EcoRenderPolicy,
-) -> Option<(u32, u32)> {
-    if !mode.uses_wgpu_shader() {
-        return None;
-    }
-    match mode {
-        VisualizerMode::Lyrics => resolve_bounded_extent(
-            logical_width,
-            logical_height,
-            dpi_scale,
-            eco_policy,
-            0.55,
-            MAX_LYRICS_WIDTH,
-            MAX_LYRICS_HEIGHT,
-        ),
-        _ => resolve_target_extent(logical_width, logical_height, dpi_scale, eco_policy),
-    }
-}
-
-fn resolve_bounded_extent(
-    logical_width: u32,
-    logical_height: u32,
-    dpi_scale: f32,
-    eco_policy: EcoRenderPolicy,
-    mode_scale: f32,
-    max_w: u32,
-    max_h: u32,
 ) -> Option<(u32, u32)> {
     let scale = match eco_policy {
         EcoRenderPolicy::Full120Fps => 0.85,
@@ -232,19 +180,33 @@ fn resolve_bounded_extent(
     };
     let clamped_lw = logical_width.min(MAX_LOGICAL_DIM_INPUT) as f32;
     let clamped_lh = logical_height.min(MAX_LOGICAL_DIM_INPUT) as f32;
-    let total_scale = effective_dpi * scale * mode_scale;
+    let total_scale = effective_dpi * scale;
     let raw_w = (clamped_lw * total_scale).max(1.0);
     let raw_h = (clamped_lh * total_scale).max(1.0);
-    // Uniform aspect-preserving fit inside max_w x max_h
-    let fit = (max_w as f32 / raw_w)
-        .min(max_h as f32 / raw_h)
+    // Uniform aspect-preserving fit inside the offscreen cap
+    let fit = (MAX_OFFSCREEN_WIDTH as f32 / raw_w)
+        .min(MAX_OFFSCREEN_HEIGHT as f32 / raw_h)
         .min(1.0);
     let fitted_w = (raw_w * fit).round() as u32;
     let fitted_h = (raw_h * fit).round() as u32;
     // Clamp and round to even pixels for clean bilinear upscaling in Metal/Vulkan/DX12.
-    let w = (fitted_w.clamp(MIN_OFFSCREEN_DIM, max_w) & !1).max(MIN_OFFSCREEN_DIM);
-    let h = (fitted_h.clamp(MIN_OFFSCREEN_DIM, max_h) & !1).max(MIN_OFFSCREEN_DIM);
+    let w = (fitted_w.clamp(MIN_OFFSCREEN_DIM, MAX_OFFSCREEN_WIDTH) & !1).max(MIN_OFFSCREEN_DIM);
+    let h = (fitted_h.clamp(MIN_OFFSCREEN_DIM, MAX_OFFSCREEN_HEIGHT) & !1).max(MIN_OFFSCREEN_DIM);
     Some((w, h))
+}
+
+/// [`resolve_target_extent`] for `mode`, or `None` when it is drawn without a `wgpu` shader.
+pub fn resolve_target_extent_for_mode(
+    mode: VisualizerMode,
+    logical_width: u32,
+    logical_height: u32,
+    dpi_scale: f32,
+    eco_policy: EcoRenderPolicy,
+) -> Option<(u32, u32)> {
+    if !mode.uses_wgpu_shader() {
+        return None;
+    }
+    resolve_target_extent(logical_width, logical_height, dpi_scale, eco_policy)
 }
 
 /// Replace an active GPUI `RenderImage` slot while releasing the previous image's Metal sprite
@@ -323,9 +285,9 @@ struct GpuState {
     uniform_buffer: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
     pipeline_layout: wgpu::PipelineLayout,
-    /// Lazily compiled per-shader pipelines (`[Orb, Silk, Aurora, Lyrics]`): avoids compiling
-    /// 3 unused Metal/Naga shader libraries into RAM when only one visualizer is active.
-    pipelines: [Option<wgpu::RenderPipeline>; 4],
+    /// Lazily compiled per-shader pipelines (`[Orb, Aurora]`): avoids compiling the unused
+    /// Metal/Naga shader library into RAM when only one visualizer is active.
+    pipelines: [Option<wgpu::RenderPipeline>; 2],
     target: Option<OffscreenTarget>,
     /// Reusable atomic completion flag avoiding per-frame `mpsc::channel()` heap allocations.
     map_status: Arc<AtomicI8>,
@@ -436,23 +398,13 @@ impl GpuState {
                 uniform_buffer,
                 bind_group,
                 pipeline_layout,
-                pipelines: [None, None, None, None],
+                pipelines: [None, None],
                 target: None,
                 map_status: Arc::new(AtomicI8::new(MAP_PENDING)),
                 gpu_healthy,
             },
             adapter_name,
         ))
-    }
-
-    #[inline]
-    fn pipeline_slot(mode: VisualizerMode) -> (usize, VisualizerMode, &'static str) {
-        match mode {
-            VisualizerMode::Orb => (0, VisualizerMode::Orb, "orb"),
-            VisualizerMode::Silk => (1, VisualizerMode::Silk, "silk"),
-            VisualizerMode::Aurora => (2, VisualizerMode::Aurora, "aurora"),
-            VisualizerMode::Lyrics | VisualizerMode::Pulse => (3, VisualizerMode::Lyrics, "lyrics_bg"),
-        }
     }
 
     #[cfg(test)]
@@ -464,9 +416,10 @@ impl GpuState {
         device: &wgpu::Device,
         layout: &wgpu::PipelineLayout,
         mode: VisualizerMode,
-        label: &str,
     ) -> anyhow::Result<wgpu::RenderPipeline> {
-        let source = combined_wgsl_source(mode);
+        let source = combined_wgsl_source(mode)
+            .ok_or_else(|| anyhow::anyhow!("{} has no wgpu shader", mode.label()))?;
+        let label = mode.label();
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some(label),
             source: wgpu::ShaderSource::Wgsl(source.into()),
@@ -536,10 +489,9 @@ impl GpuState {
         }
 
         // Lazily compile only the requested WGSL shader pipeline on first draw
-        let (slot_idx, compile_mode, label) = Self::pipeline_slot(mode);
+        let slot_idx = usize::from(mode == VisualizerMode::Aurora);
         if self.pipelines[slot_idx].is_none() {
-            let compiled =
-                Self::compile_pipeline(&self.device, &self.pipeline_layout, compile_mode, label)?;
+            let compiled = Self::compile_pipeline(&self.device, &self.pipeline_layout, mode)?;
             self.pipelines[slot_idx] = Some(compiled);
         }
 
@@ -677,7 +629,7 @@ pub struct ShaderEngine {
 }
 
 impl ShaderEngine {
-    /// Initialize the GPU shader engine and compile all 4 WGSL pipelines.
+    /// Initialize the GPU shader engine; WGSL pipelines compile lazily on first draw.
     pub fn new() -> Self {
         match GpuState::try_init() {
             Ok((gpu, adapter_name)) => {
@@ -796,7 +748,7 @@ impl ShaderEngine {
 
     /// Render a single frame into an owned tightly packed BGRA `RenderedShaderFrame`.
     /// Returns `None` when `req.eco_policy == EcoRenderPolicy::Suspended0Fps` (0% GPU work)
-    /// or when `req.mode` does not use a `wgpu` shader (e.g. pure-vector `VisualizerMode::Pulse`).
+    /// or when `req.mode` does not use a `wgpu` shader (vector instruments and `Lyrics`).
     pub fn render_frame(&self, req: &ShaderRenderRequest) -> Option<RenderedShaderFrame> {
         let mut bgra = Vec::new();
         let (width, height, backend) = self.render_into(req, &mut bgra)?;
@@ -815,8 +767,8 @@ impl ShaderEngine {
             .map(RenderedShaderFrame::into_render_image)
     }
 
-    /// Run a deterministic warm-up + timed render benchmark across all 4 WGSL shader modes
-    /// (`orb`, `silk`, `aurora`, `lyrics_bg`) reusing a single BGRA readback buffer.
+    /// Run a deterministic warm-up + timed render benchmark across the WGSL shader modes
+    /// (`Orb`, `Aurora`) reusing a single BGRA readback buffer.
     pub fn benchmark_shaders(
         &self,
         logical_width: u32,
@@ -846,7 +798,7 @@ impl ShaderEngine {
             bands: [0.35; 64],
         };
 
-        let mut results = Vec::with_capacity(4);
+        let mut results = Vec::with_capacity(2);
         let mut scratch_bgra = Vec::new();
         for mode in VisualizerMode::ALL {
             if !mode.uses_wgpu_shader() {
@@ -923,6 +875,110 @@ pub struct LazyShaderEngine {
     inner: Mutex<Option<ShaderEngine>>,
     initialized: AtomicBool,
     cached_adapter_name: OnceLock<String>,
+    stream: OnceLock<Arc<FrameStream>>,
+}
+
+/// Hand-off between the UI thread and the background renderer of [`LazyShaderEngine::stream_image`].
+struct FrameStream {
+    state: Mutex<StreamState>,
+    wake: Condvar,
+}
+
+#[derive(Default)]
+struct StreamState {
+    /// Bumped whenever queued work is discarded; a frame started under an older value is void.
+    generation: u64,
+    request: Option<ShaderRenderRequest>,
+    ready: Option<Arc<RenderImage>>,
+    closed: bool,
+}
+
+impl FrameStream {
+    /// Start the renderer thread. It sleeps until a request arrives and ends with the engine.
+    fn spawn(engine: Weak<LazyShaderEngine>) -> Arc<Self> {
+        let stream = Arc::new(Self {
+            state: Mutex::default(),
+            wake: Condvar::new(),
+        });
+        let worker = Arc::clone(&stream);
+        let spawned = std::thread::Builder::new()
+            .name("zeflux-shader".to_string())
+            .spawn(move || worker.run(&engine));
+        if let Err(err) = spawned {
+            warn!(error = %err, "shader thread unavailable; rendering on the UI thread");
+            stream.state.lock().closed = true;
+        }
+        stream
+    }
+
+    fn run(&self, engine: &Weak<LazyShaderEngine>) {
+        raise_thread_priority();
+        while let Some((req, generation)) = self.next_request() {
+            let Some(engine) = engine.upgrade() else {
+                return;
+            };
+            let image = {
+                let mut guard = engine.inner.lock();
+                // Checked under the engine lock: a release that already ran must not be undone by
+                // a frame it was meant to stop.
+                if self.state.lock().generation != generation {
+                    continue;
+                }
+                engine.engine_in(&mut guard).render_image(&req)
+            };
+            let mut state = self.state.lock();
+            if state.generation == generation {
+                let unseen = std::mem::replace(&mut state.ready, image);
+                drop(state);
+                drop(unseen);
+            }
+        }
+    }
+
+    /// Wait for work; `None` once the engine is gone.
+    fn next_request(&self) -> Option<(ShaderRenderRequest, u64)> {
+        let mut state = self.state.lock();
+        loop {
+            if state.closed {
+                return None;
+            }
+            if let Some(req) = state.request.take() {
+                return Some((req, state.generation));
+            }
+            self.wake.wait(&mut state);
+        }
+    }
+
+    fn discard(&self) {
+        let mut state = self.state.lock();
+        state.generation = state.generation.wrapping_add(1);
+        state.request = None;
+        state.ready = None;
+    }
+}
+
+/// Keep up with the UI thread that paces this one instead of being scheduled as background work.
+fn raise_thread_priority() {
+    #[cfg(target_os = "macos")]
+    {
+        extern "C" {
+            fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32;
+        }
+        const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
+        // SAFETY: libSystem call that only changes the calling thread's scheduling class.
+        unsafe {
+            pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+        }
+    }
+}
+
+impl Drop for LazyShaderEngine {
+    fn drop(&mut self) {
+        if let Some(stream) = self.stream.get() {
+            stream.state.lock().closed = true;
+            stream.wake.notify_all();
+        }
+    }
 }
 
 const _: () = {
@@ -937,6 +993,7 @@ impl LazyShaderEngine {
             inner: parking_lot::const_mutex(None),
             initialized: AtomicBool::new(false),
             cached_adapter_name: OnceLock::new(),
+            stream: OnceLock::new(),
         }
     }
 
@@ -968,6 +1025,7 @@ impl LazyShaderEngine {
     /// Release offscreen `Bgra8Unorm` texture and staging buffer immediately if initialized.
     /// Pure no-op while in lazy standby (never triggers GPU initialization).
     pub fn release_targets(&self) {
+        self.discard_stream();
         if !self.is_initialized() {
             return;
         }
@@ -980,6 +1038,7 @@ impl LazyShaderEngine {
     /// `wgpu::Device`, `wgpu::Queue`, and compiled shader pipelines back to **0 MB `wgpu` RAM**.
     /// Transparently re-initializes on the next active WGSL shader render.
     pub fn release_device(&self) {
+        self.discard_stream();
         if !self.is_initialized() {
             return;
         }
@@ -1013,9 +1072,8 @@ impl LazyShaderEngine {
 
     /// Render a single frame into a tightly packed BGRA [`RenderedShaderFrame`].
     ///
-    /// Returns `None` without initializing the GPU when `req.mode` is pure-vector
-    /// (`!req.mode.uses_wgpu_shader()`, e.g. `VisualizerMode::Pulse`), `req.eco_policy` is
-    /// `EcoRenderPolicy::Suspended0Fps`, or viewport dimensions are zero.
+    /// Returns `None` without initializing the GPU when `!req.mode.uses_wgpu_shader()`,
+    /// `req.eco_policy` is `EcoRenderPolicy::Suspended0Fps`, or viewport dimensions are zero.
     pub fn render_frame(&self, req: &ShaderRenderRequest) -> Option<RenderedShaderFrame> {
         resolve_target_extent_for_mode(
             req.mode,
@@ -1032,11 +1090,48 @@ impl LazyShaderEngine {
     /// Returns `None` without initializing the GPU when suspended or zero-sized.
     /// Remember to call [`replace_render_image_slot`] (or `window.drop_image`) on old frames.
     pub fn render_image(&self, req: &ShaderRenderRequest) -> Option<Arc<RenderImage>> {
+        self.discard_stream();
         self.render_frame(req)
             .map(RenderedShaderFrame::into_render_image)
     }
 
-    /// Initialize (if needed) and benchmark all 4 WGSL shaders (`orb`, `silk`, `aurora`, `lyrics_bg`).
+    /// Queue `req` for the background renderer and return the newest frame it has finished.
+    ///
+    /// The caller neither waits for the GPU nor touches pixels, and what it shows trails its
+    /// request by one frame. `None` means nothing new is ready, so the previous frame stays up.
+    /// A request that has not been started yet is replaced: a slow GPU lowers the frame rate
+    /// instead of adding latency. [`Self::render_image`], [`Self::release_targets`] and
+    /// [`Self::release_device`] discard everything still queued or unseen.
+    pub fn stream_image(self: &Arc<Self>, req: ShaderRenderRequest) -> Option<Arc<RenderImage>> {
+        resolve_target_extent_for_mode(
+            req.mode,
+            req.logical_width,
+            req.logical_height,
+            req.dpi_scale,
+            req.eco_policy,
+        )?;
+        let stream = self
+            .stream
+            .get_or_init(|| FrameStream::spawn(Arc::downgrade(self)));
+        let mut state = stream.state.lock();
+        if state.closed {
+            drop(state);
+            return self.render_image(&req);
+        }
+        state.request = Some(req);
+        let ready = state.ready.take();
+        drop(state);
+        stream.wake.notify_one();
+        ready
+    }
+
+    fn discard_stream(&self) {
+        if let Some(stream) = self.stream.get() {
+            stream.discard();
+        }
+    }
+
+    /// Initialize (if needed) and benchmark both WGSL shaders (`Orb`, `Aurora`).
     pub fn benchmark_shaders(
         &self,
         logical_width: u32,
@@ -1057,16 +1152,19 @@ impl LazyShaderEngine {
     }
 
     fn with_engine<R>(&self, f: impl FnOnce(&ShaderEngine) -> R) -> R {
-        let mut guard = self.inner.lock();
-        let engine = guard.get_or_insert_with(|| {
+        f(self.engine_in(&mut self.inner.lock()))
+    }
+
+    /// The engine behind an already held lock, initialized on first use.
+    fn engine_in<'a>(&self, slot: &'a mut Option<ShaderEngine>) -> &'a ShaderEngine {
+        slot.get_or_insert_with(|| {
             let created = ShaderEngine::new();
             let _ = self
                 .cached_adapter_name
                 .set(created.adapter_name().to_string());
             self.initialized.store(true, Ordering::Release);
             created
-        });
-        f(engine)
+        })
     }
 }
 
@@ -1174,6 +1272,7 @@ fn render_cpu_fallback_bgra_into(
         ],
         0.48,
     );
+    let aurora = mode == VisualizerMode::Aurora;
     let min_dim = (width.min(height) as f32).max(1.0);
     let inv_w = 1.0 / (width as f32).max(1.0);
     let inv_h = 1.0 / (height as f32).max(1.0);
@@ -1185,7 +1284,6 @@ fn render_cpu_fallback_bgra_into(
     let inv_orb_r = 1.0 / orb_r;
     let glow_gain = 0.35 + u.rms * 0.35;
     let glow_atm = 0.35 + 0.45 * atm;
-    let lyrics_w = (0.16 + u.vocal * 0.14).clamp(0.0, 0.40);
 
     let pixels = out.as_chunks_mut::<4>().0;
     for py in 0..h {
@@ -1200,90 +1298,56 @@ fn render_cpu_fallback_bgra_into(
             let nx = (x_f * inv_w) * 2.0 - 1.0;
             let px_norm = (x_f - half_w) * inv_min_dim;
 
-            let col = match mode {
-                VisualizerMode::Orb => {
-                    let ox = px_norm;
-                    let oy = py_norm - 0.055;
-                    let d2 = ox * ox + oy * oy;
-                    let d = d2.sqrt();
-                    let glow = (-d2 * 7.0).exp() * glow_gain;
-                    if d < orb_r {
-                        let dr = d * inv_orb_r;
-                        let nz = (1.0 - dr * dr).max(0.0).sqrt();
-                        let fres = (1.0 - nz).powf(2.6);
-                        let sw = 0.5 + 0.5 * (ox * 4.5 + oy * 3.5 + t * 0.9).sin();
-                        let tint = if sw < 0.5 {
-                            lerp_rgb(c_a, c_c, sw * 2.0)
-                        } else {
-                            lerp_rgb(c_c, c_b, (sw - 0.5) * 2.0)
-                        };
-                        let light_body = lerp_rgb([0.96, 0.97, 1.0], tint, 0.45 + 0.50 * fres);
-                        let dark_scale = 0.45 + 0.85 * fres;
-                        let dark_body = [
-                            tint[0] * dark_scale,
-                            tint[1] * dark_scale,
-                            tint[2] * dark_scale,
-                        ];
-                        lerp_rgb(light_body, dark_body, atm)
+            let col = if aurora {
+                let mut acc = bg;
+                let amp = 0.12 + u.sub_bass * 0.08;
+                let energy_gain = 0.55 + u.rms * 0.3;
+                for k in 0..3 {
+                    let fk = k as f32;
+                    let ridge =
+                        -0.15 + fk * 0.08 + (nx * (1.8 + fk * 0.4) + t * 0.4 + fk).sin() * amp;
+                    let dy = ny - ridge;
+                    let veil = (dy.min(0.0) * 14.0).exp() * (-dy.max(0.0) * (1.0 / 0.38)).exp();
+                    let ray = 0.65 + 0.35 * (nx * 9.0 + fk * 2.1 - t).sin();
+                    let frac = ((dy.max(0.0) * 1.4) + fk * 0.22).clamp(0.0, 1.0);
+                    let tint = if frac < 0.5 {
+                        lerp_rgb(c_a, c_c, frac * 2.0)
                     } else {
-                        lerp_rgb(
-                            bg,
-                            lerp_rgb(c_a, c_b, 0.5 + 0.5 * oy.atan2(ox).sin()),
-                            glow * glow_atm,
-                        )
-                    }
+                        lerp_rgb(c_c, c_b, (frac - 0.5) * 2.0)
+                    };
+                    acc = lerp_rgb(acc, tint, (veil * ray * energy_gain).clamp(0.0, 0.8));
                 }
-                VisualizerMode::Silk => {
-                    let mut acc = bg;
-                    let env = (1.0 - nx * nx).max(0.0);
-                    let amp = (0.10 + u.rms * 0.22) * env;
-                    for s in 0..6 {
-                        let fs = s as f32;
-                        let frac = fs * 0.2;
-                        let y_curve = (frac - 0.5) * 0.34
-                            + (nx * (2.8 + fs * 0.55) + t * (0.7 + fs * 0.12) + fs).sin() * amp;
-                        let dist = (ny - y_curve).abs();
-                        let line = (-dist * 65.0).exp() * env;
-                        let sc = if frac < 0.5 {
-                            lerp_rgb(c_a, c_c, frac * 2.0)
-                        } else {
-                            lerp_rgb(c_c, c_b, (frac - 0.5) * 2.0)
-                        };
-                        acc = lerp_rgb(acc, sc, (line * 0.72).clamp(0.0, 0.85));
-                    }
-                    acc
-                }
-                VisualizerMode::Aurora => {
-                    let mut acc = bg;
-                    let amp = 0.12 + u.sub_bass * 0.08;
-                    let energy_gain = 0.55 + u.rms * 0.3;
-                    for k in 0..3 {
-                        let fk = k as f32;
-                        let ridge = -0.15
-                            + fk * 0.08
-                            + (nx * (1.8 + fk * 0.4) + t * 0.4 + fk).sin() * amp;
-                        let dy = ny - ridge;
-                        let veil = (dy.min(0.0) * 14.0).exp() * (-dy.max(0.0) * (1.0 / 0.38)).exp();
-                        let ray = 0.65 + 0.35 * (nx * 9.0 + fk * 2.1 - t).sin();
-                        let frac = ((dy.max(0.0) * 1.4) + fk * 0.22).clamp(0.0, 1.0);
-                        let tint = if frac < 0.5 {
-                            lerp_rgb(c_a, c_c, frac * 2.0)
-                        } else {
-                            lerp_rgb(c_c, c_b, (frac - 0.5) * 2.0)
-                        };
-                        acc = lerp_rgb(acc, tint, (veil * ray * energy_gain).clamp(0.0, 0.8));
-                    }
-                    acc
-                }
-                VisualizerMode::Lyrics | VisualizerMode::Pulse => {
-                    let g1 = (-((px_norm + 0.65).powi(2) + (py_norm - 0.2).powi(2)) * 3.5).exp();
-                    let g2 = (-((px_norm - 0.65).powi(2) + (py_norm + 0.2).powi(2)) * 3.5).exp();
-                    let aura = [
-                        c_a[0] * g1 * 0.5 + c_b[0] * g2 * 0.5,
-                        c_a[1] * g1 * 0.5 + c_b[1] * g2 * 0.5,
-                        c_a[2] * g1 * 0.5 + c_b[2] * g2 * 0.5,
+                acc
+            } else {
+                let ox = px_norm;
+                let oy = py_norm - 0.055;
+                let d2 = ox * ox + oy * oy;
+                let d = d2.sqrt();
+                let glow = (-d2 * 7.0).exp() * glow_gain;
+                if d < orb_r {
+                    let dr = d * inv_orb_r;
+                    let nz = (1.0 - dr * dr).max(0.0).sqrt();
+                    let fres = (1.0 - nz).powf(2.6);
+                    let sw = 0.5 + 0.5 * (ox * 4.5 + oy * 3.5 + t * 0.9).sin();
+                    let tint = if sw < 0.5 {
+                        lerp_rgb(c_a, c_c, sw * 2.0)
+                    } else {
+                        lerp_rgb(c_c, c_b, (sw - 0.5) * 2.0)
+                    };
+                    let light_body = lerp_rgb([0.96, 0.97, 1.0], tint, 0.45 + 0.50 * fres);
+                    let dark_scale = 0.45 + 0.85 * fres;
+                    let dark_body = [
+                        tint[0] * dark_scale,
+                        tint[1] * dark_scale,
+                        tint[2] * dark_scale,
                     ];
-                    lerp_rgb(bg, aura, (g1 + g2).clamp(0.0, 1.0) * lyrics_w)
+                    lerp_rgb(light_body, dark_body, atm)
+                } else {
+                    lerp_rgb(
+                        bg,
+                        lerp_rgb(c_a, c_b, 0.5 + 0.5 * oy.atan2(ox).sin()),
+                        glow * glow_atm,
+                    )
                 }
             };
 
@@ -1305,4 +1369,52 @@ fn lerp_rgb(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
         a[1] + (b[1] - a[1]) * t,
         a[2] + (b[2] - a[2]) * t,
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    fn wait_for<T>(mut poll: impl FnMut() -> Option<T>) -> T {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Some(found) = poll() {
+                return found;
+            }
+            assert!(Instant::now() < deadline, "the background renderer is stuck");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn streamed_frames_never_outlive_a_release() {
+        let engine = Arc::new(LazyShaderEngine::new());
+        let stream_one = || {
+            engine.stream_image(ShaderRenderRequest {
+                logical_width: 192,
+                logical_height: 128,
+                ..Default::default()
+            })
+        };
+        assert_ne!(wait_for(stream_one).id, wait_for(stream_one).id);
+        let stream = engine.stream.get().unwrap();
+
+        // Finished before the release, but not shown yet.
+        let _ = stream_one();
+        wait_for(|| stream.state.lock().ready.is_some().then_some(()));
+        engine.release_targets();
+        assert!(stream_one().is_none());
+
+        // Taken by the renderer, which has not reached the engine when the release passes it.
+        engine.release_device();
+        let busy = engine.inner.lock();
+        let _ = stream_one();
+        wait_for(|| stream.state.lock().request.is_none().then_some(()));
+        engine.discard_stream();
+        drop(busy);
+        thread::sleep(Duration::from_millis(20));
+        assert!(engine.inner.lock().is_none(), "a stale request brought the device back");
+    }
 }

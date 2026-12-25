@@ -38,7 +38,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tracing::debug;
 
 pub use crate::player::{PlaybackState, PlayerSnapshot};
@@ -63,6 +63,15 @@ pub struct DspFftBenchmark {
     pub iterations: usize,
 }
 
+/// Repeat `pass` until the CPU has left its idle clock. A timed loop lasts only a few milliseconds
+/// and would otherwise mostly measure how fast the clock ramps up.
+fn warm_up(mut pass: impl FnMut()) {
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(60) {
+        pass();
+    }
+}
+
 /// Run a deterministic micro-benchmark of the real-time 10-band Biquad EQ block (`512` stereo frames),
 /// 2048-pt Hann `rustfft` analysis pass, and 3-layer procedural ambient synthesizer.
 ///
@@ -73,7 +82,7 @@ pub fn benchmark_dsp_and_fft() -> DspFftBenchmark {
     const AMBIENT_ITERATIONS: usize = 1_000;
 
     // 1. Prepare realistic stereo audio test block (harmonics across sub-bass, vocal & treble)
-    let mut stereo_in = [(0.0f32, 0.0f32); BLOCK_FRAMES];
+    let mut stereo_in = [[0.0f32; 2]; BLOCK_FRAMES];
     for (n, slot) in stereo_in.iter_mut().enumerate() {
         let t = n as f32 / SAMPLE_RATE as f32;
         let l = 0.35 * (TAU * 62.0 * t).sin()
@@ -84,7 +93,7 @@ pub fn benchmark_dsp_and_fft() -> DspFftBenchmark {
             + 0.25 * (TAU * 660.0 * t).sin()
             + 0.20 * (TAU * 2200.0 * t + 0.5).sin()
             + 0.12 * (TAU * 9000.0 * t).sin();
-        *slot = (l, r);
+        *slot = [l, r];
     }
 
     let state = AtomicDspState::new();
@@ -98,22 +107,17 @@ pub fn benchmark_dsp_and_fft() -> DspFftBenchmark {
     let mut graph = RtDspGraph::new(SAMPLE_RATE as f64);
     graph.sync_from_atomics(&state);
 
-    // Warmup DSP
-    for _ in 0..32 {
-        for &(l, r) in &stereo_in {
-            black_box(graph.process_track_frame(l, r, &state));
-        }
-    }
-
+    // The same block path the audio callback runs
+    let mut dsp_pass = || {
+        let mut block = stereo_in;
+        graph.process_track_block(black_box(&mut block));
+        black_box(&block);
+    };
+    warm_up(&mut dsp_pass);
     let t0 = Instant::now();
-    let mut sink = 0.0f32;
     for _ in 0..ITERATIONS {
-        for &(l, r) in &stereo_in {
-            let (ol, or) = graph.process_track_frame(black_box(l), black_box(r), &state);
-            sink += ol + or;
-        }
+        dsp_pass();
     }
-    black_box(sink);
     let eq_512_block_us = t0.elapsed().as_secs_f64() * 1_000_000.0 / ITERATIONS as f64;
     let eq_512_block_budget_us = (BLOCK_FRAMES as f64 / SAMPLE_RATE as f64) * 1_000_000.0;
     let eq_realtime_headroom_x = eq_512_block_budget_us / eq_512_block_us.max(1e-6);
@@ -130,36 +134,28 @@ pub fn benchmark_dsp_and_fft() -> DspFftBenchmark {
         .collect();
     analyzer.push_samples(&mono_window);
 
-    // Warmup FFT
-    for _ in 0..32 {
+    let mut fft_pass = || {
         black_box(analyzer.analyze_window_now());
-    }
-
+    };
+    warm_up(&mut fft_pass);
     let t1 = Instant::now();
-    let mut fft_sink = 0.0f32;
     for _ in 0..ITERATIONS {
-        let m = analyzer.analyze_window_now();
-        fft_sink += m.rms + m.vocal + m.beat_pulse;
+        fft_pass();
     }
-    black_box(fft_sink);
     let fft_2048_pass_us = t1.elapsed().as_secs_f64() * 1_000_000.0 / ITERATIONS as f64;
 
     // 3. Benchmark 512-sample stereo 3-layer procedural ambient synthesis
     let mut ambient = AmbientSynth::new(SAMPLE_RATE as f32);
-    for _ in 0..16 {
-        for _ in 0..BLOCK_FRAMES {
-            black_box(ambient.next_stereo(0.5, 0.5, 0.5));
-        }
-    }
+    let mut ambient_pass = || {
+        let mut block = [[0.0f32; 2]; BLOCK_FRAMES];
+        ambient.mix_into(black_box(&mut block), (0.5, 0.5, 0.5));
+        black_box(&block);
+    };
+    warm_up(&mut ambient_pass);
     let t2 = Instant::now();
-    let mut amb_sink = 0.0f32;
     for _ in 0..AMBIENT_ITERATIONS {
-        for _ in 0..BLOCK_FRAMES {
-            let (al, ar) = ambient.next_stereo(0.5, 0.5, 0.5);
-            amb_sink += al + ar;
-        }
+        ambient_pass();
     }
-    black_box(amb_sink);
     let ambient_512_block_us = t2.elapsed().as_secs_f64() * 1_000_000.0 / AMBIENT_ITERATIONS as f64;
 
     DspFftBenchmark {

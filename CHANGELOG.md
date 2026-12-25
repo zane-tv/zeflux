@@ -6,6 +6,32 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added — Two New Vector Visualizers
+- **`Ridge` (`2`):** A scrolling landscape of the last few seconds of sound. Every ridgeline is a moment of the spectrum, the newest in front, with beats rolling back towards the horizon.
+- **`Grille` (`6`):** A loudspeaker grille whose dots swell and light up as sound waves travel out from the centre.
+- Both draw as pure vectors (`0 MB` `wgpu` VRAM) and adapt to Editorial Light, Obsidian Cinema and Dark Glass.
+
+### Added — Choose a Browser Profile at Sign-In
+- **Profile Picker:** When a browser has more than one profile, **Browser Session** now lists them with the name and account the browser shows, and tells which ones are signed in to YouTube. Pick one and Zeflux imports the login from it alone; before, it always took the profile used last.
+- **Session Refresh:** Zeflux remembers the profile and renews the session from it, so a second profile with another account no longer gets in the way. Accounts imported earlier keep the old behaviour until you sign in again.
+- Covers `Chrome`, `Edge` and `Brave` on macOS and `Firefox` on every system.
+
+### Changed — Lyrics, Pulse & Music Page
+- **Lyrics Scene:** Large square cover with title and artist on the left, bold left-aligned lyrics on the right over a soft colour wash taken from the album art. The active line fills word by word, the next lines dim and blur with distance, and hovering brings every line into focus so you can click to seek. The words keep moving while you work in another app.
+- **`Pulse` (`4`):** Redrawn as a detailed precision dial with a dense needle crown, falling peak caps, a graduated bezel, a track-progress arc, orbiting markers and layered horizon waves.
+- **Listen (`Nghe nhạc`):** Redesigned around real cover art with a spotlight for the first pick, a shelf of large covers and an open track list with actions on hover.
+
+### Performance
+- **Browsing & Scrolling:** Drawing a frame takes `12×–19×` less time on Watch, Channel and the Inspector queue, and `8×` less on Listen. Scrolling a Watch page of 300 videos went from `23` frames per second to the full `60` of a MacBook display, and that page now uses about `90 MB` of memory instead of `290 MB`.
+- **Listening While You Browse:** Music playing on the Watch page needs about `85×` less CPU power, and over `100×` less with the Picture-in-Picture window open. The Dynamic Island no longer redraws while it is idle.
+- **Audio Engine:** The equalizer with limiter runs `14×` faster, the ambient soundscapes `11×` and the spectrum analysis `4×`, with no audible change.
+- **Feeds & Library:** YouTube feeds, search, channels and playlists are read `10×–12×` faster once they arrive, and Library screens load `6×` faster.
+- **Stage:** `Orb`, `Aurora`, `Pulse` and video need `2×–4×` less CPU power. `Orb` and `Aurora` frames are prepared in the background, so the interface no longer waits for the graphics card, and lyrics move at about `60` instead of `12` frames per second.
+
+### Removed
+- **`Arc` at Sign-In:** The browser is no longer offered. An account imported from it stays signed in until its session ends; sign in again with another browser then.
+- **`Silk` Visualizer:** Replaced by `Ridge` on the same `2` key. If `Silk` was your default visualizer, Zeflux now opens `Ridge`; all other preferences stay as they were.
+
 ## [0.7.1] — 2026-12-15
 
 ### Fixed — Personalized Account Feeds & Session Auto-Refresh

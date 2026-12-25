@@ -1,17 +1,16 @@
 use crate::icons::{render_icon, IconKind};
 use crate::loading::{render_card_grid_skeleton, render_liquid_arc_spinner};
-use crate::state::{ContextMenuOrigin, FeedState, ScrollTarget, SortMenuTarget, ZefluxAppShell};
+use crate::state::{FeedState, ScrollTarget, SortMenuTarget, ZefluxAppShell};
 use crate::text::clean_clamp;
 use crate::tooltip::zeflux_tooltip;
-use crate::views::watch::render_frameless_video_card;
+use crate::views::row_window::ListViewport;
+use crate::views::watch::{render_card_rows, CardGrid, CARD_COL_GAP};
 use crate::views::{
     channel_sort_label, grid_16_9_thumb_height, inner_content_w, is_scrolled_past_top_threshold,
     render_back_to_top_pill, render_sort_pill, responsive_video_cols, sticky_header_bg,
 };
 use gpui::{div, img, prelude::*, px, rgba, Context, FontWeight, ObjectFit, SharedString};
-use zeflux_core::{
-    sort_media_indices_by_channel, ChannelSubscription, ChannelVideoSort, MediaItem, ZefluxPalette,
-};
+use zeflux_core::{ChannelSubscription, ChannelVideoSort, ZefluxPalette};
 
 /// Real Editorial Channel Page (`ActiveRoute::Channel(ChannelSubscription)`):
 /// - Clean editorial header (`56×56` circular real channel avatar via `thumbnail_circle`,
@@ -28,7 +27,7 @@ pub fn render_channel_view(
     let s = shell.strings();
     let inner_w = inner_content_w(content_width);
     let cols = responsive_video_cols(inner_w);
-    let thumb_h = grid_16_9_thumb_height(inner_w, cols, 18.0);
+    let thumb_h = grid_16_9_thumb_height(inner_w, cols, CARD_COL_GAP);
 
     let avatar_url = ZefluxAppShell::normalize_https_url(channel.avatar_url.as_deref());
     let avatar_img = shell.thumbnail_avatar(avatar_url.as_deref());
@@ -481,43 +480,33 @@ pub fn render_channel_view(
                         .child(s.no_channel_videos)
                         .into_any_element(),
                     FeedState::Loaded(items) => {
-                        let sorted_items: Vec<MediaItem> =
-                            sort_media_indices_by_channel(items, shell.channel_sort)
-                                .into_iter()
-                                .map(|idx| items[idx].clone())
-                                .collect();
-                        let rows: Vec<Vec<MediaItem>> =
-                            sorted_items.chunks(cols).map(|c| c.to_vec()).collect();
+                        let rows = render_card_rows(
+                            shell,
+                            &shell.lists.channel,
+                            CardGrid {
+                                slot: "channel-grid",
+                                cells: items.len(),
+                                cols,
+                                content_width,
+                                thumb_h,
+                                row_gap: 26.0,
+                            },
+                            &ListViewport::new(
+                                &shell.channel_scroll,
+                                shell.view_size,
+                                content_width.to_bits(),
+                            ),
+                            |cell| cell,
+                            palette,
+                            cx,
+                        );
                         div()
                             .w_full()
                             .min_w_0()
                             .flex()
                             .flex_col()
                             .gap(px(26.0))
-                            .children(rows.into_iter().enumerate().map(|(r_idx, row_items)| {
-                                let missing = cols.saturating_sub(row_items.len());
-                                div()
-                                    .w_full()
-                                    .min_w_0()
-                                    .flex()
-                                    .flex_row()
-                                    .gap(px(18.0))
-                                    .children(row_items.into_iter().enumerate().map(
-                                        |(c_idx, item)| {
-                                            render_frameless_video_card(
-                                                shell,
-                                                &item,
-                                                thumb_h,
-                                                &format!("ch-{r_idx}-{c_idx}"),
-                                                ContextMenuOrigin::General,
-                                                false,
-                                                palette,
-                                                cx,
-                                            )
-                                        },
-                                    ))
-                                    .children((0..missing).map(|_| div().flex_1().min_w_0()))
-                            }))
+                            .children(rows)
                             .when(
                                 shell.channel_loading_more || shell.channel_continuation.is_some(),
                                 |col| {

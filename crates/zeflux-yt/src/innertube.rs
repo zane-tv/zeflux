@@ -1,15 +1,18 @@
 use crate::auth::{AuthManager, YOUTUBE_MUSIC_ORIGIN, YOUTUBE_ORIGIN};
 use crate::download::extract_clen_from_url;
-use crate::http::{
-    is_valid_channel_id, read_bounded_json, shared_http_client, MAX_RESPONSE_BYTES,
+use crate::http::{is_valid_channel_id, read_bounded_doc, shared_http_client, MAX_RESPONSE_BYTES};
+use crate::json::{Json, JsonDoc, Keys, Walk};
+use crate::text::{
+    clean_display_text, contains_any, contains_any_ignore_case, ends_with_ignore_case,
+    sanitize_display_text,
 };
-use crate::text::sanitize_display_text;
 use crate::ytdlp::{prune_caption_tracks, CaptionTrack, ResolvedMedia, YtDlpResolver};
 use anyhow::{anyhow, Context, Result};
 use parking_lot::RwLock as SyncRwLock;
 use reqwest::header::HeaderMap;
 use reqwest::Client;
 use serde_json::{json, Value};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
@@ -192,20 +195,14 @@ pub fn apply_channel_sort_fallback(items: &mut Vec<MediaItem>, sort: ChannelVide
     }
 }
 
-fn extract_chip_label(v: &Value) -> Option<String> {
-    if let Some(s) = v.as_str() {
-        let trimmed = s.trim();
-        if !trimmed.is_empty() {
-            return Some(trimmed.to_string());
-        }
-    }
-    if let Some(s) = v.get("content").and_then(Value::as_str) {
-        let trimmed = s.trim();
-        if !trimmed.is_empty() {
-            return Some(trimmed.to_string());
-        }
-    }
-    extract_text(v)
+fn extract_chip_label<'a, J: Json<'a>>(v: J) -> Option<Cow<'a, str>> {
+    [v.as_str(), v.get("content").and_then(J::as_str)]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|s| !s.is_empty())
+        .map(Cow::Borrowed)
+        .or_else(|| extract_text(v))
 }
 
 fn classify_channel_sort_chip_label(label: &str) -> Option<ChannelVideoSort> {
@@ -224,63 +221,52 @@ fn is_non_sort_category_chip(label: &str) -> bool {
     )
 }
 
-fn extract_chip_entries(bar: &Value, modern_view_model: bool) -> Vec<(Option<String>, Option<String>)> {
-    let list = if modern_view_model {
-        bar.get("chips").and_then(Value::as_array)
-    } else {
-        bar.get("contents").and_then(Value::as_array)
-    };
-    let Some(arr) = list else {
-        return Vec::new();
-    };
-
-    let mut entries = Vec::with_capacity(arr.len());
-    for entry in arr {
-        if modern_view_model {
-            let Some(cvm) = entry.get("chipViewModel") else {
-                continue;
-            };
-            let label = cvm.get("text").and_then(extract_chip_label);
-            let token = [
+/// Label and continuation token of every chip in a filter bar.
+fn extract_chip_entries<'a, J: Json<'a>>(
+    bar: J,
+    modern_view_model: bool,
+) -> Vec<(Option<Cow<'a, str>>, Option<&'a str>)> {
+    let (list_key, chip_key, token_paths): (_, _, &[&str]) = if modern_view_model {
+        (
+            "chips",
+            "chipViewModel",
+            &[
                 "/tapCommand/innertubeCommand/continuationCommand/token",
                 "/tapCommand/continuationCommand/token",
                 "/onTap/innertubeCommand/continuationCommand/token",
                 "/onTap/continuationCommand/token",
-            ]
-            .into_iter()
-            .find_map(|ptr| {
-                cvm.pointer(ptr)
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-            });
-            entries.push((label, token));
-        } else {
-            let Some(ccr) = entry.get("chipCloudChipRenderer") else {
-                continue;
-            };
-            let label = ccr.get("text").and_then(extract_chip_label);
-            let token = [
+            ],
+        )
+    } else {
+        (
+            "contents",
+            "chipCloudChipRenderer",
+            &[
                 "/navigationEndpoint/continuationCommand/token",
                 "/navigationEndpoint/innertubeCommand/continuationCommand/token",
-            ]
-            .into_iter()
-            .find_map(|ptr| {
-                ccr.pointer(ptr)
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-            });
-            entries.push((label, token));
-        }
-    }
-    entries
+            ],
+        )
+    };
+
+    bar.get(list_key)
+        .and_then(J::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.get(chip_key))
+        .map(|chip| {
+            let label = chip.get("text").and_then(extract_chip_label);
+            let token = token_paths
+                .iter()
+                .filter_map(|path| chip.pointer(path).and_then(J::as_str))
+                .map(str::trim)
+                .find(|s| !s.is_empty());
+            (label, token)
+        })
+        .collect()
 }
 
-fn collect_channel_sort_tokens(
-    val: &Value,
+fn collect_channel_sort_tokens<'a, J: Json<'a>>(
+    val: J,
     in_rich_grid: bool,
     depth: usize,
     out: &mut HashMap<ChannelVideoSort, String>,
@@ -288,65 +274,61 @@ fn collect_channel_sort_tokens(
     if depth > 64 {
         return;
     }
-    match val {
-        Value::Object(map) => {
-            for (bar_key, is_modern) in [
-                ("chipBarViewModel", true),
-                ("feedFilterChipBarRenderer", false),
-            ] {
-                if let Some(bar) = map.get(bar_key) {
-                    let entries = extract_chip_entries(bar, is_modern);
-                    if !entries.is_empty() {
-                        let mut matched_any_label = false;
-                        for (label, token) in &entries {
-                            if let (Some(lbl), Some(tok)) = (label, token) {
-                                if let Some(sort) = classify_channel_sort_chip_label(lbl) {
-                                    out.entry(sort).or_insert_with(|| tok.clone());
-                                    matched_any_label = true;
-                                }
-                            }
-                        }
-
-                        // Positional fallback for non-EN/VI YouTube locales (fixed canonical order:
-                        // [0] Latest, [1] Popular, [2] Oldest) when inside a Videos `richGridRenderer`
-                        // or standalone 2–3 chip sort bar with no non-sort category labels.
-                        let has_any_token = entries.iter().any(|(_, tok)| tok.is_some());
-                        let looks_like_category_bar = entries
-                            .iter()
-                            .filter_map(|(lbl, _)| lbl.as_deref())
-                            .any(is_non_sort_category_chip);
-                        if !matched_any_label
-                            && has_any_token
-                            && !looks_like_category_bar
-                            && (2..=3).contains(&entries.len())
-                            && (in_rich_grid || out.is_empty())
-                        {
-                            let positional = [
-                                ChannelVideoSort::Latest,
-                                ChannelVideoSort::Popular,
-                                ChannelVideoSort::Oldest,
-                            ];
-                            for (idx, (_, tok)) in entries.iter().enumerate() {
-                                if let (Some(&sort), Some(t)) = (positional.get(idx), tok.as_ref()) {
-                                    out.entry(sort).or_insert_with(|| t.clone());
-                                }
-                            }
-                        }
+    if let Some(members) = val.as_object() {
+        let bars =
+            val.pick(const { &Keys::new(["chipBarViewModel", "feedFilterChipBarRenderer"]) });
+        for (bar, is_modern) in bars.into_iter().zip([true, false]) {
+            let entries = bar
+                .map(|bar| extract_chip_entries(bar, is_modern))
+                .unwrap_or_default();
+            if entries.is_empty() {
+                continue;
+            }
+            let mut matched_any_label = false;
+            for (label, token) in &entries {
+                if let (Some(lbl), Some(tok)) = (label, token) {
+                    if let Some(sort) = classify_channel_sort_chip_label(lbl) {
+                        out.entry(sort).or_insert_with(|| tok.to_string());
+                        matched_any_label = true;
                     }
                 }
             }
 
-            for (key, child) in map {
-                let child_in_grid = in_rich_grid || key == "richGridRenderer";
-                collect_channel_sort_tokens(child, child_in_grid, depth + 1, out);
+            // Positional fallback for non-EN/VI YouTube locales (fixed canonical order:
+            // [0] Latest, [1] Popular, [2] Oldest) when inside a Videos `richGridRenderer`
+            // or standalone 2–3 chip sort bar with no non-sort category labels.
+            let has_any_token = entries.iter().any(|(_, tok)| tok.is_some());
+            let looks_like_category_bar = entries
+                .iter()
+                .filter_map(|(lbl, _)| lbl.as_deref())
+                .any(is_non_sort_category_chip);
+            if !matched_any_label
+                && has_any_token
+                && !looks_like_category_bar
+                && (2..=3).contains(&entries.len())
+                && (in_rich_grid || out.is_empty())
+            {
+                let positional = [
+                    ChannelVideoSort::Latest,
+                    ChannelVideoSort::Popular,
+                    ChannelVideoSort::Oldest,
+                ];
+                for (sort, (_, tok)) in positional.into_iter().zip(&entries) {
+                    if let Some(t) = tok {
+                        out.entry(sort).or_insert_with(|| t.to_string());
+                    }
+                }
             }
         }
-        Value::Array(arr) => {
-            for child in arr {
-                collect_channel_sort_tokens(child, in_rich_grid, depth + 1, out);
-            }
+
+        for (key, child) in members {
+            let child_in_grid = in_rich_grid || key == "richGridRenderer";
+            collect_channel_sort_tokens(child, child_in_grid, depth + 1, out);
         }
-        _ => {}
+    } else if let Some(items) = val.as_array() {
+        for child in items {
+            collect_channel_sort_tokens(child, in_rich_grid, depth + 1, out);
+        }
     }
 }
 
@@ -357,6 +339,10 @@ fn collect_channel_sort_tokens(
 /// `feedFilterChipBarRenderer.contents[].chipCloudChipRenderer` layouts, with EN/VI label
 /// matching and positional fallback for localized accounts.
 pub fn extract_channel_sort_tokens(root: &Value) -> HashMap<ChannelVideoSort, String> {
+    channel_sort_tokens(root)
+}
+
+fn channel_sort_tokens<'a>(root: impl Json<'a>) -> HashMap<ChannelVideoSort, String> {
     let mut out = HashMap::new();
     collect_channel_sort_tokens(root, false, 0, &mut out);
     out
@@ -387,15 +373,19 @@ pub fn watch_filter_search_spec(
 /// Inspect YouTube's authoritative `responseContext` to determine whether the server treated
 /// this request as authenticated (`Some(true)`), logged-out (`Some(false)`), or unknown (`None`).
 pub fn is_response_logged_in(root: &Value) -> Option<bool> {
+    logged_in_signal(root)
+}
+
+pub(crate) fn logged_in_signal<'a, J: Json<'a>>(root: J) -> Option<bool> {
     if let Some(arr) = root
         .pointer("/responseContext/serviceTrackingParams")
-        .and_then(Value::as_array)
+        .and_then(J::as_array)
     {
         for svc in arr {
-            if let Some(params) = svc.get("params").and_then(Value::as_array) {
+            if let Some(params) = svc.get("params").and_then(J::as_array) {
                 for p in params {
-                    if p.get("key").and_then(Value::as_str) == Some("logged_in") {
-                        match p.get("value").and_then(Value::as_str) {
+                    if p.get("key").and_then(J::as_str) == Some("logged_in") {
+                        match p.get("value").and_then(J::as_str) {
                             Some("1") | Some("true") => return Some(true),
                             Some("0") | Some("false") => return Some(false),
                             _ => {}
@@ -407,7 +397,7 @@ pub fn is_response_logged_in(root: &Value) -> Option<bool> {
     }
     if let Some(logged_out) = root
         .pointer("/responseContext/mainAppWebResponseContext/loggedOut")
-        .and_then(Value::as_bool)
+        .and_then(J::as_bool)
     {
         return Some(!logged_out);
     }
@@ -418,9 +408,7 @@ pub fn is_response_logged_in(root: &Value) -> Option<bool> {
 /// from an authenticated `FEwhat_to_watch` response (`feedFilterChipBarRenderer` /
 /// `chipCloudChipRenderer` and 2026 `chipBarViewModel` / `chipViewModel`).
 pub fn extract_home_filter_chips(root: &Value) -> HashMap<usize, String> {
-    let mut out = HashMap::new();
-    collect_home_filter_chips(root, &mut out);
-    out
+    home_filter_chips(root)
 }
 
 fn classify_home_filter_chip(label: &str) -> Option<usize> {
@@ -434,53 +422,42 @@ fn classify_home_filter_chip(label: &str) -> Option<usize> {
     }
 }
 
-fn collect_home_filter_chips(val: &Value, out: &mut HashMap<usize, String>) {
-    match val {
-        Value::Object(map) => {
-            if let Some(chip) = map.get("chipCloudChipRenderer") {
-                if let Some(label) = chip.get("text").and_then(extract_text) {
-                    if let Some(filter_idx) = classify_home_filter_chip(&label) {
-                        if let Some(tok) = chip
-                            .pointer("/navigationEndpoint/continuationCommand/token")
-                            .and_then(Value::as_str)
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                        {
-                            out.entry(filter_idx).or_insert_with(|| tok.to_string());
-                        }
-                    }
-                }
-            }
-            if let Some(chip_vm) = map.get("chipViewModel") {
-                if let Some(label) = chip_vm.get("text").and_then(Value::as_str) {
-                    if let Some(filter_idx) = classify_home_filter_chip(label) {
-                        if let Some(tok) = chip_vm
-                            .pointer("/tapCommand/innertubeCommand/continuationCommand/token")
-                            .or_else(|| {
-                                chip_vm.pointer(
-                                    "/onTap/innertubeCommand/continuationCommand/token",
-                                )
-                            })
-                            .and_then(Value::as_str)
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                        {
-                            out.entry(filter_idx).or_insert_with(|| tok.to_string());
-                        }
-                    }
-                }
-            }
-            for child in map.values() {
-                collect_home_filter_chips(child, out);
+fn home_filter_chips<'a, J: Json<'a>>(root: J) -> HashMap<usize, String> {
+    let mut out = HashMap::new();
+    let mut store = |label: &str, token: Option<J>| {
+        let token = token
+            .and_then(J::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let (Some(filter_idx), Some(tok)) = (classify_home_filter_chip(label), token) {
+            out.entry(filter_idx).or_insert_with(|| tok.to_string());
+        }
+    };
+    let keys = const { &Keys::new(["chipCloudChipRenderer", "chipViewModel"]) };
+    root.walk(keys, &mut |[chip, chip_vm]| {
+        if let Some(chip) = chip {
+            if let Some(label) = chip.get("text").and_then(extract_text) {
+                store(
+                    &label,
+                    chip.pointer("/navigationEndpoint/continuationCommand/token"),
+                );
             }
         }
-        Value::Array(arr) => {
-            for child in arr {
-                collect_home_filter_chips(child, out);
+        if let Some(chip_vm) = chip_vm {
+            if let Some(label) = chip_vm.get("text").and_then(J::as_str) {
+                store(
+                    label,
+                    chip_vm
+                        .pointer("/tapCommand/innertubeCommand/continuationCommand/token")
+                        .or_else(|| {
+                            chip_vm.pointer("/onTap/innertubeCommand/continuationCommand/token")
+                        }),
+                );
             }
         }
-        _ => {}
-    }
+        Walk::Into
+    });
+    out
 }
 
 /// Returns `Some(token)` when an InnerTube browse shell came back with `0` items yet carries
@@ -500,32 +477,31 @@ pub fn should_follow_lazy_continuation(page: &PagedFeed) -> Option<&str> {
 /// (`continuationItemRenderer`, 2026 `continuationItemViewModel`) or `WEB_REMIX`
 /// (`nextContinuationData.continuation`) JSON response.
 pub fn extract_continuation_token(root: &Value) -> Option<String> {
-    match root {
-        Value::Object(map) => {
-            for ptr in [
-                "/continuationItemRenderer/continuationEndpoint/continuationCommand/token",
-                "/continuationItemViewModel/continuationCommand/innertubeCommand/continuationCommand/token",
-                "/nextContinuationData/continuation",
-            ] {
-                if let Some(tok) = root
-                    .pointer(ptr)
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    return Some(tok.to_string());
-                }
-            }
-            for child in map.values() {
-                if let Some(found) = extract_continuation_token(child) {
-                    return Some(found);
-                }
-            }
-            None
-        }
-        Value::Array(arr) => arr.iter().find_map(extract_continuation_token),
-        _ => None,
-    }
+    continuation_token(root)
+}
+
+pub(crate) fn continuation_token<'a, J: Json<'a>>(root: J) -> Option<String> {
+    let keys = const {
+        &Keys::new([
+            "continuationItemRenderer",
+            "continuationItemViewModel",
+            "nextContinuationData",
+        ])
+    };
+    root.find(keys, |[item, view_model, next]| {
+        [
+            item.and_then(|n| n.pointer("/continuationEndpoint/continuationCommand/token")),
+            view_model.and_then(|n| {
+                n.pointer("/continuationCommand/innertubeCommand/continuationCommand/token")
+            }),
+            next.and_then(|n| n.get("continuation")),
+        ]
+        .into_iter()
+        .filter_map(|token| token.and_then(J::as_str))
+        .map(str::trim)
+        .find(|s| !s.is_empty())
+        .map(str::to_string)
+    })
 }
 
 /// Parsed components of a YouTube or YouTube Music URL.
@@ -861,12 +837,10 @@ impl InnerTubeClient {
             .send()
             .await
         {
-            Ok(resp) if resp.status().is_success() => {
-                read_bounded_json::<Value>(resp, MAX_RESPONSE_BYTES)
-                    .await
-                    .ok()
-                    .and_then(|v| parse_visitor_data_json(&v))
-            }
+            Ok(resp) if resp.status().is_success() => read_bounded_doc(resp, MAX_RESPONSE_BYTES)
+                .await
+                .ok()
+                .and_then(|doc| visitor_data(doc.root())),
             Ok(resp) => {
                 debug!("InnerTube /visitor_id returned HTTP {}", resp.status());
                 None
@@ -1106,10 +1080,10 @@ impl InnerTubeClient {
             ));
         }
 
-        let val: Value = read_bounded_json(resp, MAX_RESPONSE_BYTES)
+        let doc = read_bounded_doc(resp, MAX_RESPONSE_BYTES)
             .await
             .with_context(|| format!("InnerTube {} /player JSON decode failed", spec.label))?;
-        parse_innertube_player_json(&val, video_id, max_video_height)
+        player_media(doc.root(), video_id, max_video_height)
     }
 
     /// Native Rust fast-path stream resolver using the pure-Rust multi-client InnerTube cascade
@@ -1385,7 +1359,7 @@ impl InnerTubeClient {
         referer: &str,
         body: &Value,
         auth: Option<&AuthManager>,
-    ) -> Result<(Value, Option<bool>)> {
+    ) -> Result<(JsonDoc, Option<bool>)> {
         let mut headers = auth
             .map(|a| a.auth_headers_for_origin(YOUTUBE_ORIGIN))
             .unwrap_or_default();
@@ -1418,17 +1392,17 @@ impl InnerTubeClient {
                 }
             }
 
-            let val: Value = read_bounded_json(resp, MAX_RESPONSE_BYTES)
+            let doc = read_bounded_doc(resp, MAX_RESPONSE_BYTES)
                 .await
                 .context("InnerTube WEB JSON decode failed")?;
-            let logged_in = is_response_logged_in(&val);
+            let logged_in = logged_in_signal(doc.root());
 
             if let Some(a) = auth {
                 if had_auth {
                     match logged_in {
                         Some(true) => {
                             a.set_session_expired(false);
-                            return Ok((val, logged_in));
+                            return Ok((doc, logged_in));
                         }
                         Some(false) if attempt == 0 => {
                             debug!("InnerTube WEB reported logged_in=0; attempting automatic browser cookie refresh");
@@ -1450,7 +1424,7 @@ impl InnerTubeClient {
                 }
             }
 
-            return Ok((val, logged_in));
+            return Ok((doc, logged_in));
         }
 
         unreachable!("post_web_json_with_auth loop always returns")
@@ -1464,7 +1438,7 @@ impl InnerTubeClient {
         url: &str,
         body: &Value,
         auth: Option<&AuthManager>,
-    ) -> Result<(Value, Option<bool>)> {
+    ) -> Result<(JsonDoc, Option<bool>)> {
         let mut headers = auth
             .map(|a| a.auth_headers_for_origin(YOUTUBE_MUSIC_ORIGIN))
             .unwrap_or_default();
@@ -1497,17 +1471,17 @@ impl InnerTubeClient {
                 }
             }
 
-            let val: Value = read_bounded_json(resp, MAX_RESPONSE_BYTES)
+            let doc = read_bounded_doc(resp, MAX_RESPONSE_BYTES)
                 .await
                 .context("InnerTube WEB_REMIX JSON decode failed")?;
-            let logged_in = is_response_logged_in(&val);
+            let logged_in = logged_in_signal(doc.root());
 
             if let Some(a) = auth {
                 if had_auth {
                     match logged_in {
                         Some(true) => {
                             a.set_session_expired(false);
-                            return Ok((val, logged_in));
+                            return Ok((doc, logged_in));
                         }
                         Some(false) if attempt == 0 => {
                             debug!("InnerTube WEB_REMIX reported logged_in=0; attempting automatic browser cookie refresh");
@@ -1529,7 +1503,7 @@ impl InnerTubeClient {
                 }
             }
 
-            return Ok((val, logged_in));
+            return Ok((doc, logged_in));
         }
 
         unreachable!("post_music_json_with_auth loop always returns")
@@ -1707,12 +1681,12 @@ impl InnerTubeClient {
             ));
         }
 
-        let val: Value = read_bounded_json(resp, MAX_RESPONSE_BYTES)
+        let doc = read_bounded_doc(resp, MAX_RESPONSE_BYTES)
             .await
             .context("InnerTube WEB search JSON decode failed")?;
         Ok(PagedFeed {
-            items: parse_web_response_json(&val),
-            continuation: extract_continuation_token(&val),
+            items: web_items(doc.root()),
+            continuation: continuation_token(doc.root()),
         })
     }
 
@@ -1741,12 +1715,12 @@ impl InnerTubeClient {
                 resp.status()
             ));
         }
-        let val: Value = read_bounded_json(resp, MAX_RESPONSE_BYTES)
+        let doc = read_bounded_doc(resp, MAX_RESPONSE_BYTES)
             .await
             .context("InnerTube WEB search continuation JSON decode failed")?;
         Ok(PagedFeed {
-            items: parse_web_response_json(&val),
-            continuation: extract_continuation_token(&val),
+            items: web_items(doc.root()),
+            continuation: continuation_token(doc.root()),
         })
     }
 
@@ -1755,7 +1729,7 @@ impl InnerTubeClient {
         browse_id: &str,
         params: Option<&str>,
         auth_headers: &HeaderMap,
-    ) -> Result<Value> {
+    ) -> Result<JsonDoc> {
         let mut body = json!({
             "context": self.web_context(),
             "browseId": browse_id
@@ -1784,7 +1758,7 @@ impl InnerTubeClient {
             ));
         }
 
-        read_bounded_json(resp, MAX_RESPONSE_BYTES)
+        read_bounded_doc(resp, MAX_RESPONSE_BYTES)
             .await
             .context("InnerTube WEB browse JSON decode failed")
     }
@@ -1794,12 +1768,12 @@ impl InnerTubeClient {
         browse_id: &str,
         auth_headers: &HeaderMap,
     ) -> Result<PagedFeed> {
-        let val = self
+        let doc = self
             .browse_web_innertube_raw_with_params(browse_id, None, auth_headers)
             .await?;
         Ok(PagedFeed {
-            items: parse_web_response_json(&val),
-            continuation: extract_continuation_token(&val),
+            items: web_items(doc.root()),
+            continuation: continuation_token(doc.root()),
         })
     }
 
@@ -1957,10 +1931,10 @@ impl InnerTubeClient {
                 )
                 .await
             {
-                Ok(val) => {
-                    let header_avatar = extract_channel_header_avatar(&val)
+                Ok(doc) => {
+                    let header_avatar = extract_channel_header_avatar(doc.root())
                         .or_else(|| hint.header_avatar.map(str::to_string));
-                    let sort_tokens = extract_channel_sort_tokens(&val);
+                    let sort_tokens = channel_sort_tokens(doc.root());
 
                     if matches!(sort, ChannelVideoSort::Popular | ChannelVideoSort::Oldest) {
                         if let Some(chip_tok) = sort_tokens.get(&sort) {
@@ -1992,8 +1966,8 @@ impl InnerTubeClient {
                         }
                     }
 
-                    let mut items = parse_web_response_json(&val);
-                    let next = extract_continuation_token(&val);
+                    let mut items = web_items(doc.root());
+                    let next = continuation_token(doc.root());
                     if !items.is_empty() {
                         if matches!(sort, ChannelVideoSort::Popular | ChannelVideoSort::Oldest) {
                             apply_channel_sort_fallback(&mut items, sort);
@@ -2065,12 +2039,12 @@ impl InnerTubeClient {
                 resp.status()
             ));
         }
-        let val: Value = read_bounded_json(resp, MAX_RESPONSE_BYTES)
+        let doc = read_bounded_doc(resp, MAX_RESPONSE_BYTES)
             .await
             .context("InnerTube WEB browse continuation JSON decode failed")?;
         Ok(PagedFeed {
-            items: parse_web_response_json(&val),
-            continuation: extract_continuation_token(&val),
+            items: web_items(doc.root()),
+            continuation: continuation_token(doc.root()),
         })
     }
 
@@ -2104,11 +2078,11 @@ impl InnerTubeClient {
             ));
         }
 
-        let val: Value = read_bounded_json(resp, MAX_RESPONSE_BYTES)
+        let doc = read_bounded_doc(resp, MAX_RESPONSE_BYTES)
             .await
             .context("InnerTube WEB_REMIX search JSON decode failed")?;
-        let mut items = parse_music_response_json(&val);
-        let mut continuation = extract_continuation_token(&val);
+        let mut items = music_items(doc.root());
+        let mut continuation = continuation_token(doc.root());
 
         // If the strict Songs filter yields too few hits, retry unfiltered YouTube Music search.
         if items.is_empty() {
@@ -2127,9 +2101,9 @@ impl InnerTubeClient {
                 .await
             {
                 if r2.status().is_success() {
-                    if let Ok(val2) = read_bounded_json::<Value>(r2, MAX_RESPONSE_BYTES).await {
-                        items = parse_music_response_json(&val2);
-                        continuation = extract_continuation_token(&val2);
+                    if let Ok(doc2) = read_bounded_doc(r2, MAX_RESPONSE_BYTES).await {
+                        items = music_items(doc2.root());
+                        continuation = continuation_token(doc2.root());
                     }
                 }
             }
@@ -2166,12 +2140,12 @@ impl InnerTubeClient {
                 resp.status()
             ));
         }
-        let val: Value = read_bounded_json(resp, MAX_RESPONSE_BYTES)
+        let doc = read_bounded_doc(resp, MAX_RESPONSE_BYTES)
             .await
             .context("InnerTube WEB_REMIX search continuation JSON decode failed")?;
         Ok(PagedFeed {
-            items: parse_music_response_json(&val),
-            continuation: extract_continuation_token(&val),
+            items: music_items(doc.root()),
+            continuation: continuation_token(doc.root()),
         })
     }
 
@@ -2205,12 +2179,12 @@ impl InnerTubeClient {
             ));
         }
 
-        let val: Value = read_bounded_json(resp, MAX_RESPONSE_BYTES)
+        let doc = read_bounded_doc(resp, MAX_RESPONSE_BYTES)
             .await
             .context("InnerTube WEB_REMIX browse JSON decode failed")?;
         Ok(PagedFeed {
-            items: parse_music_response_json(&val),
-            continuation: extract_continuation_token(&val),
+            items: music_items(doc.root()),
+            continuation: continuation_token(doc.root()),
         })
     }
 
@@ -2239,12 +2213,12 @@ impl InnerTubeClient {
                 resp.status()
             ));
         }
-        let val: Value = read_bounded_json(resp, MAX_RESPONSE_BYTES)
+        let doc = read_bounded_doc(resp, MAX_RESPONSE_BYTES)
             .await
             .context("InnerTube WEB_REMIX browse continuation JSON decode failed")?;
         Ok(PagedFeed {
-            items: parse_music_response_json(&val),
-            continuation: extract_continuation_token(&val),
+            items: music_items(doc.root()),
+            continuation: continuation_token(doc.root()),
         })
     }
 
@@ -2298,11 +2272,11 @@ impl InnerTubeClient {
             }
         };
 
-        let (val, _) = self
+        let (doc, _) = self
             .post_web_json_with_auth(YT_WEB_NEXT_URL, &referer, &body, auth)
             .await
             .context("InnerTube WEB /next Up Next request failed")?;
-        Ok(parse_watch_next_up_next_json(&val, seed_vid, effective_limit))
+        Ok(watch_next_up_next(doc.root(), seed_vid, effective_limit))
     }
 
     /// Fetch Watch Next related video recommendations (`POST /youtubei/v1/next` with `videoId`
@@ -2376,10 +2350,10 @@ impl InnerTubeClient {
             ));
         }
 
-        let val: Value = read_bounded_json(resp, MAX_RESPONSE_BYTES)
+        let doc = read_bounded_doc(resp, MAX_RESPONSE_BYTES)
             .await
             .context("InnerTube WEB /next Up Next JSON decode failed")?;
-        Ok(parse_watch_next_up_next_json(&val, seed_vid, effective_limit))
+        Ok(watch_next_up_next(doc.root(), seed_vid, effective_limit))
     }
 
     /// Fast InnerTube YouTube / YouTube Music playlist fetcher (`VL<playlist_id>` + continuation),
@@ -2452,7 +2426,7 @@ impl InnerTubeClient {
             let mut hops_used = 0usize;
 
             while hops_used < MAX_HOPS {
-                let val_res = match next_cont.as_deref() {
+                let doc_res = match next_cont.as_deref() {
                     Some(tok) => {
                         let body = json!({
                             "context": self.web_context(),
@@ -2468,7 +2442,7 @@ impl InnerTubeClient {
                     None => break,
                 };
 
-                let Ok(val) = val_res else {
+                let Ok(doc) = doc_res else {
                     if hops_used == 0
                         && initial_cont.is_none()
                         && !active_headers.is_empty()
@@ -2481,8 +2455,8 @@ impl InnerTubeClient {
                     break;
                 };
 
-                let has_error_alert = has_playlist_error_alert(&val);
-                let parsed = parse_youtube_playlist_page_json(&playlist_id, &val, is_music_hint);
+                let has_error_alert = playlist_error_alert(doc.root());
+                let parsed = playlist_page(&playlist_id, doc.root(), is_music_hint);
                 let parsed_valid_header = !has_error_alert && !parsed.title.is_empty();
 
                 if hops_used == 0
@@ -2526,7 +2500,7 @@ impl InnerTubeClient {
             let mut hops_used = 0usize;
 
             while hops_used < MAX_HOPS {
-                let val_res = match next_cont.as_deref() {
+                let doc_res = match next_cont.as_deref() {
                     Some(tok) => {
                         let body = json!({
                             "context": self.web_remix_context(),
@@ -2544,7 +2518,7 @@ impl InnerTubeClient {
                     None => break,
                 };
 
-                let Ok(val) = val_res else {
+                let Ok(doc) = doc_res else {
                     if hops_used == 0
                         && !is_music_cont
                         && !active_headers.is_empty()
@@ -2557,8 +2531,8 @@ impl InnerTubeClient {
                     break;
                 };
 
-                let has_error_alert = has_playlist_error_alert(&val);
-                let parsed = parse_youtube_playlist_page_json(&playlist_id, &val, true);
+                let has_error_alert = playlist_error_alert(doc.root());
+                let parsed = playlist_page(&playlist_id, doc.root(), true);
                 let parsed_valid_header = !has_error_alert && !parsed.title.is_empty();
 
                 if hops_used == 0
@@ -2672,7 +2646,7 @@ impl InnerTubeClient {
         Ok(combined)
     }
 
-    async fn post_web_browse_raw(&self, body: &Value, auth_headers: &HeaderMap) -> Result<Value> {
+    async fn post_web_browse_raw(&self, body: &Value, auth_headers: &HeaderMap) -> Result<JsonDoc> {
         let resp = self
             .http
             .post(YT_WEB_BROWSE_URL)
@@ -2689,7 +2663,7 @@ impl InnerTubeClient {
                 resp.status()
             ));
         }
-        read_bounded_json(resp, MAX_RESPONSE_BYTES)
+        read_bounded_doc(resp, MAX_RESPONSE_BYTES)
             .await
             .context("InnerTube WEB browse JSON decode failed")
     }
@@ -2698,7 +2672,7 @@ impl InnerTubeClient {
         &self,
         body: &Value,
         auth_headers: &HeaderMap,
-    ) -> Result<Value> {
+    ) -> Result<JsonDoc> {
         let resp = self
             .http
             .post(YT_MUSIC_BROWSE_URL)
@@ -2715,7 +2689,7 @@ impl InnerTubeClient {
                 resp.status()
             ));
         }
-        read_bounded_json(resp, MAX_RESPONSE_BYTES)
+        read_bounded_doc(resp, MAX_RESPONSE_BYTES)
             .await
             .context("InnerTube WEB_REMIX browse JSON decode failed")
     }
@@ -2724,12 +2698,12 @@ impl InnerTubeClient {
         &self,
         browse_id: &str,
         auth: Option<&AuthManager>,
-    ) -> Result<(PagedFeed, Option<bool>, Value)> {
+    ) -> Result<(PagedFeed, Option<bool>, JsonDoc)> {
         let body = json!({
             "context": self.web_context(),
             "browseId": browse_id
         });
-        let (val, logged_in) = self
+        let (doc, logged_in) = self
             .post_web_json_with_auth(
                 YT_WEB_BROWSE_URL,
                 "https://www.youtube.com/",
@@ -2739,10 +2713,10 @@ impl InnerTubeClient {
             .await
             .with_context(|| format!("InnerTube WEB browse {browse_id} failed"))?;
         let feed = PagedFeed {
-            items: parse_web_response_json(&val),
-            continuation: extract_continuation_token(&val),
+            items: web_items(doc.root()),
+            continuation: continuation_token(doc.root()),
         };
-        Ok((feed, logged_in, val))
+        Ok((feed, logged_in, doc))
     }
 
     async fn browse_web_continuation_with_auth(
@@ -2754,7 +2728,7 @@ impl InnerTubeClient {
             "context": self.web_context(),
             "continuation": token
         });
-        let (val, logged_in) = self
+        let (doc, logged_in) = self
             .post_web_json_with_auth(
                 YT_WEB_BROWSE_URL,
                 "https://www.youtube.com/",
@@ -2765,8 +2739,8 @@ impl InnerTubeClient {
             .context("InnerTube WEB browse continuation failed")?;
         Ok((
             PagedFeed {
-                items: parse_web_response_json(&val),
-                continuation: extract_continuation_token(&val),
+                items: web_items(doc.root()),
+                continuation: continuation_token(doc.root()),
             },
             logged_in,
         ))
@@ -2776,12 +2750,12 @@ impl InnerTubeClient {
         &self,
         browse_id: &str,
         auth: Option<&AuthManager>,
-    ) -> Result<(PagedFeed, Option<bool>, Value)> {
-        let (page, logged_in, val) = self.browse_web_with_auth(browse_id, auth).await?;
+    ) -> Result<(PagedFeed, Option<bool>)> {
+        let (page, logged_in, doc) = self.browse_web_with_auth(browse_id, auth).await?;
         if browse_id == "FEwhat_to_watch" && logged_in != Some(false) {
-            let chips = extract_home_filter_chips(&val);
-            self.cache_home_filter_chips(chips);
+            self.cache_home_filter_chips(home_filter_chips(doc.root()));
         }
+        drop(doc);
         if let Some(tok) = should_follow_lazy_continuation(&page) {
             debug!(
                 "InnerTube WEB browse {browse_id} returned empty shell with continuation; following 1 lazy hop"
@@ -2790,11 +2764,11 @@ impl InnerTubeClient {
                 self.browse_web_continuation_with_auth(tok, auth).await
             {
                 if !hopped.items.is_empty() {
-                    return Ok((hopped, hop_logged_in.or(logged_in), val));
+                    return Ok((hopped, hop_logged_in.or(logged_in)));
                 }
             }
         }
-        Ok((page, logged_in, val))
+        Ok((page, logged_in))
     }
 
     async fn browse_music_with_auth(
@@ -2806,14 +2780,14 @@ impl InnerTubeClient {
             "context": self.web_remix_context(),
             "browseId": browse_id
         });
-        let (val, logged_in) = self
+        let (doc, logged_in) = self
             .post_music_json_with_auth(YT_MUSIC_BROWSE_URL, &body, auth)
             .await
             .with_context(|| format!("InnerTube WEB_REMIX browse {browse_id} failed"))?;
         Ok((
             PagedFeed {
-                items: parse_music_response_json(&val),
-                continuation: extract_continuation_token(&val),
+                items: music_items(doc.root()),
+                continuation: continuation_token(doc.root()),
             },
             logged_in,
         ))
@@ -2828,14 +2802,14 @@ impl InnerTubeClient {
             "context": self.web_remix_context(),
             "continuation": token
         });
-        let (val, logged_in) = self
+        let (doc, logged_in) = self
             .post_music_json_with_auth(YT_MUSIC_BROWSE_URL, &body, auth)
             .await
             .context("InnerTube WEB_REMIX browse continuation failed")?;
         Ok((
             PagedFeed {
-                items: parse_music_response_json(&val),
-                continuation: extract_continuation_token(&val),
+                items: music_items(doc.root()),
+                continuation: continuation_token(doc.root()),
             },
             logged_in,
         ))
@@ -2887,7 +2861,7 @@ impl InnerTubeClient {
                 .browse_web_with_hop_and_auth("FEwhat_to_watch", auth)
                 .await
             {
-                Ok((home, logged_in, _)) if !home.items.is_empty() && logged_in != Some(false) => {
+                Ok((home, logged_in)) if !home.items.is_empty() && logged_in != Some(false) => {
                     return Ok(PagedFeed {
                         items: home.items.into_iter().take(24).collect(),
                         continuation: home.continuation.map(|t| format!("browse:{t}")),
@@ -2905,7 +2879,7 @@ impl InnerTubeClient {
                 .browse_web_with_hop_and_auth("FEsubscriptions", auth)
                 .await
             {
-                Ok((subs, logged_in, _)) if !subs.items.is_empty() && logged_in != Some(false) => {
+                Ok((subs, logged_in)) if !subs.items.is_empty() && logged_in != Some(false) => {
                     return Ok(PagedFeed {
                         items: subs.items.into_iter().take(24).collect(),
                         continuation: subs.continuation.map(|t| format!("browse:{t}")),
@@ -3010,7 +2984,7 @@ impl InnerTubeClient {
                     let mut home_items_fallback = Vec::new();
                     let mut home_logged_in = None;
                     if chip_tok.is_none() {
-                        if let Ok((home_page, li, _)) = self
+                        if let Ok((home_page, li)) = self
                             .browse_web_with_hop_and_auth("FEwhat_to_watch", auth)
                             .await
                         {
@@ -3057,7 +3031,7 @@ impl InnerTubeClient {
                             // Live tab fallback: gather live broadcasts from user's subscriptions + Watch Home
                             let mut live_items = Vec::new();
                             let mut seen = HashSet::new();
-                            if let Ok((subs, li, _)) = self
+                            if let Ok((subs, li)) = self
                                 .browse_web_with_hop_and_auth("FEsubscriptions", auth)
                                 .await
                             {
@@ -3118,10 +3092,8 @@ impl InnerTubeClient {
             let (page, logged_in) = match next_cont.as_deref() {
                 Some(tok) => self.browse_web_continuation_with_auth(tok, auth).await?,
                 None if hop == 0 => {
-                    let (p, li, _) = self
-                        .browse_web_with_hop_and_auth("FEwhat_to_watch", auth)
-                        .await?;
-                    (p, li)
+                    self.browse_web_with_hop_and_auth("FEwhat_to_watch", auth)
+                        .await?
                 }
                 None => break,
             };
@@ -3261,7 +3233,7 @@ impl InnerTubeClient {
             if authenticated_ok && combined.len() < 8 {
                 let mut music_chip = self.cached_home_filter_chip(1);
                 if music_chip.is_none() {
-                    if let Ok((_, li, _)) = self
+                    if let Ok((_, li)) = self
                         .browse_web_with_hop_and_auth("FEwhat_to_watch", auth)
                         .await
                     {
@@ -3772,59 +3744,49 @@ impl InnerTubeClient {
 
 /// Extract `Vec<MediaItem>` from a YouTube InnerTube `WEB` JSON payload.
 pub fn parse_web_response_json(root: &Value) -> Vec<MediaItem> {
-    let mut items = Vec::new();
-    let mut seen = HashSet::new();
-    collect_web_videos(root, &mut items, &mut seen);
-    items
+    web_items(root)
 }
 
-fn collect_web_videos(val: &Value, out: &mut Vec<MediaItem>, seen: &mut HashSet<String>) {
-    match val {
-        Value::Object(map) => {
-            for key in [
-                "videoRenderer",
-                "gridVideoRenderer",
-                "compactVideoRenderer",
-                "playlistVideoRenderer",
-            ] {
-                if let Some(renderer) = map.get(key) {
-                    if let Some(item) = extract_video_renderer(renderer) {
-                        if seen.insert(item.id.clone()) {
-                            out.push(item);
-                        }
-                    }
-                }
-            }
-            if let Some(lvm) = map.get("lockupViewModel") {
-                if let Some(item) = extract_lockup_view_model(lvm) {
-                    if seen.insert(item.id.clone()) {
-                        out.push(item);
-                    }
-                }
-            }
-            for child in map.values() {
-                collect_web_videos(child, out, seen);
-            }
-        }
-        Value::Array(arr) => {
-            for child in arr {
-                collect_web_videos(child, out, seen);
-            }
-        }
-        _ => {}
+/// Appends `item` unless its ID was collected before.
+fn push_unique(items: &mut Vec<MediaItem>, seen: &mut HashSet<String>, item: MediaItem) {
+    if seen.insert(item.id.clone()) {
+        items.push(item);
     }
 }
 
-fn extract_video_renderer(v: &Value) -> Option<MediaItem> {
+pub(crate) fn web_items<'a, J: Json<'a>>(root: J) -> Vec<MediaItem> {
+    let mut items = Vec::new();
+    let mut seen = HashSet::new();
+    let keys = const {
+        &Keys::new([
+            "videoRenderer",
+            "gridVideoRenderer",
+            "compactVideoRenderer",
+            "playlistVideoRenderer",
+            "lockupViewModel",
+        ])
+    };
+    root.walk(keys, &mut |[video, grid, compact, playlist, lockup]| {
+        for renderer in [video, grid, compact, playlist].into_iter().flatten() {
+            if let Some(item) = extract_video_renderer(renderer) {
+                push_unique(&mut items, &mut seen, item);
+            }
+        }
+        if let Some(item) = lockup.and_then(extract_lockup_view_model) {
+            push_unique(&mut items, &mut seen, item);
+        }
+        Walk::Into
+    });
+    items
+}
+
+fn extract_video_renderer<'a, J: Json<'a>>(v: J) -> Option<MediaItem> {
     let video_id = v.get("videoId")?.as_str()?.trim();
     if !is_valid_video_id(video_id) {
         return None;
     }
 
     let title = extract_text(v.get("title")?)?;
-    if title.is_empty() {
-        return None;
-    }
 
     let owner = v
         .get("ownerText")
@@ -3833,8 +3795,7 @@ fn extract_video_renderer(v: &Value) -> Option<MediaItem> {
 
     let channel = owner
         .and_then(extract_text)
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "YouTube".to_string());
+        .unwrap_or(Cow::Borrowed("YouTube"));
 
     let channel_id = owner.and_then(extract_browse_id);
 
@@ -3889,8 +3850,8 @@ fn extract_video_renderer(v: &Value) -> Option<MediaItem> {
 
 /// Extract a playable video from YouTube's modern 2025/2026 `lockupViewModel` schema
 /// (used in logged-in `FEwhat_to_watch` Home and `FEsubscriptions` feeds).
-fn extract_lockup_view_model(lvm: &Value) -> Option<MediaItem> {
-    if let Some(ct) = lvm.get("contentType").and_then(Value::as_str) {
+fn extract_lockup_view_model<'a, J: Json<'a>>(lvm: J) -> Option<MediaItem> {
+    if let Some(ct) = lvm.get("contentType").and_then(J::as_str) {
         if ct != "LOCKUP_CONTENT_TYPE_VIDEO" {
             return None;
         }
@@ -3904,109 +3865,87 @@ fn extract_lockup_view_model(lvm: &Value) -> Option<MediaItem> {
     let meta = lvm.pointer("/metadata/lockupMetadataViewModel")?;
     let title = meta
         .pointer("/title/content")
-        .and_then(Value::as_str)
+        .and_then(J::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_string)
+        .map(Cow::Borrowed)
         .or_else(|| meta.get("title").and_then(extract_text))?;
 
-    let mut channel = String::new();
+    let mut channel = "";
     let mut view_count: Option<u64> = None;
-    let mut published_text: Option<String> = None;
+    let mut published_text: Option<&str> = None;
     let mut is_live = meta.pointer("/image/decoratedAvatarViewModel/liveBadge").is_some();
     let mut is_music = false;
 
     if let Some(rows) = meta
         .pointer("/metadata/contentMetadataViewModel/metadataRows")
-        .and_then(Value::as_array)
+        .and_then(J::as_array)
     {
         for row in rows {
-            let Some(parts) = row.get("metadataParts").and_then(Value::as_array) else {
+            let Some(parts) = row.get("metadataParts").and_then(J::as_array) else {
                 continue;
             };
             for part in parts {
                 let Some(text) = part
                     .pointer("/text/content")
-                    .and_then(Value::as_str)
+                    .and_then(J::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 else {
                     continue;
                 };
-                if is_live_label(text) {
+                let clean = clean_display_text(text);
+                if is_clean_live_label(&clean) {
                     is_live = true;
                     continue;
                 }
-                let lower = text.to_lowercase();
-                if is_live_watching_text(text) {
+                if is_clean_watching_text(&clean) {
                     is_live = true;
                     if view_count.is_none() {
                         view_count = parse_view_count(text);
                     }
                     continue;
                 }
-                if view_count.is_none()
-                    && (lower.contains("view") || lower.contains("lượt xem"))
+                let lower = if text.is_ascii() {
+                    Cow::Borrowed(text)
+                } else {
+                    Cow::Owned(text.to_lowercase())
+                };
+                if view_count.is_none() && contains_any_ignore_case(&lower, ["view", "lượt xem"])
                 {
                     view_count = parse_view_count(text);
                     continue;
                 }
                 if published_text.is_none()
-                    && (lower.contains("ago")
-                        || lower.contains("streamed")
-                        || lower.contains("premiered")
-                        || lower.contains("trước"))
+                    && contains_any_ignore_case(&lower, ["ago", "streamed", "premiered", "trước"])
                 {
-                    published_text = Some(text.to_string());
+                    published_text = Some(text);
                     continue;
                 }
                 if channel.is_empty() {
-                    channel = text.to_string();
+                    channel = text;
                 } else if published_text.is_none() {
-                    published_text = Some(text.to_string());
+                    published_text = Some(text);
                 }
             }
         }
     }
 
     if channel.is_empty() {
-        if let Some(a11y) = meta
+        channel = meta
             .pointer("/image/decoratedAvatarViewModel/a11yLabel")
-            .and_then(Value::as_str)
-        {
-            if let Some(name) = a11y
-                .strip_prefix("Go to channel ")
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                channel = name.to_string();
-            }
-        }
-    }
-    if channel.is_empty() {
-        channel = "YouTube".to_string();
+            .and_then(J::as_str)
+            .and_then(|a11y| a11y.strip_prefix("Go to channel "))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("YouTube");
     }
 
     let channel_id = find_first_uc_browse_id(meta);
     let channel_avatar_url = extract_lockup_channel_avatar(meta);
 
-    let thumb_candidates: Vec<(u32, u32, &str)> = lvm
-        .pointer("/contentImage/thumbnailViewModel/image/sources")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|s| {
-                    let url = s.get("url")?.as_str()?;
-                    let w = s.get("width").and_then(Value::as_u64).unwrap_or(0) as u32;
-                    let h = s.get("height").and_then(Value::as_u64).unwrap_or(0) as u32;
-                    Some((w, h, url))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-
     let thumbnail_url = Some(select_best_16_9_thumbnail(
-        &thumb_candidates,
+        &thumbnail_candidates(lvm.pointer("/contentImage/thumbnailViewModel/image/sources")),
         video_id,
         false,
     ));
@@ -4018,7 +3957,7 @@ fn extract_lockup_view_model(lvm: &Value) -> Option<MediaItem> {
     extract_lockup_overlay_badges(meta, &mut duration_sec, &mut is_live, &mut is_music);
 
     let clean_title = sanitize_display_text(&title);
-    let clean_channel = sanitize_display_text(&channel);
+    let clean_channel = sanitize_display_text(channel);
     if !is_music {
         is_music = is_likely_music_video(&clean_title, &clean_channel);
     }
@@ -4029,47 +3968,43 @@ fn extract_lockup_view_model(lvm: &Value) -> Option<MediaItem> {
     item.duration_sec = duration_sec;
     item.thumbnail_url = thumbnail_url;
     item.view_count = view_count;
-    item.published_text = published_text.map(|s| sanitize_display_text(&s));
+    item.published_text = published_text.map(sanitize_display_text);
     item.is_music = is_music;
     item.is_live = is_live;
     Some(item)
 }
 
-fn normalize_channel_avatar_url(raw: &str) -> Option<String> {
+fn normalize_channel_avatar_url(raw: &str) -> Option<Cow<'_, str>> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
     if trimmed.starts_with("//") {
-        Some(format!("https:{trimmed}"))
+        Some(Cow::Owned(format!("https:{trimmed}")))
     } else if let Some(rest) = trimmed.strip_prefix("http://") {
-        Some(format!("https://{rest}"))
+        Some(Cow::Owned(format!("https://{rest}")))
     } else if trimmed.starts_with("https://") {
-        Some(trimmed.to_string())
+        Some(Cow::Borrowed(trimmed))
     } else {
         None
     }
 }
 
-fn extract_best_avatar_from_array(arr: &[Value]) -> Option<String> {
-    arr.iter()
-        .filter_map(|t| {
-            let url = t.get("url")?.as_str()?;
-            let normalized = normalize_channel_avatar_url(url)?;
-            let width = t.get("width").and_then(Value::as_u64).unwrap_or(0);
-            Some((width, normalized))
-        })
-        .max_by_key(|(w, _)| *w)
-        .map(|(_, url)| url)
+fn extract_best_avatar_from_array<'a, J: Json<'a>>(arr: impl Iterator<Item = J>) -> Option<String> {
+    arr.filter_map(|t| {
+        let url = t.get("url")?.as_str()?;
+        let normalized = normalize_channel_avatar_url(url)?;
+        let width = t.get("width").and_then(J::as_u64).unwrap_or(0);
+        Some((width, normalized))
+    })
+    .max_by_key(|(w, _)| *w)
+    .map(|(_, url)| url.into_owned())
 }
 
-fn extract_video_renderer_channel_avatar(v: &Value) -> Option<String> {
+fn extract_video_renderer_channel_avatar<'a, J: Json<'a>>(v: J) -> Option<String> {
     for ptr in [
         "/channelThumbnailSupportedRenderers/channelThumbnailWithLinkRenderer/thumbnail/thumbnails",
         "/channelThumbnail/thumbnails",
         "/avatar/decoratedAvatarViewModel/avatar/avatarViewModel/image/sources",
     ] {
-        if let Some(arr) = v.pointer(ptr).and_then(Value::as_array) {
+        if let Some(arr) = v.pointer(ptr).and_then(J::as_array) {
             if let Some(url) = extract_best_avatar_from_array(arr) {
                 return Some(url);
             }
@@ -4078,12 +4013,12 @@ fn extract_video_renderer_channel_avatar(v: &Value) -> Option<String> {
     None
 }
 
-fn extract_lockup_channel_avatar(meta: &Value) -> Option<String> {
+fn extract_lockup_channel_avatar<'a, J: Json<'a>>(meta: J) -> Option<String> {
     for ptr in [
         "/image/decoratedAvatarViewModel/avatar/avatarViewModel/image/sources",
         "/image/avatarStackViewModel/avatars/0/avatarViewModel/image/sources",
     ] {
-        if let Some(arr) = meta.pointer(ptr).and_then(Value::as_array) {
+        if let Some(arr) = meta.pointer(ptr).and_then(J::as_array) {
             if let Some(url) = extract_best_avatar_from_array(arr) {
                 return Some(url);
             }
@@ -4092,13 +4027,13 @@ fn extract_lockup_channel_avatar(meta: &Value) -> Option<String> {
     None
 }
 
-fn extract_channel_header_avatar(root: &Value) -> Option<String> {
+fn extract_channel_header_avatar<'a, J: Json<'a>>(root: J) -> Option<String> {
     for ptr in [
         "/header/pageHeaderRenderer/content/pageHeaderViewModel/image/decoratedAvatarViewModel/avatar/avatarViewModel/image/sources",
         "/header/c4TabbedHeaderRenderer/avatar/thumbnails",
         "/metadata/channelMetadataRenderer/avatar/thumbnails",
     ] {
-        if let Some(arr) = root.pointer(ptr).and_then(Value::as_array) {
+        if let Some(arr) = root.pointer(ptr).and_then(J::as_array) {
             if let Some(url) = extract_best_avatar_from_array(arr) {
                 return Some(url);
             }
@@ -4107,19 +4042,11 @@ fn extract_channel_header_avatar(root: &Value) -> Option<String> {
     None
 }
 
-fn extract_overlay_time_status_text(v: &Value) -> Option<String> {
-    let overlays = v.get("thumbnailOverlays")?.as_array()?;
-    for ov in overlays {
-        if let Some(ts) = ov.get("thumbnailOverlayTimeStatusRenderer") {
-            if let Some(txt) = ts.get("text").and_then(extract_text) {
-                let trimmed = txt.trim();
-                if !trimmed.is_empty() {
-                    return Some(trimmed.to_string());
-                }
-            }
-        }
-    }
-    None
+fn extract_overlay_time_status_text<'a, J: Json<'a>>(v: J) -> Option<Cow<'a, str>> {
+    v.get("thumbnailOverlays")?.as_array()?.find_map(|ov| {
+        ov.pointer("/thumbnailOverlayTimeStatusRenderer/text")
+            .and_then(extract_text)
+    })
 }
 
 /// Parse YouTube WEB `/youtubei/v1/next` Watch Next recommendations from either:
@@ -4134,6 +4061,10 @@ pub fn parse_watch_next_up_next_json(
     seed_video_id: &str,
     limit: usize,
 ) -> UpNextPage {
+    watch_next_up_next(root, seed_video_id, limit)
+}
+
+fn watch_next_up_next<'a, J: Json<'a>>(root: J, seed_video_id: &str, limit: usize) -> UpNextPage {
     let cap = limit.max(1);
     let mut items = Vec::new();
     let mut continuation: Option<String> = None;
@@ -4143,13 +4074,13 @@ pub fn parse_watch_next_up_next_json(
         seen.insert(seed.to_string());
     }
 
-    let mut process_list = |arr: &[Value]| {
+    let mut process_list = |arr: J::Items| {
         for entry in arr {
             if let Some(cir) = entry.get("continuationItemRenderer") {
                 if let Some(tok) = cir
                     .pointer("/continuationEndpoint/continuationCommand/token")
                     .or_else(|| cir.pointer("/button/buttonRenderer/command/continuationCommand/token"))
-                    .and_then(Value::as_str)
+                    .and_then(J::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 {
@@ -4173,22 +4104,20 @@ pub fn parse_watch_next_up_next_json(
                 .or_else(|| entry.get("videoRenderer").and_then(extract_video_renderer));
 
             if let Some(item) = parsed {
-                if seen.insert(item.id.clone()) {
-                    items.push(item);
-                }
+                push_unique(&mut items, &mut seen, item);
             }
         }
     };
 
     if let Some(results) = root
         .pointer("/contents/twoColumnWatchNextResults/secondaryResults/secondaryResults/results")
-        .and_then(Value::as_array)
+        .and_then(J::as_array)
     {
         process_list(results);
     }
 
     for key in ["onResponseReceivedEndpoints", "onResponseReceivedActions"] {
-        if let Some(endpoints) = root.get(key).and_then(Value::as_array) {
+        if let Some(endpoints) = root.get(key).and_then(J::as_array) {
             for ep in endpoints {
                 let cmd = ep
                     .get("appendContinuationItemsAction")
@@ -4196,12 +4125,12 @@ pub fn parse_watch_next_up_next_json(
                 let Some(cmd) = cmd else {
                     continue;
                 };
-                if let Some(target_id) = cmd.get("targetId").and_then(Value::as_str) {
+                if let Some(target_id) = cmd.get("targetId").and_then(J::as_str) {
                     if target_id.contains("comment") {
                         continue;
                     }
                 }
-                if let Some(arr) = cmd.get("continuationItems").and_then(Value::as_array) {
+                if let Some(arr) = cmd.get("continuationItems").and_then(J::as_array) {
                     process_list(arr);
                 }
             }
@@ -4209,7 +4138,7 @@ pub fn parse_watch_next_up_next_json(
     }
 
     if continuation.is_none() {
-        continuation = items.last().map(|m| format!("seed:{}", m.id));
+        continuation = items.last().map(|m: &MediaItem| format!("seed:{}", m.id));
     }
 
     UpNextPage {
@@ -4227,6 +4156,14 @@ pub fn parse_youtube_playlist_page_json(
     root: &Value,
     is_music_hint: bool,
 ) -> ResolvedPlaylistPage {
+    playlist_page(playlist_id, root, is_music_hint)
+}
+
+fn playlist_page<'a, J: Json<'a>>(
+    playlist_id: &str,
+    root: J,
+    is_music_hint: bool,
+) -> ResolvedPlaylistPage {
     let mut page = ResolvedPlaylistPage {
         playlist_id: playlist_id.trim().to_string(),
         ..Default::default()
@@ -4240,21 +4177,14 @@ pub fn parse_youtube_playlist_page_json(
     collect_playlist_tracks(root, is_music_hint, &mut page.items, &mut seen);
 
     // 3. First playlist track-list continuation token (`continuationItemViewModel` / `continuationItemRenderer` / `nextContinuationData`)
-    page.continuation = root
-        .get("contents")
-        .and_then(extract_continuation_token)
-        .or_else(|| {
-            root.get("continuationContents")
-                .and_then(extract_continuation_token)
-        })
-        .or_else(|| {
-            root.get("onResponseReceivedActions")
-                .and_then(extract_continuation_token)
-        })
-        .or_else(|| {
-            root.get("onResponseReceivedEndpoints")
-                .and_then(extract_continuation_token)
-        });
+    page.continuation = [
+        "contents",
+        "continuationContents",
+        "onResponseReceivedActions",
+        "onResponseReceivedEndpoints",
+    ]
+    .into_iter()
+    .find_map(|key| root.get(key).and_then(continuation_token));
 
     if page.thumbnail_url.is_none() {
         page.thumbnail_url = page.items.first().and_then(|i| i.thumbnail_url.clone());
@@ -4267,21 +4197,20 @@ pub fn parse_youtube_playlist_page_json(
 /// `"The playlist does not exist."` or `"This playlist type is unviewable."`) so error pages
 /// are never confused with genuinely empty playlists.
 pub fn has_playlist_error_alert(root: &Value) -> bool {
-    let Some(alerts) = root.get("alerts").and_then(Value::as_array) else {
+    playlist_error_alert(root)
+}
+
+fn playlist_error_alert<'a, J: Json<'a>>(root: J) -> bool {
+    let Some(mut alerts) = root.get("alerts").and_then(J::as_array) else {
         return false;
     };
-    alerts.iter().any(|alert| {
-        for key in ["alertRenderer", "alertWithButtonRenderer"] {
-            if let Some(r) = alert.get(key) {
-                if r.get("type")
-                    .and_then(Value::as_str)
-                    .is_some_and(|t| t.eq_ignore_ascii_case("ERROR"))
-                {
-                    return true;
-                }
-            }
-        }
-        false
+    alerts.any(|alert| {
+        alert
+            .pick(const { &Keys::new(["alertRenderer", "alertWithButtonRenderer"]) })
+            .into_iter()
+            .flatten()
+            .filter_map(|r| r.get("type").and_then(J::as_str))
+            .any(|t| t.eq_ignore_ascii_case("ERROR"))
     })
 }
 
@@ -4314,279 +4243,247 @@ fn merge_playlist_page(
     dst.continuation = src.continuation;
 }
 
-fn extract_playlist_header_metadata(val: &Value, page: &mut ResolvedPlaylistPage) {
-    match val {
-        Value::Object(map) => {
-            if let Some(ph) = map.get("pageHeaderViewModel") {
-                if page.title.is_empty() {
-                    if let Some(t) = ph
-                        .pointer("/title/dynamicTextViewModel/text/content")
-                        .and_then(Value::as_str)
-                        .map(sanitize_display_text)
-                        .filter(|s| !s.is_empty())
-                    {
-                        page.title = t;
-                    }
-                }
-                if page.thumbnail_url.is_none() {
-                    if let Some(sources) = ph
-                        .pointer("/heroImage/contentPreviewImageViewModel/image/sources")
-                        .and_then(Value::as_array)
-                    {
-                        page.thumbnail_url = extract_best_avatar_from_array(sources);
-                    }
-                }
-                if let Some(rows) = ph
-                    .pointer("/metadata/contentMetadataViewModel/metadataRows")
-                    .and_then(Value::as_array)
+fn extract_playlist_header_metadata<'a, J: Json<'a>>(val: J, page: &mut ResolvedPlaylistPage) {
+    let keys = const {
+        &Keys::new([
+            "pageHeaderViewModel",
+            "playlistHeaderRenderer",
+            "microformatDataRenderer",
+            "playlistMetadataRenderer",
+            "musicResponsiveHeaderRenderer",
+            "musicDetailHeaderRenderer",
+        ])
+    };
+    val.walk(keys, &mut |found| {
+        let [page_header, legacy_header, microformat, metadata, music_header, music_detail] = found;
+        if let Some(ph) = page_header {
+            if page.title.is_empty() {
+                if let Some(t) = ph
+                    .pointer("/title/dynamicTextViewModel/text/content")
+                    .and_then(J::as_str)
+                    .map(sanitize_display_text)
+                    .filter(|s| !s.is_empty())
                 {
-                    for row in rows {
-                        let Some(parts) = row.get("metadataParts").and_then(Value::as_array) else {
-                            continue;
-                        };
-                        for part in parts {
-                            if page.author.is_none() {
-                                if let Some(a) = part
-                                    .pointer("/avatarStack/avatarStackViewModel/text/content")
-                                    .and_then(Value::as_str)
-                                {
-                                    let clean = sanitize_display_text(a);
-                                    let stripped = clean
-                                        .strip_prefix("by ")
-                                        .or_else(|| clean.strip_prefix("By "))
-                                        .unwrap_or(&clean)
-                                        .trim();
-                                    if !stripped.is_empty() {
-                                        page.author = Some(stripped.to_string());
-                                    }
-                                }
-                            }
-                            if page.total_count_text.is_none() {
-                                if let Some(txt) =
-                                    part.pointer("/text/content").and_then(Value::as_str)
-                                {
-                                    let clean = sanitize_display_text(txt);
-                                    let lower = clean.to_lowercase();
-                                    if clean.chars().any(|c| c.is_ascii_digit())
-                                        && (lower.contains("video")
-                                            || lower.contains("track")
-                                            || lower.contains("song")
-                                            || lower.contains("bài"))
-                                    {
-                                        page.total_count_text = Some(clean);
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    page.title = t;
                 }
             }
-
-            if let Some(phr) = map.get("playlistHeaderRenderer") {
-                if page.title.is_empty() {
-                    if let Some(t) = phr.get("title").and_then(extract_text) {
-                        page.title = sanitize_display_text(&t);
-                    }
-                }
-                if page.author.is_none() {
-                    if let Some(a) = phr.get("ownerText").and_then(extract_text) {
-                        let clean = sanitize_display_text(&a);
-                        if !clean.is_empty() {
-                            page.author = Some(clean);
-                        }
-                    }
-                }
-                if page.thumbnail_url.is_none() {
-                    if let Some(arr) = phr
-                        .pointer("/playlistHeaderBanner/heroPlaylistThumbnailRenderer/thumbnail/thumbnails")
-                        .and_then(Value::as_array)
-                    {
-                        page.thumbnail_url = extract_best_avatar_from_array(arr);
-                    }
-                }
-                if page.total_count_text.is_none() {
-                    let count = phr
-                        .get("numVideosText")
-                        .and_then(extract_text)
-                        .or_else(|| phr.pointer("/stats/0").and_then(extract_text))
-                        .map(|s| sanitize_display_text(&s))
-                        .filter(|s| !s.is_empty());
-                    if count.is_some() {
-                        page.total_count_text = count;
-                    }
+            if page.thumbnail_url.is_none() {
+                if let Some(sources) = ph
+                    .pointer("/heroImage/contentPreviewImageViewModel/image/sources")
+                    .and_then(J::as_array)
+                {
+                    page.thumbnail_url = extract_best_avatar_from_array(sources);
                 }
             }
-
-            if let Some(mf) = map.get("microformatDataRenderer") {
-                if page.title.is_empty() {
-                    if let Some(t) = mf.get("title").and_then(Value::as_str) {
-                        let clean = sanitize_display_text(t);
-                        if !clean.is_empty() {
-                            page.title = clean;
-                        }
-                    }
-                }
-                if page.thumbnail_url.is_none() {
-                    if let Some(arr) = mf.pointer("/thumbnail/thumbnails").and_then(Value::as_array)
-                    {
-                        page.thumbnail_url = extract_best_avatar_from_array(arr);
-                    }
-                }
-            }
-
-            if let Some(pm) = map.get("playlistMetadataRenderer") {
-                if page.title.is_empty() {
-                    if let Some(t) = pm.get("title").and_then(Value::as_str) {
-                        let clean = sanitize_display_text(t);
-                        if !clean.is_empty() {
-                            page.title = clean;
-                        }
-                    }
-                }
-            }
-
-            for music_hdr_key in ["musicResponsiveHeaderRenderer", "musicDetailHeaderRenderer"] {
-                if let Some(mh) = map.get(music_hdr_key) {
-                    if page.title.is_empty() {
-                        if let Some(t) = mh.get("title").and_then(extract_text) {
-                            let clean = sanitize_display_text(&t);
-                            if !clean.is_empty() {
-                                page.title = clean;
-                            }
-                        }
-                    }
-                    if page.author.is_none() {
-                        if let Some(a) = mh
-                            .get("straplineTextOne")
-                            .or_else(|| mh.get("subtitle"))
-                            .and_then(extract_text)
-                        {
-                            let clean = sanitize_display_text(&a);
-                            let first = clean.split('•').next().unwrap_or(&clean).trim();
-                            if !first.is_empty()
-                                && !first.eq_ignore_ascii_case("playlist")
-                                && !first.eq_ignore_ascii_case("album")
+            if let Some(rows) = ph
+                .pointer("/metadata/contentMetadataViewModel/metadataRows")
+                .and_then(J::as_array)
+            {
+                for row in rows {
+                    let Some(parts) = row.get("metadataParts").and_then(J::as_array) else {
+                        continue;
+                    };
+                    for part in parts {
+                        if page.author.is_none() {
+                            if let Some(a) = part
+                                .pointer("/avatarStack/avatarStackViewModel/text/content")
+                                .and_then(J::as_str)
                             {
-                                page.author = Some(first.to_string());
+                                let clean = sanitize_display_text(a);
+                                let stripped = clean
+                                    .strip_prefix("by ")
+                                    .or_else(|| clean.strip_prefix("By "))
+                                    .unwrap_or(&clean)
+                                    .trim();
+                                if !stripped.is_empty() {
+                                    page.author = Some(stripped.to_string());
+                                }
                             }
                         }
-                    }
-                    if page.total_count_text.is_none() {
-                        if let Some(sub2) = mh.get("secondSubtitle").and_then(extract_text) {
-                            let clean = sanitize_display_text(&sub2);
-                            let first = clean.split('•').next().unwrap_or(&clean).trim();
-                            if first.chars().any(|c| c.is_ascii_digit()) {
-                                page.total_count_text = Some(first.to_string());
+                        if page.total_count_text.is_none() {
+                            if let Some(txt) = part.pointer("/text/content").and_then(J::as_str) {
+                                let clean = sanitize_display_text(txt);
+                                let lower = clean.to_lowercase();
+                                if clean.chars().any(|c| c.is_ascii_digit())
+                                    && (lower.contains("video")
+                                        || lower.contains("track")
+                                        || lower.contains("song")
+                                        || lower.contains("bài"))
+                                {
+                                    page.total_count_text = Some(clean);
+                                }
                             }
-                        }
-                    }
-                    if page.thumbnail_url.is_none() {
-                        let arr = mh
-                            .pointer("/thumbnail/musicThumbnailRenderer/thumbnail/thumbnails")
-                            .or_else(|| {
-                                mh.pointer(
-                                    "/thumbnail/croppedSquareThumbnailRenderer/thumbnail/thumbnails",
-                                )
-                            })
-                            .and_then(Value::as_array);
-                        if let Some(thumbs) = arr {
-                            page.thumbnail_url = extract_best_avatar_from_array(thumbs);
                         }
                     }
                 }
             }
+        }
 
-            for child in map.values() {
-                extract_playlist_header_metadata(child, page);
+        if let Some(phr) = legacy_header {
+            if page.title.is_empty() {
+                if let Some(t) = phr.get("title").and_then(extract_text) {
+                    page.title = sanitize_display_text(&t);
+                }
+            }
+            if page.author.is_none() {
+                if let Some(a) = phr.get("ownerText").and_then(extract_text) {
+                    let clean = sanitize_display_text(&a);
+                    if !clean.is_empty() {
+                        page.author = Some(clean);
+                    }
+                }
+            }
+            if page.thumbnail_url.is_none() {
+                if let Some(arr) = phr
+                    .pointer(
+                        "/playlistHeaderBanner/heroPlaylistThumbnailRenderer/thumbnail/thumbnails",
+                    )
+                    .and_then(J::as_array)
+                {
+                    page.thumbnail_url = extract_best_avatar_from_array(arr);
+                }
+            }
+            if page.total_count_text.is_none() {
+                let count = phr
+                    .get("numVideosText")
+                    .and_then(extract_text)
+                    .or_else(|| phr.pointer("/stats/0").and_then(extract_text))
+                    .map(|s| sanitize_display_text(&s))
+                    .filter(|s| !s.is_empty());
+                if count.is_some() {
+                    page.total_count_text = count;
+                }
             }
         }
-        Value::Array(arr) => {
-            for child in arr {
-                extract_playlist_header_metadata(child, page);
+
+        if let Some(mf) = microformat {
+            if page.title.is_empty() {
+                if let Some(t) = mf.get("title").and_then(J::as_str) {
+                    let clean = sanitize_display_text(t);
+                    if !clean.is_empty() {
+                        page.title = clean;
+                    }
+                }
+            }
+            if page.thumbnail_url.is_none() {
+                if let Some(arr) = mf.pointer("/thumbnail/thumbnails").and_then(J::as_array) {
+                    page.thumbnail_url = extract_best_avatar_from_array(arr);
+                }
             }
         }
-        _ => {}
-    }
+
+        if let Some(pm) = metadata {
+            if page.title.is_empty() {
+                if let Some(t) = pm.get("title").and_then(J::as_str) {
+                    let clean = sanitize_display_text(t);
+                    if !clean.is_empty() {
+                        page.title = clean;
+                    }
+                }
+            }
+        }
+
+        for mh in [music_header, music_detail].into_iter().flatten() {
+            if page.title.is_empty() {
+                if let Some(t) = mh.get("title").and_then(extract_text) {
+                    let clean = sanitize_display_text(&t);
+                    if !clean.is_empty() {
+                        page.title = clean;
+                    }
+                }
+            }
+            if page.author.is_none() {
+                if let Some(a) = mh
+                    .get("straplineTextOne")
+                    .or_else(|| mh.get("subtitle"))
+                    .and_then(extract_text)
+                {
+                    let clean = sanitize_display_text(&a);
+                    let first = clean.split('•').next().unwrap_or(&clean).trim();
+                    if !first.is_empty()
+                        && !first.eq_ignore_ascii_case("playlist")
+                        && !first.eq_ignore_ascii_case("album")
+                    {
+                        page.author = Some(first.to_string());
+                    }
+                }
+            }
+            if page.total_count_text.is_none() {
+                if let Some(sub2) = mh.get("secondSubtitle").and_then(extract_text) {
+                    let clean = sanitize_display_text(&sub2);
+                    let first = clean.split('•').next().unwrap_or(&clean).trim();
+                    if first.chars().any(|c| c.is_ascii_digit()) {
+                        page.total_count_text = Some(first.to_string());
+                    }
+                }
+            }
+            if page.thumbnail_url.is_none() {
+                let arr = mh
+                    .pointer("/thumbnail/musicThumbnailRenderer/thumbnail/thumbnails")
+                    .or_else(|| {
+                        mh.pointer("/thumbnail/croppedSquareThumbnailRenderer/thumbnail/thumbnails")
+                    })
+                    .and_then(J::as_array);
+                if let Some(thumbs) = arr {
+                    page.thumbnail_url = extract_best_avatar_from_array(thumbs);
+                }
+            }
+        }
+
+        Walk::Into
+    });
 }
 
-fn collect_playlist_tracks(
-    val: &Value,
+fn collect_playlist_tracks<'a, J: Json<'a>>(
+    val: J,
     is_music_hint: bool,
     out: &mut Vec<MediaItem>,
     seen: &mut HashSet<String>,
 ) {
-    match val {
-        Value::Object(map) => {
-            // Skip unrelated recommendation carousels on WEB_REMIX playlist pages.
-            if map.contains_key("musicCarouselShelfRenderer") {
-                return;
-            }
-            if let Some(shelf) = map
-                .get("musicPlaylistShelfRenderer")
-                .or_else(|| map.get("musicPlaylistShelfContinuation"))
-            {
-                if let Some(contents) = shelf.get("contents") {
-                    collect_playlist_tracks(contents, true, out, seen);
-                }
-                return;
-            }
-            if let Some(pvr) = map.get("playlistVideoRenderer") {
-                if let Some(mut item) = extract_playlist_video_renderer(pvr) {
-                    if is_music_hint {
-                        item.is_music = true;
-                    }
-                    if seen.insert(item.id.clone()) {
-                        out.push(item);
-                    }
-                }
-                return;
-            }
-            if let Some(lvm) = map.get("lockupViewModel") {
-                if let Some(mut item) = extract_lockup_view_model(lvm) {
-                    if is_music_hint {
-                        item.is_music = true;
-                    }
-                    if seen.insert(item.id.clone()) {
-                        out.push(item);
-                    }
-                }
-                return;
-            }
-            if let Some(mr) = map.get("musicResponsiveListItemRenderer") {
-                if let Some(mut item) = extract_music_list_item(mr) {
-                    item.is_music = true;
-                    if seen.insert(item.id.clone()) {
-                        out.push(item);
-                    }
-                }
-                return;
-            }
-            if let Some(ppvr) = map.get("playlistPanelVideoRenderer") {
-                if let Some(mut item) = extract_playlist_video_renderer(ppvr) {
-                    if is_music_hint {
-                        item.is_music = true;
-                    }
-                    if seen.insert(item.id.clone()) {
-                        out.push(item);
-                    }
-                }
-                return;
-            }
-            for child in map.values() {
-                collect_playlist_tracks(child, is_music_hint, out, seen);
-            }
+    let keys = const {
+        &Keys::new([
+            "musicCarouselShelfRenderer",
+            "musicPlaylistShelfRenderer",
+            "musicPlaylistShelfContinuation",
+            "playlistVideoRenderer",
+            "lockupViewModel",
+            "musicResponsiveListItemRenderer",
+            "playlistPanelVideoRenderer",
+        ])
+    };
+    val.walk(keys, &mut |found| {
+        let [carousel, shelf, shelf_continuation, video, lockup, music, panel] = found;
+        // Skip unrelated recommendation carousels on WEB_REMIX playlist pages.
+        if carousel.is_some() {
+            return Walk::Over;
         }
-        Value::Array(arr) => {
-            for child in arr {
-                collect_playlist_tracks(child, is_music_hint, out, seen);
+        if let Some(shelf) = shelf.or(shelf_continuation) {
+            if let Some(contents) = shelf.get("contents") {
+                collect_playlist_tracks(contents, true, out, seen);
             }
+            return Walk::Over;
         }
-        _ => {}
-    }
+        let track = if let Some(pvr) = video {
+            extract_playlist_video_renderer(pvr)
+        } else if let Some(lvm) = lockup {
+            extract_lockup_view_model(lvm)
+        } else if let Some(mr) = music {
+            extract_music_list_item(mr)
+        } else if let Some(ppvr) = panel {
+            extract_playlist_video_renderer(ppvr)
+        } else {
+            return Walk::Into;
+        };
+        if let Some(mut item) = track {
+            item.is_music |= is_music_hint;
+            push_unique(out, seen, item);
+        }
+        Walk::Over
+    });
 }
 
-fn extract_playlist_video_renderer(v: &Value) -> Option<MediaItem> {
-    if v.get("isPlayable").and_then(Value::as_bool) == Some(false) {
+fn extract_playlist_video_renderer<'a, J: Json<'a>>(v: J) -> Option<MediaItem> {
+    if v.get("isPlayable").and_then(J::as_bool) == Some(false) {
         return None;
     }
     let video_id = v.get("videoId")?.as_str()?.trim();
@@ -4594,9 +4491,6 @@ fn extract_playlist_video_renderer(v: &Value) -> Option<MediaItem> {
         return None;
     }
     let title = extract_text(v.get("title")?)?;
-    if title.is_empty() {
-        return None;
-    }
     let owner = v
         .get("shortBylineText")
         .or_else(|| v.get("longBylineText"))
@@ -4610,10 +4504,9 @@ fn extract_playlist_video_renderer(v: &Value) -> Option<MediaItem> {
 
     let duration_sec = v
         .get("lengthSeconds")
-        .and_then(|n| match n {
-            Value::String(s) => s.trim().parse::<f64>().ok(),
-            Value::Number(num) => num.as_f64(),
-            _ => None,
+        .and_then(|n| match n.as_str() {
+            Some(s) => s.trim().parse::<f64>().ok(),
+            None => n.as_f64(),
         })
         .or_else(|| {
             v.get("lengthText")
@@ -4653,60 +4546,61 @@ fn extract_playlist_video_renderer(v: &Value) -> Option<MediaItem> {
     Some(item)
 }
 
-fn find_first_uc_browse_id(val: &Value) -> Option<String> {
-    match val {
-        Value::Object(map) => {
-            if let Some(bid) = val
-                .pointer("/browseEndpoint/browseId")
-                .and_then(Value::as_str)
-            {
-                if bid.starts_with("UC") && bid.len() >= 20 {
-                    return Some(bid.to_string());
-                }
-            }
-            map.values().find_map(find_first_uc_browse_id)
-        }
-        Value::Array(arr) => arr.iter().find_map(find_first_uc_browse_id),
-        _ => None,
-    }
+fn find_first_uc_browse_id<'a, J: Json<'a>>(val: J) -> Option<String> {
+    val.find(const { &Keys::new(["browseEndpoint"]) }, |[endpoint]| {
+        endpoint?
+            .get("browseId")?
+            .as_str()
+            .filter(|bid| bid.starts_with("UC") && bid.len() >= 20)
+            .map(str::to_string)
+    })
 }
 
 fn is_live_label(raw: &str) -> bool {
-    let lower = sanitize_display_text(raw).to_lowercase();
-    matches!(
-        lower.as_str(),
-        "live" | "live now" | "trực tiếp" | "đang phát trực tiếp" | "en vivo" | "en direct"
-    )
+    is_clean_live_label(&clean_display_text(raw))
+}
+
+fn is_clean_live_label(clean: &str) -> bool {
+    // The first character already rules out durations, dates and counts.
+    clean.starts_with(['l', 'L', 't', 'T', 'đ', 'Đ', 'e', 'E'])
+        && matches!(
+            clean.to_lowercase().as_str(),
+            "live" | "live now" | "trực tiếp" | "đang phát trực tiếp" | "en vivo" | "en direct"
+        )
 }
 
 fn is_live_watching_text(raw: &str) -> bool {
-    let lower = sanitize_display_text(raw).to_lowercase();
-    lower.contains("watching") || lower.contains("đang xem")
+    is_clean_watching_text(&clean_display_text(raw))
+}
+
+fn is_clean_watching_text(clean: &str) -> bool {
+    contains_any_ignore_case(clean, ["watching", "đang xem", "Đang xem"])
 }
 
 fn is_likely_music_video(title: &str, channel: &str) -> bool {
-    let ch_lower = channel.to_lowercase();
-    if ch_lower.ends_with(" - topic") || ch_lower.ends_with("vevo") {
-        return true;
-    }
-    let t_lower = title.to_lowercase();
-    t_lower.contains("official music video")
-        || t_lower.contains("official mv")
-        || t_lower.contains("official audio")
-        || t_lower.contains("(official video)")
-        || t_lower.contains("[official video]")
-        || t_lower.contains("lyric video")
-        || t_lower.contains("music video")
+    ends_with_ignore_case(channel, " - topic")
+        || ends_with_ignore_case(channel, "vevo")
+        || contains_any_ignore_case(
+            title,
+            [
+                "music video",
+                "lyric video",
+                "official mv",
+                "official audio",
+                "(official video)",
+                "[official video]",
+            ],
+        )
 }
 
-fn has_music_badge(v: &Value) -> bool {
-    if let Some(badges) = v.get("ownerBadges").and_then(Value::as_array) {
+fn has_music_badge<'a, J: Json<'a>>(v: J) -> bool {
+    if let Some(badges) = v.get("ownerBadges").and_then(J::as_array) {
         for b in badges {
             if let Some(icon) = b
                 .pointer("/metadataBadgeRenderer/icon/iconType")
-                .and_then(Value::as_str)
+                .and_then(J::as_str)
             {
-                if icon.contains("OFFICIAL_ARTIST") || icon == "MUSIC" {
+                if contains_any(icon, ["OFFICIAL_ARTIST"]) || icon == "MUSIC" {
                     return true;
                 }
             }
@@ -4715,36 +4609,45 @@ fn has_music_badge(v: &Value) -> bool {
     false
 }
 
-fn extract_lockup_overlay_badges(
-    val: &Value,
+fn extract_lockup_overlay_badges<'a, J: Json<'a>>(
+    val: J,
     duration_sec: &mut f64,
     is_live: &mut bool,
     is_music: &mut bool,
 ) {
-    match val {
-        Value::Object(map) => {
-            if let Some(badge) = map.get("thumbnailBadgeViewModel") {
-                if let Some(style) = badge.get("badgeStyle").and_then(Value::as_str) {
-                    if style.contains("LIVE") || style.contains("RED") {
+    let keys = const {
+        &Keys::new([
+            "thumbnailBadgeViewModel",
+            "badgeViewModel",
+            "metadataBadgeRenderer",
+            "thumbnailOverlayTimeStatusRenderer",
+        ])
+    };
+    val.walk(
+        keys,
+        &mut |[thumbnail_badge, badge_vm, metadata_badge, time_status]| {
+            if let Some(badge) = thumbnail_badge {
+                if let Some(style) = badge.get("badgeStyle").and_then(J::as_str) {
+                    if contains_any(style, ["LIVE", "RED"]) {
                         *is_live = true;
                     }
                 }
-                if let Some(sources) = badge.pointer("/icon/sources").and_then(Value::as_array) {
+                if let Some(sources) = badge.pointer("/icon/sources").and_then(J::as_array) {
                     for src in sources {
-                        if let Some(name) = src
-                            .pointer("/clientResource/imageName")
-                            .and_then(Value::as_str)
+                        if let Some(name) =
+                            src.pointer("/clientResource/imageName").and_then(J::as_str)
                         {
-                            let upper = name.to_ascii_uppercase();
-                            if upper == "MUSIC" || upper.contains("AUDIO_BADGE") || upper.contains("MUSIC_NOTE") {
+                            if name.eq_ignore_ascii_case("MUSIC")
+                                || contains_any_ignore_case(name, ["audio_badge", "music_note"])
+                            {
                                 *is_music = true;
-                            } else if upper.contains("LIVE") {
+                            } else if contains_any_ignore_case(name, ["live"]) {
                                 *is_live = true;
                             }
                         }
                     }
                 }
-                if let Some(text) = badge.get("text").and_then(Value::as_str) {
+                if let Some(text) = badge.get("text").and_then(J::as_str) {
                     let trimmed = text.trim();
                     if is_live_label(trimmed) {
                         *is_live = true;
@@ -4755,37 +4658,37 @@ fn extract_lockup_overlay_badges(
                     }
                 }
             }
-            if let Some(bvm) = map.get("badgeViewModel") {
-                if let Some(style) = bvm.get("badgeStyle").and_then(Value::as_str) {
-                    if style.contains("LIVE") {
+            if let Some(bvm) = badge_vm {
+                if let Some(style) = bvm.get("badgeStyle").and_then(J::as_str) {
+                    if contains_any(style, ["LIVE"]) {
                         *is_live = true;
                     }
                 }
-                if let Some(label) = bvm.get("label").and_then(Value::as_str) {
+                if let Some(label) = bvm.get("label").and_then(J::as_str) {
                     if is_live_label(label) {
                         *is_live = true;
                     }
                 }
             }
-            if let Some(mbr) = map.get("metadataBadgeRenderer") {
-                if let Some(style) = mbr.get("style").and_then(Value::as_str) {
-                    if style.contains("LIVE") {
+            if let Some(mbr) = metadata_badge {
+                if let Some(style) = mbr.get("style").and_then(J::as_str) {
+                    if contains_any(style, ["LIVE"]) {
                         *is_live = true;
                     }
                 }
-                if let Some(label) = mbr.get("label").and_then(Value::as_str) {
+                if let Some(label) = mbr.get("label").and_then(J::as_str) {
                     if is_live_label(label) {
                         *is_live = true;
                     }
                 }
-                if let Some(icon) = mbr.pointer("/icon/iconType").and_then(Value::as_str) {
-                    if icon.contains("OFFICIAL_ARTIST") || icon == "MUSIC" {
+                if let Some(icon) = mbr.pointer("/icon/iconType").and_then(J::as_str) {
+                    if contains_any(icon, ["OFFICIAL_ARTIST"]) || icon == "MUSIC" {
                         *is_music = true;
                     }
                 }
             }
-            if let Some(ts) = map.get("thumbnailOverlayTimeStatusRenderer") {
-                if let Some(style) = ts.get("style").and_then(Value::as_str) {
+            if let Some(ts) = time_status {
+                if let Some(style) = ts.get("style").and_then(J::as_str) {
                     if style.eq_ignore_ascii_case("LIVE") {
                         *is_live = true;
                     }
@@ -4800,64 +4703,39 @@ fn extract_lockup_overlay_badges(
                     }
                 }
             }
-            for child in map.values() {
-                extract_lockup_overlay_badges(child, duration_sec, is_live, is_music);
-            }
-        }
-        Value::Array(arr) => {
-            for child in arr {
-                extract_lockup_overlay_badges(child, duration_sec, is_live, is_music);
-            }
-        }
-        _ => {}
-    }
+            Walk::Into
+        },
+    );
 }
 
 /// Extract playable `Vec<MediaItem>` tracks from a YouTube Music InnerTube `WEB_REMIX` JSON payload.
 pub fn parse_music_response_json(root: &Value) -> Vec<MediaItem> {
+    music_items(root)
+}
+
+pub(crate) fn music_items<'a, J: Json<'a>>(root: J) -> Vec<MediaItem> {
     let mut items = Vec::new();
     let mut seen = HashSet::new();
-    collect_music_items(root, &mut items, &mut seen);
+    let keys = const { &Keys::new(["musicResponsiveListItemRenderer", "musicTwoRowItemRenderer"]) };
+    root.walk(keys, &mut |[list_item, two_row]| {
+        if let Some(item) = list_item.and_then(extract_music_list_item) {
+            push_unique(&mut items, &mut seen, item);
+        }
+        if let Some(item) = two_row.and_then(extract_music_two_row_item) {
+            push_unique(&mut items, &mut seen, item);
+        }
+        Walk::Into
+    });
     items
 }
 
-fn collect_music_items(val: &Value, out: &mut Vec<MediaItem>, seen: &mut HashSet<String>) {
-    match val {
-        Value::Object(map) => {
-            if let Some(renderer) = map.get("musicResponsiveListItemRenderer") {
-                if let Some(item) = extract_music_list_item(renderer) {
-                    if seen.insert(item.id.clone()) {
-                        out.push(item);
-                    }
-                }
-            }
-            if let Some(renderer) = map.get("musicTwoRowItemRenderer") {
-                if let Some(item) = extract_music_two_row_item(renderer) {
-                    if seen.insert(item.id.clone()) {
-                        out.push(item);
-                    }
-                }
-            }
-            for child in map.values() {
-                collect_music_items(child, out, seen);
-            }
-        }
-        Value::Array(arr) => {
-            for child in arr {
-                collect_music_items(child, out, seen);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn extract_music_list_item(r: &Value) -> Option<MediaItem> {
+fn extract_music_list_item<'a, J: Json<'a>>(r: J) -> Option<MediaItem> {
     let video_id = r
         .pointer("/playlistItemData/videoId")
-        .and_then(Value::as_str)
+        .and_then(J::as_str)
         .or_else(|| {
             r.pointer("/overlay/musicItemThumbnailOverlayRenderer/content/musicPlayButtonRenderer/playNavigationEndpoint/watchEndpoint/videoId")
-                .and_then(Value::as_str)
+                .and_then(J::as_str)
         })
         .or_else(|| find_first_watch_video_id(r))?;
 
@@ -4865,22 +4743,18 @@ fn extract_music_list_item(r: &Value) -> Option<MediaItem> {
         return None;
     }
 
-    let flex_cols = r.get("flexColumns").and_then(Value::as_array)?;
+    let mut flex_cols = r.get("flexColumns").and_then(J::as_array)?;
     let title = flex_cols
-        .first()
+        .next()
         .and_then(|c| c.pointer("/musicResponsiveListItemFlexColumnRenderer/text"))
         .and_then(extract_text)?;
-
-    if title.is_empty() {
-        return None;
-    }
 
     let mut channel = String::new();
     let mut channel_id: Option<String> = None;
     let mut duration_sec = 0.0_f64;
     let mut view_count: Option<u64> = None;
 
-    for col in flex_cols.iter().skip(1) {
+    for col in flex_cols {
         if let Some(text_obj) = col.pointer("/musicResponsiveListItemFlexColumnRenderer/text") {
             if channel_id.is_none() {
                 channel_id = extract_browse_id(text_obj);
@@ -4889,7 +4763,7 @@ fn extract_music_list_item(r: &Value) -> Option<MediaItem> {
         }
     }
 
-    if let Some(fixed_cols) = r.get("fixedColumns").and_then(Value::as_array) {
+    if let Some(fixed_cols) = r.get("fixedColumns").and_then(J::as_array) {
         for col in fixed_cols {
             if let Some(text) = col
                 .pointer("/musicResponsiveListItemFixedColumnRenderer/text")
@@ -4925,13 +4799,13 @@ fn extract_music_list_item(r: &Value) -> Option<MediaItem> {
     Some(item)
 }
 
-fn extract_music_two_row_item(r: &Value) -> Option<MediaItem> {
+fn extract_music_two_row_item<'a, J: Json<'a>>(r: J) -> Option<MediaItem> {
     let video_id = r
         .pointer("/navigationEndpoint/watchEndpoint/videoId")
-        .and_then(Value::as_str)
+        .and_then(J::as_str)
         .or_else(|| {
             r.pointer("/thumbnailOverlay/musicItemThumbnailOverlayRenderer/content/musicPlayButtonRenderer/playNavigationEndpoint/watchEndpoint/videoId")
-                .and_then(Value::as_str)
+                .and_then(J::as_str)
         })
         .or_else(|| find_first_watch_video_id(r))?;
 
@@ -4940,9 +4814,6 @@ fn extract_music_two_row_item(r: &Value) -> Option<MediaItem> {
     }
 
     let title = r.get("title").and_then(extract_text)?;
-    if title.is_empty() {
-        return None;
-    }
 
     let mut channel = String::new();
     let mut duration_sec = 0.0_f64;
@@ -4977,8 +4848,8 @@ fn extract_music_two_row_item(r: &Value) -> Option<MediaItem> {
     Some(item)
 }
 
-fn parse_music_subtitle_runs(
-    text_obj: &Value,
+fn parse_music_subtitle_runs<'a>(
+    text_obj: impl Json<'a>,
     channel: &mut String,
     duration_sec: &mut f64,
     view_count: &mut Option<u64>,
@@ -4991,11 +4862,12 @@ fn parse_music_subtitle_runs(
         if seg.is_empty() {
             continue;
         }
-        let lower = seg.to_ascii_lowercase();
-        if matches!(
-            lower.as_str(),
-            "song" | "video" | "single" | "album" | "ep" | "episode" | "podcast" | "explicit"
-        ) {
+        if [
+            "song", "video", "single", "album", "ep", "episode", "podcast", "explicit",
+        ]
+        .iter()
+        .any(|kind| seg.eq_ignore_ascii_case(kind))
+        {
             continue;
         }
         if let Some(d) = parse_duration_text(seg) {
@@ -5004,7 +4876,7 @@ fn parse_music_subtitle_runs(
             }
             continue;
         }
-        if lower.contains("view") || lower.contains("play") {
+        if contains_any_ignore_case(seg, ["view", "play"]) {
             if view_count.is_none() {
                 *view_count = parse_view_count(seg);
             }
@@ -5016,63 +4888,49 @@ fn parse_music_subtitle_runs(
     }
 }
 
-fn find_first_watch_video_id(val: &Value) -> Option<&str> {
-    match val {
-        Value::Object(map) => {
-            if let Some(we) = map.get("watchEndpoint") {
-                if let Some(id) = we.get("videoId").and_then(Value::as_str) {
-                    if is_valid_video_id(id) {
-                        return Some(id);
-                    }
-                }
-            }
-            for child in map.values() {
-                if let Some(found) = find_first_watch_video_id(child) {
-                    return Some(found);
-                }
-            }
-            None
-        }
-        Value::Array(arr) => arr.iter().find_map(find_first_watch_video_id),
-        _ => None,
-    }
+fn find_first_watch_video_id<'a, J: Json<'a>>(val: J) -> Option<&'a str> {
+    val.find(const { &Keys::new(["watchEndpoint"]) }, |[endpoint]| {
+        endpoint?
+            .get("videoId")?
+            .as_str()
+            .filter(|id| is_valid_video_id(id))
+    })
 }
 
-fn extract_text(val: &Value) -> Option<String> {
-    if let Some(simple) = val.get("simpleText").and_then(Value::as_str) {
-        let trimmed = simple.trim();
-        if !trimmed.is_empty() {
-            return Some(trimmed.to_string());
+/// Trimmed, non-empty text of a label node: `simpleText`, else the joined `runs[].text`.
+pub(crate) fn extract_text<'a, J: Json<'a>>(val: J) -> Option<Cow<'a, str>> {
+    let [simple, runs] = val.pick(const { &Keys::new(["simpleText", "runs"]) });
+    if let Some(text) = simple
+        .and_then(J::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(Cow::Borrowed(text));
+    }
+    let mut joined = Cow::Borrowed("");
+    for run in runs?.as_array()? {
+        if let Some(text) = run.get("text").and_then(J::as_str) {
+            joined += text;
         }
     }
-    if let Some(runs) = val.get("runs").and_then(Value::as_array) {
-        let mut buf = String::new();
-        for run in runs {
-            if let Some(t) = run.get("text").and_then(Value::as_str) {
-                buf.push_str(t);
-            }
-        }
-        let trimmed = buf.trim();
-        if !trimmed.is_empty() {
-            return Some(trimmed.to_string());
-        }
-    }
-    None
+    let text = match joined {
+        Cow::Borrowed(text) => Cow::Borrowed(text.trim()),
+        Cow::Owned(text) if text.trim().len() == text.len() => Cow::Owned(text),
+        Cow::Owned(text) => Cow::Owned(text.trim().to_string()),
+    };
+    (!text.is_empty()).then_some(text)
 }
 
-fn extract_browse_id(val: &Value) -> Option<String> {
-    let runs = val.get("runs").and_then(Value::as_array)?;
-    for run in runs {
-        if let Some(bid) = run
-            .pointer("/navigationEndpoint/browseEndpoint/browseId")
-            .and_then(Value::as_str)
-        {
-            if bid.starts_with("UC") {
-                return Some(bid.to_string());
-            }
-        }
-    }
-    None
+/// First `UC...` channel ID linked from a label's `runs[]`.
+pub(crate) fn extract_browse_id<'a, J: Json<'a>>(val: J) -> Option<String> {
+    val.get("runs")?
+        .as_array()?
+        .filter_map(|run| {
+            run.pointer("/navigationEndpoint/browseEndpoint/browseId")
+                .and_then(J::as_str)
+        })
+        .find(|bid| bid.starts_with("UC"))
+        .map(str::to_string)
 }
 
 /// Canonical true-16:9 YouTube fallback thumbnail (`320x180`, guaranteed to exist with zero baked-in black bars).
@@ -5082,8 +4940,7 @@ pub fn canonical_16_9_thumbnail(video_id: &str) -> String {
 
 /// Returns `true` when a `ytimg.com` thumbnail is a 4:3 letterboxed variant (baked-in black bars).
 pub fn is_letterboxed_4_3_thumbnail(url: &str, width: u32, height: u32) -> bool {
-    let lower = url.to_ascii_lowercase();
-    if !lower.contains("ytimg.com") {
+    if !contains_any_ignore_case(url, ["ytimg.com"]) {
         return false;
     }
 
@@ -5099,18 +4956,21 @@ pub fn is_letterboxed_4_3_thumbnail(url: &str, width: u32, height: u32) -> bool 
     }
 
     // Without explicit 16:9 dimensions, check known 4:3 letterboxed filenames (when no `sqp=` crop param).
-    let path_part = lower.split('?').next().unwrap_or(&lower);
-    let has_sqp = lower.contains("sqp=");
-    !has_sqp
-        && (path_part.ends_with("/hqdefault.jpg")
-            || path_part.ends_with("/hqdefault.webp")
-            || path_part.ends_with("/sddefault.jpg")
-            || path_part.ends_with("/sddefault.webp")
-            || path_part.ends_with("/default.jpg")
-            || path_part.ends_with("/0.jpg")
-            || path_part.ends_with("/1.jpg")
-            || path_part.ends_with("/2.jpg")
-            || path_part.ends_with("/3.jpg"))
+    let path_part = url.split('?').next().unwrap_or(url);
+    [
+        "/hqdefault.jpg",
+        "/hqdefault.webp",
+        "/sddefault.jpg",
+        "/sddefault.webp",
+        "/default.jpg",
+        "/0.jpg",
+        "/1.jpg",
+        "/2.jpg",
+        "/3.jpg",
+    ]
+    .iter()
+    .any(|name| ends_with_ignore_case(path_part, name))
+        && !contains_any_ignore_case(url, ["sqp="])
 }
 
 /// Select the highest-quality true 16:9 thumbnail (or square Google Music album art when
@@ -5120,18 +4980,17 @@ pub fn select_best_16_9_thumbnail(
     video_id: &str,
     allow_square_music: bool,
 ) -> String {
-    let mut best: Option<(i64, String)> = None;
+    let mut best: Option<(i64, Cow<'_, str>)> = None;
 
     for &(width, height, raw_url) in candidates {
         let trimmed = raw_url.trim();
         if trimmed.is_empty() {
             continue;
         }
-        let url = upgrade_thumbnail_url(trimmed);
-        let lower = url.to_ascii_lowercase();
+        let url = upgraded_thumbnail_url(trimmed);
 
         // Square YouTube Music album artwork on lh3.googleusercontent.com has zero black bars.
-        if allow_square_music && lower.contains("googleusercontent.com") {
+        if allow_square_music && contains_any_ignore_case(&url, ["googleusercontent.com"]) {
             let score = 250_000 + (width.min(2048) as i64) * 10;
             if best.as_ref().is_none_or(|(s, _)| score > *s) {
                 best = Some((score, url));
@@ -5143,25 +5002,25 @@ pub fn select_best_16_9_thumbnail(
             continue;
         }
 
-        let path_part = lower.split('?').next().unwrap_or(&lower);
-        let is_explicit_16_9 = (width > 0 && height > 0 && (width as f32 / height as f32) >= 1.55)
-            || path_part.contains("maxresdefault")
-            || path_part.contains("hq720")
-            || path_part.contains("mqdefault");
+        let path_part = url.split('?').next().unwrap_or(&url);
+        // Bonus of the file names that are 16:9 even without dimensions.
+        let name_score: i64 = if contains_any_ignore_case(path_part, ["maxresdefault"]) {
+            4_000
+        } else if contains_any_ignore_case(path_part, ["hq720"]) {
+            3_000
+        } else if contains_any_ignore_case(path_part, ["mqdefault"]) {
+            1_000
+        } else {
+            0
+        };
+        let is_explicit_16_9 =
+            name_score > 0 || (width > 0 && height > 0 && (width as f32 / height as f32) >= 1.55);
 
         let mut score: i64 = if is_explicit_16_9 { 100_000 } else { 40_000 };
-        score += (width.min(1920) as i64) * 10;
-
-        if path_part.contains("maxresdefault") {
-            score += 4_000;
-        } else if path_part.contains("hq720") {
-            score += 3_000;
-        } else if path_part.contains("mqdefault") {
-            score += 1_000;
-        }
+        score += (width.min(1920) as i64) * 10 + name_score;
 
         // Prefer JPEG over WebP at identical resolution for universal fast decode.
-        if path_part.ends_with(".jpg") || path_part.ends_with(".jpeg") {
+        if ends_with_ignore_case(path_part, ".jpg") || ends_with_ignore_case(path_part, ".jpeg") {
             score += 500;
         }
 
@@ -5170,47 +5029,47 @@ pub fn select_best_16_9_thumbnail(
         }
     }
 
-    best.map(|(_, u)| u)
+    best.map(|(_, u)| u.into_owned())
         .unwrap_or_else(|| canonical_16_9_thumbnail(video_id))
 }
 
-fn select_best_16_9_thumbnail_from_value(
-    val: Option<&Value>,
+/// `(width, height, url)` of every entry in a `thumbnails` / `sources` array.
+pub(crate) fn thumbnail_candidates<'a, J: Json<'a>>(list: Option<J>) -> Vec<(u32, u32, &'a str)> {
+    list.and_then(J::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|t| {
+            let url = t.get("url")?.as_str()?;
+            let width = t.get("width").and_then(J::as_u64).unwrap_or(0) as u32;
+            let height = t.get("height").and_then(J::as_u64).unwrap_or(0) as u32;
+            Some((width, height, url))
+        })
+        .collect()
+}
+
+fn select_best_16_9_thumbnail_from_value<'a, J: Json<'a>>(
+    val: Option<J>,
     video_id: &str,
     allow_square_music: bool,
 ) -> String {
-    let candidates: Vec<(u32, u32, &str)> = val
-        .and_then(|v| v.get("thumbnails"))
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|t| {
-                    let url = t.get("url")?.as_str()?;
-                    let width = t.get("width").and_then(Value::as_u64).unwrap_or(0) as u32;
-                    let height = t.get("height").and_then(Value::as_u64).unwrap_or(0) as u32;
-                    Some((width, height, url))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-
+    let candidates = thumbnail_candidates(val.and_then(|v| v.get("thumbnails")));
     select_best_16_9_thumbnail(&candidates, video_id, allow_square_music)
 }
 
-fn has_live_badge(v: &Value) -> bool {
-    if let Some(badges) = v.get("badges").and_then(Value::as_array) {
+fn has_live_badge<'a, J: Json<'a>>(v: J) -> bool {
+    if let Some(badges) = v.get("badges").and_then(J::as_array) {
         for b in badges {
             if let Some(style) = b
                 .pointer("/metadataBadgeRenderer/style")
-                .and_then(Value::as_str)
+                .and_then(J::as_str)
             {
-                if style.contains("LIVE") {
+                if contains_any(style, ["LIVE"]) {
                     return true;
                 }
             }
             if let Some(label) = b
                 .pointer("/metadataBadgeRenderer/label")
-                .and_then(Value::as_str)
+                .and_then(J::as_str)
             {
                 if is_live_label(label) {
                     return true;
@@ -5218,11 +5077,11 @@ fn has_live_badge(v: &Value) -> bool {
             }
         }
     }
-    if let Some(overlays) = v.get("thumbnailOverlays").and_then(Value::as_array) {
+    if let Some(overlays) = v.get("thumbnailOverlays").and_then(J::as_array) {
         for ov in overlays {
             if ov
                 .pointer("/thumbnailOverlayTimeStatusRenderer/style")
-                .and_then(Value::as_str)
+                .and_then(J::as_str)
                 .is_some_and(|s| s.eq_ignore_ascii_case("LIVE"))
             {
                 return true;
@@ -5234,18 +5093,22 @@ fn has_live_badge(v: &Value) -> bool {
 
 /// Upgrade protocol-relative or tiny square YouTube Music thumbnails (`w60-h60`) to crisp Retina sizes.
 pub fn upgrade_thumbnail_url(url: &str) -> String {
+    upgraded_thumbnail_url(url).into_owned()
+}
+
+fn upgraded_thumbnail_url(url: &str) -> Cow<'_, str> {
     let normalized = if url.starts_with("//") {
-        format!("https:{url}")
+        Cow::Owned(format!("https:{url}"))
     } else {
-        url.to_string()
+        Cow::Borrowed(url)
     };
 
-    if normalized.contains("googleusercontent.com") {
-        if let Some(eq_idx) = normalized.rfind('=') {
-            let suffix = &normalized[eq_idx + 1..];
-            if suffix.starts_with('w') && suffix.contains("-h") {
-                return format!("{}=w544-h544-l90-rj", &normalized[..eq_idx]);
-            }
+    if let Some((base, size)) = normalized.rsplit_once('=') {
+        if size.starts_with('w')
+            && size.contains("-h")
+            && normalized.contains("googleusercontent.com")
+        {
+            return Cow::Owned(format!("{base}=w544-h544-l90-rj"));
         }
     }
     normalized
@@ -5253,21 +5116,22 @@ pub fn upgrade_thumbnail_url(url: &str) -> String {
 
 /// Parse a human duration label (`"3:45"`, `"1:02:15"`) into seconds.
 pub fn parse_duration_text(text: &str) -> Option<f64> {
-    let parts: Vec<&str> = text.trim().split(':').collect();
-    match parts.as_slice() {
-        [m, s] => {
-            let mins: u64 = m.parse().ok()?;
-            let secs: u64 = s.parse().ok()?;
+    let mut parts = text.trim().split(':');
+    let (first, second) = (parts.next()?, parts.next()?);
+    match (parts.next(), parts.next()) {
+        (None, _) => {
+            let mins: u64 = first.parse().ok()?;
+            let secs: u64 = second.parse().ok()?;
             if secs < 60 {
                 Some((mins * 60 + secs) as f64)
             } else {
                 None
             }
         }
-        [h, m, s] => {
-            let hrs: u64 = h.parse().ok()?;
-            let mins: u64 = m.parse().ok()?;
-            let secs: u64 = s.parse().ok()?;
+        (Some(third), None) => {
+            let hrs: u64 = first.parse().ok()?;
+            let mins: u64 = second.parse().ok()?;
+            let secs: u64 = third.parse().ok()?;
             if mins < 60 && secs < 60 {
                 Some((hrs * 3600 + mins * 60 + secs) as f64)
             } else {
@@ -5280,10 +5144,10 @@ pub fn parse_duration_text(text: &str) -> Option<f64> {
 
 /// Parse view/play counts such as `"1,234,567 views"`, `"6.4M views"`, `"495K plays"`.
 pub fn parse_view_count(text: &str) -> Option<u64> {
-    let token = text
-        .split_whitespace()
-        .next()?
-        .replace(',', "");
+    let mut token = Cow::Borrowed(text.split_whitespace().next()?);
+    if token.contains(',') {
+        token = Cow::Owned(token.replace(',', ""));
+    }
     if token.is_empty() {
         return None;
     }
@@ -5293,7 +5157,7 @@ pub fn parse_view_count(text: &str) -> Option<u64> {
         'K' => (&token[..token.len() - 1], 1_000.0_f64),
         'M' => (&token[..token.len() - 1], 1_000_000.0_f64),
         'B' => (&token[..token.len() - 1], 1_000_000_000.0_f64),
-        _ => (token.as_str(), 1.0_f64),
+        _ => (&*token, 1.0_f64),
     };
 
     let value: f64 = num_str.parse().ok()?;
@@ -5306,8 +5170,12 @@ pub fn parse_view_count(text: &str) -> Option<u64> {
 
 /// Extract `responseContext.visitorData` from an InnerTube `/youtubei/v1/visitor_id` JSON response.
 pub fn parse_visitor_data_json(root: &Value) -> Option<String> {
+    visitor_data(root)
+}
+
+fn visitor_data<'a, J: Json<'a>>(root: J) -> Option<String> {
     root.pointer("/responseContext/visitorData")
-        .and_then(Value::as_str)
+        .and_then(J::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string)
@@ -5339,6 +5207,19 @@ pub fn stream_url_needs_reachability_probe(url: &str, _is_tier1_visionos: bool) 
 /// Extract YouTube's signed `expire=<unix_ts>` query parameter (or `/expire/<unix_ts>/`
 /// path segment on HLS manifest URLs) from a resolved media stream URL.
 pub fn extract_stream_url_expiry(url: &str) -> Option<u64> {
+    // Signed stream URLs open their query with a plain `expire=<unix_ts>`, which every step
+    // below would find first.
+    if let Some((head, query)) = url.split_once('?') {
+        let first = query
+            .split('&')
+            .next()
+            .and_then(|p| p.strip_prefix("expire="));
+        if let Some(ts) = first.and_then(|v| v.parse::<u64>().ok()) {
+            if !head.contains('#') {
+                return Some(ts);
+            }
+        }
+    }
     if let Ok(parsed) = Url::parse(url) {
         if let Some(ts) = parsed
             .query_pairs()
@@ -5398,8 +5279,8 @@ pub fn is_resolved_media_fresh(
 }
 
 #[derive(Debug)]
-struct InnerTubeStreamCandidate {
-    url: String,
+struct InnerTubeStreamCandidate<'a> {
+    url: &'a str,
     itag: Option<u32>,
     container: String,
     vcodec: Option<String>,
@@ -5414,6 +5295,26 @@ struct InnerTubeStreamCandidate {
 }
 
 fn is_tvhtml5_url(url: &str) -> bool {
+    // Parsing a signed ~1 KB stream URL costs microseconds, so rule out the usual case first:
+    // no literal match and no `c` parameter that could decode to the client name. URL parsing
+    // drops tabs and line breaks, which could hide either one.
+    let could_match = url.bytes().fold(false, |found, b| found | (b < b' '))
+        || url.contains("c=TVHTML5")
+        || url.split_once('?').is_some_and(|(_, query)| {
+            query.split('&').any(|pair| {
+                pair.strip_prefix("c=")
+                    .or_else(|| pair.strip_prefix("%63="))
+                    .is_some_and(|value| {
+                        value.contains('%')
+                            || value
+                                .get(..7)
+                                .is_some_and(|v| v.eq_ignore_ascii_case("TVHTML5"))
+                    })
+            })
+        });
+    if !could_match {
+        return false;
+    }
     if let Ok(parsed) = Url::parse(url) {
         return parsed
             .query_pairs()
@@ -5422,24 +5323,25 @@ fn is_tvhtml5_url(url: &str) -> bool {
     url.contains("c=TVHTML5")
 }
 
-fn parse_json_u64(val: Option<&Value>) -> Option<u64> {
-    match val? {
-        Value::Number(n) => n.as_u64(),
-        Value::String(s) => s.trim().parse::<u64>().ok(),
-        _ => None,
+fn parse_json_u64<'a>(val: Option<impl Json<'a>>) -> Option<u64> {
+    let val = val?;
+    match val.as_str() {
+        Some(s) => s.trim().parse::<u64>().ok(),
+        None => val.as_u64(),
     }
 }
 
-fn parse_json_u32(val: Option<&Value>) -> Option<u32> {
+fn parse_json_u32<'a>(val: Option<impl Json<'a>>) -> Option<u32> {
     parse_json_u64(val).and_then(|v| u32::try_from(v).ok())
 }
 
-fn parse_json_f64(val: Option<&Value>) -> Option<f64> {
-    match val? {
-        Value::Number(n) => n.as_f64().filter(|f| f.is_finite()),
-        Value::String(s) => s.trim().parse::<f64>().ok().filter(|f| f.is_finite()),
-        _ => None,
+fn parse_json_f64<'a>(val: Option<impl Json<'a>>) -> Option<f64> {
+    let val = val?;
+    match val.as_str() {
+        Some(s) => s.trim().parse::<f64>().ok(),
+        None => val.as_f64(),
     }
+    .filter(|f| f.is_finite())
 }
 
 /// Parse an InnerTube `mimeType` such as `audio/webm; codecs="opus"` or
@@ -5488,11 +5390,13 @@ fn parse_innertube_mime_type(
     }
 }
 
-fn parse_innertube_format_candidate(raw: &Value) -> Option<InnerTubeStreamCandidate> {
+fn parse_innertube_format_candidate<'a, J: Json<'a>>(
+    raw: J,
+) -> Option<InnerTubeStreamCandidate<'a>> {
     // Only accept direct un-ciphered HTTPS/HTTP URLs; ciphered formats fall back cleanly to yt-dlp.
     let url = raw
         .get("url")
-        .and_then(Value::as_str)
+        .and_then(J::as_str)
         .map(str::trim)
         .filter(|u| {
             (u.starts_with("https://") || u.starts_with("http://"))
@@ -5501,7 +5405,7 @@ fn parse_innertube_format_candidate(raw: &Value) -> Option<InnerTubeStreamCandid
                 && !is_tvhtml5_url(u)
         })?;
 
-    let mime_type = raw.get("mimeType").and_then(Value::as_str).unwrap_or("");
+    let mime_type = raw.get("mimeType").and_then(J::as_str).unwrap_or("");
     let (container, vcodec, acodec, is_audio_only, is_video_only) =
         parse_innertube_mime_type(mime_type);
     if vcodec.is_none() && acodec.is_none() {
@@ -5520,7 +5424,7 @@ fn parse_innertube_format_candidate(raw: &Value) -> Option<InnerTubeStreamCandid
     let itag = parse_json_u32(raw.get("itag"));
 
     Some(InnerTubeStreamCandidate {
-        url: url.to_string(),
+        url,
         itag,
         container,
         vcodec,
@@ -5536,7 +5440,7 @@ fn parse_innertube_format_candidate(raw: &Value) -> Option<InnerTubeStreamCandid
 }
 
 fn candidate_to_stream(
-    c: &InnerTubeStreamCandidate,
+    c: &InnerTubeStreamCandidate<'_>,
     as_audio_only: bool,
     as_video_only: bool,
 ) -> StreamFormat {
@@ -5550,7 +5454,7 @@ fn candidate_to_stream(
     };
 
     StreamFormat {
-        url: c.url.clone(),
+        url: c.url.to_string(),
         itag: c.itag,
         container: c.container.clone(),
         codec,
@@ -5564,7 +5468,9 @@ fn candidate_to_stream(
     }
 }
 
-fn select_best_innertube_audio(candidates: &[InnerTubeStreamCandidate]) -> Option<StreamFormat> {
+fn select_best_innertube_audio(
+    candidates: &[InnerTubeStreamCandidate<'_>],
+) -> Option<StreamFormat> {
     let mut best_audio_only: Option<(i64, &InnerTubeStreamCandidate)> = None;
     let mut best_muxed: Option<(i64, &InnerTubeStreamCandidate)> = None;
 
@@ -5604,7 +5510,7 @@ fn select_best_innertube_audio(candidates: &[InnerTubeStreamCandidate]) -> Optio
 }
 
 fn select_best_innertube_video(
-    candidates: &[InnerTubeStreamCandidate],
+    candidates: &[InnerTubeStreamCandidate<'_>],
     max_height: Option<u32>,
 ) -> Option<StreamFormat> {
     let mut best: Option<(i64, &InnerTubeStreamCandidate)> = None;
@@ -5781,15 +5687,23 @@ pub fn parse_innertube_player_json(
     expected_video_id: &str,
     max_video_height: Option<u32>,
 ) -> Result<ResolvedMedia> {
+    player_media(raw, expected_video_id, max_video_height)
+}
+
+fn player_media<'a, J: Json<'a>>(
+    raw: J,
+    expected_video_id: &str,
+    max_video_height: Option<u32>,
+) -> Result<ResolvedMedia> {
     let status = raw
         .pointer("/playabilityStatus/status")
-        .and_then(Value::as_str)
+        .and_then(J::as_str)
         .unwrap_or("")
         .trim();
     if status != "OK" {
         let reason = raw
             .pointer("/playabilityStatus/reason")
-            .and_then(Value::as_str)
+            .and_then(J::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or("unplayable");
@@ -5801,7 +5715,7 @@ pub fn parse_innertube_player_json(
     let vd = raw.get("videoDetails");
     let returned_vid = vd
         .and_then(|v| v.get("videoId"))
-        .and_then(Value::as_str)
+        .and_then(J::as_str)
         .map(str::trim)
         .unwrap_or("");
     if is_valid_video_id(expected_video_id)
@@ -5823,19 +5737,19 @@ pub fn parse_innertube_player_json(
 
     let title = sanitize_display_text(
         vd.and_then(|v| v.get("title"))
-            .and_then(Value::as_str)
+            .and_then(J::as_str)
             .unwrap_or(""),
     );
     let channel = sanitize_display_text(
         vd.and_then(|v| v.get("author"))
-            .and_then(Value::as_str)
+            .and_then(J::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or("Unknown Channel"),
     );
     let channel_id = vd
         .and_then(|v| v.get("channelId"))
-        .and_then(Value::as_str)
+        .and_then(J::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
@@ -5845,33 +5759,30 @@ pub fn parse_innertube_player_json(
     let view_count = parse_json_u64(vd.and_then(|v| v.get("viewCount")));
     let is_live = vd
         .and_then(|v| v.get("isLive"))
-        .and_then(Value::as_bool)
+        .and_then(J::as_bool)
         .unwrap_or(false)
         || (vd
             .and_then(|v| v.get("isLiveContent"))
-            .and_then(Value::as_bool)
+            .and_then(J::as_bool)
             .unwrap_or(false)
             && duration_sec <= 0.0);
     let is_music = raw
         .pointer("/microformat/playerMicroformatRenderer/category")
-        .and_then(Value::as_str)
+        .and_then(J::as_str)
         .is_some_and(|c| c.eq_ignore_ascii_case("music"))
         || is_likely_music_video(&title, &channel);
 
-    let mut candidates: Vec<InnerTubeStreamCandidate> = Vec::new();
-    for ptr in ["/streamingData/adaptiveFormats", "/streamingData/formats"] {
-        if let Some(arr) = raw.pointer(ptr).and_then(Value::as_array) {
-            for entry in arr {
-                if let Some(cand) = parse_innertube_format_candidate(entry) {
-                    candidates.push(cand);
-                }
-            }
-        }
-    }
+    let candidates: Vec<InnerTubeStreamCandidate<'_>> =
+        ["/streamingData/adaptiveFormats", "/streamingData/formats"]
+            .into_iter()
+            .filter_map(|ptr| raw.pointer(ptr).and_then(J::as_array))
+            .flatten()
+            .filter_map(parse_innertube_format_candidate)
+            .collect();
 
     let hls_manifest_url = raw
         .pointer("/streamingData/hlsManifestUrl")
-        .and_then(Value::as_str)
+        .and_then(J::as_str)
         .map(str::trim)
         .filter(|u| (u.starts_with("https://") || u.starts_with("http://")) && !is_tvhtml5_url(u))
         .map(ToString::to_string);
@@ -5925,18 +5836,16 @@ pub fn parse_innertube_player_json(
 
     let thumb_candidates: Vec<(u32, u32, &str)> = vd
         .and_then(|v| v.pointer("/thumbnail/thumbnails"))
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|t| {
-                    let u = t.get("url").and_then(Value::as_str).filter(|s| !s.is_empty())?;
-                    let w = parse_json_u32(t.get("width")).unwrap_or(0);
-                    let h = parse_json_u32(t.get("height")).unwrap_or(0);
-                    Some((w, h, u))
-                })
-                .collect()
+        .and_then(J::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|t| {
+            let u = t.get("url").and_then(J::as_str).filter(|s| !s.is_empty())?;
+            let w = parse_json_u32(t.get("width")).unwrap_or(0);
+            let h = parse_json_u32(t.get("height")).unwrap_or(0);
+            Some((w, h, u))
         })
-        .unwrap_or_default();
+        .collect();
     let thumbnail_url = Some(select_best_16_9_thumbnail(
         &thumb_candidates,
         &video_id,
@@ -5945,39 +5854,39 @@ pub fn parse_innertube_player_json(
 
     let chapters = vd
         .and_then(|v| v.get("shortDescription"))
-        .and_then(Value::as_str)
+        .and_then(J::as_str)
         .map(|desc| parse_description_chapters(desc, duration_sec))
         .unwrap_or_default();
 
     let loudness_db = raw
         .pointer("/playerConfig/audioConfig/loudnessDb")
-        .and_then(Value::as_f64)
+        .and_then(J::as_f64)
         .filter(|v| v.is_finite())
         .or_else(|| {
             let selected_itag = audio_stream.as_ref().and_then(|s| s.itag);
-            let formats = raw
-                .pointer("/streamingData/adaptiveFormats")
-                .and_then(Value::as_array)?;
+            let formats = raw.pointer("/streamingData/adaptiveFormats")?;
             // Prefer exact per-format loudnessDb for selected audio itag (VISIONOS), else first audio entry.
             formats
-                .iter()
+                .as_array()?
                 .find(|f| selected_itag.is_some() && parse_json_u32(f.get("itag")) == selected_itag)
-                .and_then(|f| f.get("loudnessDb").and_then(Value::as_f64))
+                .and_then(|f| f.get("loudnessDb").and_then(J::as_f64))
                 .filter(|v| v.is_finite())
                 .or_else(|| {
-                    formats
-                        .iter()
-                        .find_map(|f| f.get("loudnessDb").and_then(Value::as_f64).filter(|v| v.is_finite()))
+                    formats.as_array()?.find_map(|f| {
+                        f.get("loudnessDb")
+                            .and_then(J::as_f64)
+                            .filter(|v| v.is_finite())
+                    })
                 })
         })
         .or_else(|| {
             let perceptual = raw
                 .pointer("/playerConfig/audioConfig/perceptualLoudnessDb")
-                .and_then(Value::as_f64)
+                .and_then(J::as_f64)
                 .filter(|v| v.is_finite())?;
             let target = raw
                 .pointer("/playerConfig/audioConfig/loudnessTargetLkfs")
-                .and_then(Value::as_f64)
+                .and_then(J::as_f64)
                 .filter(|v| v.is_finite())
                 .unwrap_or(-14.0);
             Some(perceptual - target)
@@ -5987,12 +5896,12 @@ pub fn parse_innertube_player_json(
     let mut caption_tracks = Vec::new();
     if let Some(tracks) = raw
         .pointer("/captions/playerCaptionsTracklistRenderer/captionTracks")
-        .and_then(Value::as_array)
+        .and_then(J::as_array)
     {
         for tr in tracks {
             let Some(base_url) = tr
                 .get("baseUrl")
-                .and_then(Value::as_str)
+                .and_then(J::as_str)
                 .map(str::trim)
                 .filter(|u| u.starts_with("https://") || u.starts_with("http://"))
             else {
@@ -6000,7 +5909,7 @@ pub fn parse_innertube_player_json(
             };
             let Some(lang) = tr
                 .get("languageCode")
-                .and_then(Value::as_str)
+                .and_then(J::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             else {
@@ -6008,7 +5917,7 @@ pub fn parse_innertube_player_json(
             };
             let is_auto = tr
                 .get("kind")
-                .and_then(Value::as_str)
+                .and_then(J::as_str)
                 .is_some_and(|k| k.eq_ignore_ascii_case("asr"));
             caption_tracks.push(CaptionTrack {
                 lang: lang.to_string(),

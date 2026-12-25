@@ -24,6 +24,8 @@
 </p>
 
 <p>
+  <a href="https://zane-tv.github.io/zeflux-web/"><strong>Website</strong></a>
+  &nbsp;&middot;&nbsp;
   <a href="https://github.com/zane-tv/zeflux/releases/latest"><strong>Download Latest Release</strong></a>
   &nbsp;&middot;&nbsp;
   <a href="#screenshots">Screenshots</a>
@@ -84,14 +86,14 @@
     <td width="50%" align="center">
       <img src="assets/readme/stage-pulse.png" alt="Zeflux Zero-Shader Pure-Vector Pulse Stage in Dark Glass" />
       <br />
-      <sub><strong>Zero-Shader Pure-Vector <code>Pulse</code></strong> — <code>0 MB</code> <code>wgpu</code> VRAM, concentric spinning vinyl disc &amp; 64-band Bark radial crown</sub>
+      <sub><strong>Zero-Shader Pure-Vector <code>Pulse</code></strong> — <code>0 MB</code> <code>wgpu</code> VRAM, a precision dial with a needle crown, beat wavefronts &amp; a playback bezel around the spinning disc</sub>
     </td>
   </tr>
   <tr>
     <td width="50%" align="center">
       <img src="assets/readme/listen-home.png" alt="Zeflux Listen Home in Dark Glass" />
       <br />
-      <sub><strong>Listen Home</strong> — Audio Spheres Quick Picks &amp; YouTube Music releases over smoked glass</sub>
+      <sub><strong>Listen Home</strong> — Artwork-lit spotlight, Quick Picks &amp; YouTube Music releases over smoked glass</sub>
     </td>
     <td width="50%" align="center">
       <img src="assets/readme/settings-modal.png" alt="Zeflux Floating Smoked-Glass Settings Modal" />
@@ -136,11 +138,11 @@
 
 - **Tri-Atmosphere &amp; 120Hz Motion (`L`):** Morph fluidly across **Editorial Light (`☀`)**, **Obsidian Cinema (`☾`)**, and full-window **Dark Glass (`◈`)** over native macOS vibrancy with 4-layer overhead &amp; corner cinematic lighting and critically damped ProMotion springs that settle to `0 FPS` at rest.
 - **Frameless Cinema Video, True Fullscreen &amp; Hover Glass HUD:** Hardware VideoToolbox decode on macOS (`H.264`/`HEVC`/`ProRes`) + cross-platform FFmpeg decode with a decoupled `3`-frame prefetch queue, native `24 / 25 / 30 fps` judder-free cadence, and `120 Hz` phase-lock polling (staying smooth in split-screen too); sticky playback mode that stays in Video (or Audio) across track switches; auto-fading glass transport (`-10s / Play / +10s`) hidden cleanly during loading and dismissed on outside click, edge-to-edge **Video-Only Fullscreen (`F`)** with built-in timeline scrubber, pitch-preserving **`0.5× – 2.0×`** speed, live quality switching (`Auto / 720p / 1080p / 4K`), on-video `CC` captions, `Fit / Fill`, 3-state **Repeat (`Off / All / One`)**, and zero-glitch **Video ↔ Audio Morph (`M`)**.
-- **Five Audio-Reactive Visuals (`1`–`5` / `V`):** Blown liquid-crystal **Orb**, **Silk** ribbons, **3D Volumetric Polar Aurora** + mirror lake, zero-shader pure-vector **`Pulse`** (`0 MB` `wgpu` VRAM), and **Kinetic Synced Lyrics** (LRCLIB).
+- **Six Audio Scenes (`1`–`6` / `V`):** Blown liquid-crystal **Orb** and **3D Volumetric Polar Aurora** + mirror lake shaders; three pure-vector instruments with `0 MB` `wgpu` VRAM: the **`Pulse`** precision dial, the **`Ridge`** scrolling spectral landscape and the **`Grille`** loudspeaker wavefield; and **Synced Lyrics** (LRCLIB) with large cover art, a colour wash taken from the album, and a karaoke-style word fill.
 - **Split Dual-Island Playbar:** Audio-reactive artwork aura, spinning circular vinyl halo with rotational inertia, synced **Shuffle (`S`)** &amp; 3-state **Repeat (`R`)** controls (non-destructive queue shuffle + persisted playback order), and luminous Tactile Waveform Scrubber with optical lens magnifier, SponsorBlock markers, and chapter detents.
 - **6-Tab Expandable Inspector (`I`):** Dedicated **`Info`** tab featuring a full-bleed `16:9` HD thumbnail saver, collapsible smart description with clickable seek timestamps &amp; URLs, live `Geist Mono` stream telemetry &amp; clickable tags, and real YouTube comments (`Top` / `Newest`, expandable replies, and authenticated comment composer) alongside **Queue**, **Lyrics**, **Chapters**, **EQ**, and **Ambient**.
 - **Studio-Grade Audio DSP:** Lock-free 10-band `f64` parametric EQ with animated preset curves, `-14.0 LUFS` loudness normalization, `-0.5 dBFS` peak limiter, spatial width, procedural **Ambient Soundscape** mixer (*Vinyl Crackle*, *Warm Rain*, *Brown Noise*), cosine sleep timer, and live **Mic FFT** mode.
-- **Personal YouTube &amp; YouTube Music (99% Native Rust — Zero Python):** Pure-Rust multi-client InnerTube engine (`VISIONOS` + `visitorData` → `ANDROID_VR` → `IOS` live HLS → Authenticated `/player` with past-64KB anti-403 probing) with instant pure-Rust browser cookie import (`Firefox` across all OSes; `Chrome`, `Arc`, `Brave`, `Edge` on macOS) plus `cookies.txt`, 1-click **Paste Cookie / cURL**, and Device Code stored in **macOS Login Keychain** or your encrypted local vault; sticky headers + floating `↑` back-to-top, **Multi-Screen Hybrid Sorting** (server `Latest / Popular / Oldest` on Channel &amp; `Relevance / Newest / Views` on `⌘K` + instant persisted sorts across Watch, Listen &amp; all 7 Library tabs), server-backed Watch filters (`All · Music · Live · Long`) with infinite scroll, collapsible sidebar **Subscriptions** &amp; **Channel Pages**, **Smart Inbox**, **YouTube Playlist Import &amp; 1-Click Re-Sync** (dual-pane independent scroll, `200/page` + pagination, private &amp; YT Music support, sorted `Play All`, `Shuffle`, `Download All`), **Auto-Mix Radio**, **SponsorBlock** (`Z` undo), **Incognito**, and **100% Native Rust Parallel Offline Downloads** (`2 MiB` ranged chunks + `ffmpeg` muxing/tagging for `M4A`/`OPUS`/`MP3` &amp; `720p`–`4K` MP4; optional SHA-256 `yt-dlp` fallback in Settings).
+- **Personal YouTube &amp; YouTube Music (99% Native Rust — Zero Python):** Pure-Rust multi-client InnerTube engine (`VISIONOS` + `visitorData` → `ANDROID_VR` → `IOS` live HLS → Authenticated `/player` with past-64KB anti-403 probing) with instant pure-Rust browser cookie import from the browser profile you choose (`Firefox` across all OSes; `Chrome`, `Brave`, `Edge` on macOS) plus `cookies.txt`, 1-click **Paste Cookie / cURL**, and Device Code stored in **macOS Login Keychain** or your encrypted local vault; sticky headers + floating `↑` back-to-top, **Multi-Screen Hybrid Sorting** (server `Latest / Popular / Oldest` on Channel &amp; `Relevance / Newest / Views` on `⌘K` + instant persisted sorts across Watch, Listen &amp; all 7 Library tabs), server-backed Watch filters (`All · Music · Live · Long`) with infinite scroll, collapsible sidebar **Subscriptions** &amp; **Channel Pages**, **Smart Inbox**, **YouTube Playlist Import &amp; 1-Click Re-Sync** (dual-pane independent scroll, `200/page` + pagination, private &amp; YT Music support, sorted `Play All`, `Shuffle`, `Download All`), **Auto-Mix Radio**, **SponsorBlock** (`Z` undo), **Incognito**, and **100% Native Rust Parallel Offline Downloads** (`2 MiB` ranged chunks + `ffmpeg` muxing/tagging for `M4A`/`OPUS`/`MP3` &amp; `720p`–`4K` MP4; optional SHA-256 `yt-dlp` fallback in Settings).
 - **Native Desktop Craft, Editorial Loading &amp; Auto-Updates:** Command Palette (`⌘K`), Floating Settings (`⌘,` with 6 tabs including **About**, updates &amp; creator info), pure-GPUI **Editorial Loading System** (`2px` top progress bar, dimmed-cover Stage + Liquid Arc Ring spinners, layout shimmer skeletons settling to `0%` idle CPU, frosted semantic `✓`/`!` toasts), **SHA-256 Verified In-App Auto-Updater** with release notes &amp; 1-click atomic upgrade, Right-Click Glass Context Menu, drag-and-drop Queue &amp; local audio/video playback, Picture-in-Picture (`P`), macOS Menu Bar controller, and live **English / Vietnamese (`EN` / `VI`)** localization.
 
 ---
@@ -160,21 +162,31 @@
 | **Physical Footprint (`vmmap`)** | `420 – 750 MB` | `320 – 580 MB` | **`198.6 MB`** live 1080p Stage &middot; **`232.7 MB`** Audio playing &middot; **`26.4–31.5 MB` `Stack`** (**`-78.6%`**) |
 | **Metal GPU VRAM (`IOAccelerator`)** | `150 – 300 MB` | `120 – 250 MB` | **`50.4 – 51.0 MB`** dirty (**`-73%`** vs `v0.5.1`; full atlas eviction + lazy per-shader PSOs) |
 | **Idle / Active Playback CPU** | `3 – 9%` / `15 – 35%` | `3 – 7%` / `12 – 28%` | **`0.00%` unfocused / `0.40%` active idle** &middot; **`2.1% – 5.0%` active playback** (`4.0%` off-Stage audio · `2.3%` off-Stage video) |
-| **Audio DSP + 2048-pt FFT** | Web Audio + GC pauses | Web Audio + GC pauses | **`95.9 µs` combined** (`f64` EQ + `rustfft`, 0 GC, `NaN`/denormal-safe, `0%` FFT CPU when off-Stage) |
+| **Audio DSP + 2048-pt FFT** | Web Audio + GC pauses | Web Audio + GC pauses | **`8.0 µs` combined** *(latest; `95.9 µs` in v0.6.1)* (`f64` EQ + `rustfft`, 0 GC, `NaN`/denormal-safe, `0%` FFT CPU when off-Stage) |
 
-### Audio DSP, Memory-Mapped SQLite WAL &amp; Retina Metal Shaders (`1600×900`, All 4 Clear 120Hz)
+### Drawing the Interface (Main Thread per Frame, `1440×900`)
+
+Measured with `--release` code in a test window filled with offline sample data.
+
+| Screen | v0.7.3 | **Latest** | Faster |
+|---|---|---|---|
+| **Watch** (300 videos), scroll step | `34.9 ms` | **`2.1 ms`** | **`16×`** |
+| **Watch**, while music plays | `33.7 ms` | **`0.6 ms`** | **`59×`** |
+| **Channel** (300 videos), scroll step | `34.3 ms` | **`1.7 ms`** | **`20×`** |
+| **Inspector Queue** (200 tracks), scroll step | `72.1 ms` | **`2.7 ms`** | **`27×`** |
+| **Listen** (300 tracks), full redraw | `18.2 ms` | **`2.2 ms`** | **`8×`** |
+
+### Audio DSP, Memory-Mapped SQLite WAL &amp; Visualizers
 
 | Subsystem / Visualizer | Workload | Measured Avg | Throughput / Headroom |
 |---|---|---|---|
-| **10-Band `f64` Parametric EQ** | 512 stereo frames + Pre-Amp + `-0.5 dBFS` Limiter | **`81.06 µs`** | **`131.6×`** real-time @ 48 kHz |
-| **2048-pt Hann `rustfft`** | FFT + 64 Bark bands + Spectral Flux beat onset | **`14.79 µs`** | **`541×`** under `< 8 ms` visual budget |
-| **Procedural Ambient Synth** | Vinyl Crackle + Warm Rain + Brown Noise (512 frames) | **`37.42 µs`** | **`285×`** real-time @ 48 kHz |
-| **SQLite WAL (`64 MiB mmap`)** | Write / Read / 140-bar waveform blob roundtrip | **`3.76 / 44.36 / 3.58 µs`** | **`266×`** faster than 1 ms (`prepare_cached`) |
-| **Metal `Orb` Shader** | Blown liquid-crystal glass (`1600×900` Retina) | **`7.80 ms`** | **`128.2 FPS`** (clears 120Hz ProMotion) |
-| **Metal `Silk` Shader** | Harmonic translucent ribbons (`1600×900` Retina) | **`4.25 ms`** | **`235.4 FPS`** |
-| **Metal `Aurora` Shader** | True 3D Volumetric Polar Aurora + Mirror Lake (`1600×900`) | **`6.87 ms`** | **`145.5 FPS`** (clears 120Hz ProMotion) |
-| **Pure-Vector `Pulse`** | LUT + 16-sector batched 64-band Bark radial crown | **`0 MB` `wgpu` VRAM** | Pure native GPUI Retina vector canvas |
-| **Metal `Lyrics` Backdrop** | Vocal-reactive optical bokeh (`1600×900` Retina) | **`2.08 ms`** | **`479.6 FPS`** |
+| **10-Band `f64` Parametric EQ** | 512 stereo frames + Pre-Amp + `-0.5 dBFS` Limiter | **`5.17 µs`** | **`2,063×`** real-time @ 48 kHz |
+| **2048-pt Hann `rustfft`** | FFT + 64 Bark bands + Spectral Flux beat onset | **`2.81 µs`** | **`2,847×`** under `< 8 ms` visual budget |
+| **Procedural Ambient Synth** | Vinyl Crackle + Warm Rain + Brown Noise (512 frames) | **`2.84 µs`** | **`3,756×`** real-time @ 48 kHz |
+| **SQLite WAL (`64 MiB mmap`)** | Write / Read / 140-bar waveform blob roundtrip | **`3.15 / 6.08 / 3.24 µs`** | **`164×`** or more faster than 1 ms (`prepare_cached`) |
+| **Metal `Orb` Shader** | Blown liquid-crystal glass (`1280×720`) | **`6.09 ms`** | **`164 FPS`** (clears 120Hz ProMotion) |
+| **Metal `Aurora` Shader** | True 3D Volumetric Polar Aurora + Mirror Lake (`1280×720`) | **`5.57 ms`** | **`180 FPS`** (clears 120Hz ProMotion) |
+| **Pure-Vector `Pulse` / `Ridge` / `Grille`** | CPU time to paint one frame (`1216×600`) | **`0.12 – 0.36 ms`** | `0 MB` `wgpu` VRAM, native GPUI Retina vector canvas |
 
 ---
 
@@ -184,7 +196,7 @@
 |---|---|
 | `Space` | Play / Pause |
 | `M` | Morph seamlessly between **Cinema Video** and **Audio Studio** |
-| `V` / `1`–`5` | Cycle or jump directly to `Orb`, `Silk`, `Aurora`, `Pulse`, or `Lyrics` |
+| `V` / `1`–`6` | Cycle or jump directly to `Orb`, `Ridge`, `Aurora`, `Pulse`, `Lyrics`, or `Grille` |
 | `L` | Cycle **Tri-Atmosphere** (`Editorial Light` → `Obsidian Cinema` → `Dark Glass`) |
 | `I` / `P` / `F` | Toggle Right Inspector / Picture-in-Picture / Fullscreen Stage |
 | `←` / `→` / `↑` / `↓` | Seek `±10s` / Volume up &amp; down (`Shift+M` Mute, `Z` Undo SponsorBlock) |

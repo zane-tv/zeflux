@@ -3,7 +3,8 @@
 > **Tài liệu kỹ thuật gốc (Authoritative Systems Architecture Specification)**  
 > **Nền tảng mục tiêu:** macOS-First Native Desktop (Apple Silicon `arm64` / Intel `x86_64`, ProMotion 120Hz Metal), thiết kế ranh giới trait sạch để mở rộng sang Linux (Vulkan/VAAPI) và Windows (D3D11/D3D12).  
 > **UI Framework:** `gpui` (Zed Industries GPU-accelerated Rust UI framework) + Offscreen `wgpu` / Metal Custom Shader Pipeline.  
-> **Đồng bộ tuyệt đối với:** [`DESIGN.md`](../DESIGN.md) (Dual-Atmosphere `Editorial Light` ↔ `Obsidian Cinema`, 5 hệ thống visual audio-reactive GPU, 6 tính năng desktop chuyên sâu).
+> **Đồng bộ tuyệt đối với:** [`DESIGN.md`](../DESIGN.md) (Dual-Atmosphere `Editorial Light` ↔ `Obsidian Cinema`, 5 hệ thống visual audio-reactive GPU, 6 tính năng desktop chuyên sâu).  
+> **Lưu ý:** Đây là đặc tả ban đầu. Các cảnh `Silk` và `Contour` mô tả bên dưới không còn trong app; danh sách hiện hành (`Orb`, `Ridge`, `Aurora`, `Pulse`, `Lyrics`, `Grille`) nằm trong [`DESIGN.md`](../DESIGN.md).
 
 ---
 

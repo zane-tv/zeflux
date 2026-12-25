@@ -1,3 +1,4 @@
+use std::ops::Deref;
 use zeflux_core::AppLanguage;
 
 /// Clean, zero-jargon UI strings supporting instant live English / Tiếng Việt switching.
@@ -452,6 +453,12 @@ pub struct UiStrings {
     pub err_playback_generic: &'static str,
     pub err_playback_short_end_paused: &'static str,
     pub err_no_playable_stream: &'static str,
+
+    // Listen home
+    pub more_actions: &'static str,
+    pub views_unit: &'static str,
+    pub listen_empty: &'static str,
+    pub listen_error_hint: &'static str,
 }
 
 pub const EN: UiStrings = UiStrings {
@@ -886,6 +893,11 @@ pub const EN: UiStrings = UiStrings {
     err_playback_generic: "Unable to play this stream right now. Click Retry.",
     err_playback_short_end_paused: "Playback paused after repeated stream drops. Click Retry.",
     err_no_playable_stream: "No playable stream is available for this video.",
+
+    more_actions: "More actions",
+    views_unit: "views",
+    listen_empty: "No music to show right now",
+    listen_error_hint: "Check your connection, then try again.",
 };
 
 pub const VI: UiStrings = UiStrings {
@@ -1320,14 +1332,32 @@ pub const VI: UiStrings = UiStrings {
     err_playback_generic: "Không thể phát mục này lúc này. Hãy bấm Thử lại.",
     err_playback_short_end_paused: "Tạm dừng do luồng phát liên tục bị ngắt. Hãy bấm Thử lại.",
     err_no_playable_stream: "Không tìm thấy luồng phát khả dụng cho video này.",
+
+    more_actions: "Thao tác khác",
+    views_unit: "lượt xem",
+    listen_empty: "Hiện chưa có bài nhạc nào",
+    listen_error_hint: "Hãy kiểm tra kết nối mạng rồi thử lại.",
 };
 
-#[inline]
-pub fn strings(lang: AppLanguage) -> UiStrings {
-    match lang {
-        AppLanguage::En => EN,
-        AppLanguage::Vi => VI,
+/// The string table of one language, passed around without copying its text.
+#[derive(Clone, Copy)]
+pub struct Strings(&'static UiStrings);
+
+impl Deref for Strings {
+    type Target = UiStrings;
+
+    #[inline]
+    fn deref(&self) -> &UiStrings {
+        self.0
     }
+}
+
+#[inline]
+pub fn strings(lang: AppLanguage) -> Strings {
+    Strings(match lang {
+        AppLanguage::En => &EN,
+        AppLanguage::Vi => &VI,
+    })
 }
 
 /// Format byte sizes concisely (`412 KB`, `3.4 MB`).

@@ -327,7 +327,6 @@
 
   var VISUALIZER_SCENES = [
     { id: 'orb',     label: 'Orb' },
-    { id: 'silk',    label: 'Silk' },
     { id: 'contour', label: 'Contour' },
     { id: 'lyrics',  label: 'Lyrics' }
   ];
@@ -345,7 +344,7 @@
   var uiState = {
     view: 'watch',               // 'watch' | 'listen' | 'stage' | 'library'
     stageMode: 'cinema',         // 'cinema' | 'audio'
-    visualizer: 'orb',           // 'orb' | 'silk' | 'contour' | 'lyrics'
+    visualizer: 'orb',           // 'orb' | 'contour' | 'lyrics'
     atmosphere: 'light',         // 'light' | 'cinema'
     atmosphereT: 0.0,            // smoothly animated 0..1
     targetAtmosphereT: 0.0,
@@ -1529,7 +1528,7 @@
         selectTrackById(tr.id, { autoPlay: true, openStage: true, stageMode: 'audio', visualizer: 'lyrics' });
       });
       card.addEventListener('click', function () {
-        selectTrackById(tr.id, { autoPlay: true, openStage: true, stageMode: 'audio', visualizer: 'silk' });
+        selectTrackById(tr.id, { autoPlay: true, openStage: true, stageMode: 'audio', visualizer: 'contour' });
       });
       dom.listenShelfGrid.appendChild(card);
     });
@@ -1890,7 +1889,6 @@
     var actions = [
       { title: 'Switch Video / Audio', sub: 'Stage', tag: 'M', run: function () { morphVideoAudio(); } },
       { title: 'Visualizer: Orb', sub: 'Audio Studio', tag: 'V', run: function () { setVisualizerScene('orb', true); } },
-      { title: 'Visualizer: Silk', sub: 'Audio Studio', tag: 'SILK', run: function () { setVisualizerScene('silk', true); } },
       { title: 'Visualizer: Contour', sub: 'Audio Studio', tag: 'CONTOUR', run: function () { setVisualizerScene('contour', true); } },
       { title: 'Visualizer: Lyrics', sub: 'Audio Studio', tag: 'LYRICS', run: function () { setVisualizerScene('lyrics', true); } },
       { title: 'Switch Light / Cinema', sub: 'Atmosphere', tag: 'L', run: function () { toggleAtmosphereManual(); } },

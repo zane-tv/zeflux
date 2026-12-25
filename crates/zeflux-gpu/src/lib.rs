@@ -1,25 +1,30 @@
 pub mod canvas;
+pub mod grille;
+pub mod pulse;
+pub mod ridge;
 pub mod shader_engine;
 pub mod uniforms;
+pub mod vector_viz;
 
 pub use canvas::{
     build_dynamic_island_fill_path, eq_curve_hit_test, paint_brand_mark, paint_cinematic_lighting,
     paint_download_ring, paint_dynamic_island_shell, paint_dynamic_island_spectrum, paint_eq_curve,
     paint_eq_curve_pro, paint_glass_panel_rim, paint_island_aura_and_rim, paint_island_hud_bar,
-    paint_mini_bars, paint_mini_orb, paint_mini_orb_with_phase, paint_pulse_visualizer,
-    paint_shader_image, paint_vinyl_halo, paint_waveform_scrubber,
-    paint_waveform_scrubber_with_duration, DynamicIslandShellStyle,
+    paint_mini_bars, paint_mini_orb, paint_mini_orb_with_phase, paint_shader_image,
+    paint_vinyl_halo, paint_waveform_scrubber, paint_waveform_scrubber_with_duration,
+    DynamicIslandShellStyle,
 };
 pub use shader_engine::{
     combined_wgsl_source, preferred_wgpu_backends, replace_render_image_slot,
     resolve_target_extent, resolve_target_extent_for_mode, LazyShaderEngine, RenderBackend,
     RenderedShaderFrame, ShaderBenchResult, ShaderEngine, ShaderRenderRequest, AURORA_WGSL,
-    COMMON_WGSL, LYRICS_BG_WGSL, ORB_WGSL, SILK_WGSL,
+    COMMON_WGSL, ORB_WGSL,
 };
 pub use uniforms::{
     scene_seed_from_id, AudioFrameUniforms, EGGSHELL_RGB, OBSIDIAN_RGB, SPARK_EMBER_RGB,
     SPARK_ROSE_RGB, SPARK_VIOLET_RGB,
 };
+pub use vector_viz::{paint_vector_visualizer, VectorVizFrame, VectorVizState};
 
 #[cfg(test)]
 mod tests {
@@ -93,7 +98,7 @@ mod tests {
     }
 
     #[test]
-    fn all_four_wgsl_shaders_compile_and_render_via_wgpu() {
+    fn wgsl_shaders_compile_and_render_via_wgpu() {
         let engine = ShaderEngine::new();
         // On local Apple Silicon/Intel macOS desktops (non-CI), verify hardware Metal GPU is selected;
         // on virtualized CI runners (macos-15/ubuntu/windows) without GPU passthrough, CpuFallback is valid.
@@ -125,15 +130,16 @@ mod tests {
 
         for mode in VisualizerMode::ALL {
             if !mode.uses_wgpu_shader() {
-                // Zero-shader pure-vector modes (e.g. Pulse) must return None cleanly
-                let pulse_req = ShaderRenderRequest {
+                // Modes drawn without a wgpu shader must return None cleanly
+                let vector_req = ShaderRenderRequest {
                     mode,
                     logical_width: 240,
                     logical_height: 160,
                     ..Default::default()
                 };
-                assert!(engine.render_frame(&pulse_req).is_none());
-                assert!(engine.render_image(&pulse_req).is_none());
+                assert!(engine.render_frame(&vector_req).is_none());
+                assert!(engine.render_image(&vector_req).is_none());
+                assert!(combined_wgsl_source(mode).is_none());
                 continue;
             }
             for atmosphere_t in [0.0_f32, 1.0_f32] {
@@ -223,15 +229,6 @@ mod tests {
         for (a, b) in sampled.iter().zip(stack.iter()) {
             assert!((a.0 - b.0).abs() < 1e-4 && (a.1 - b.1).abs() < 1e-4);
         }
-
-        // Verify precomputed Pulse wave envelope & unit-circle LUTs match analytical math
-        let env = canvas::pulse_wave_envelope_lut();
-        assert!(env[0].abs() < 1e-6 && env[64].abs() < 1e-5);
-        assert!((env[32] - 1.0).abs() < 1e-5);
-        let unit64 = canvas::pulse_crown_unit_lut();
-        for &(c, s) in unit64 {
-            assert!(((c * c + s * s) - 1.0).abs() < 1e-5);
-        }
     }
 
     #[test]
@@ -279,23 +276,14 @@ mod tests {
         assert!(canvas::pointer_within_glow_margin(b, -40.0, 50.0, 148.0));
         assert!(!canvas::pointer_within_glow_margin(b, -200.0, 300.0, 148.0));
         assert!(!canvas::pointer_within_glow_margin(b, f32::NAN, 300.0, 148.0));
-
-        // Zero-shader Pulse radial crown color wraps seamlessly around 0.0 == 1.0
-        let c0: gpui::Hsla = gpui::rgb(0x0447ff).into();
-        let c1: gpui::Hsla = gpui::rgb(0xff3d8b).into();
-        let c2: gpui::Hsla = gpui::rgb(0xff4704).into();
-        let start = gpui::Rgba::from(canvas::pulse_crown_color(0.0, c0, c1, c2));
-        let wrap = gpui::Rgba::from(canvas::pulse_crown_color(1.0, c0, c1, c2));
-        let nan_col = gpui::Rgba::from(canvas::pulse_crown_color(f32::NAN, c0, c1, c2));
-        assert!((start.r - wrap.r).abs() < 1e-5 && (start.b - wrap.b).abs() < 1e-5);
-        assert!((start.r - nan_col.r).abs() < 1e-5 && (start.b - nan_col.b).abs() < 1e-5);
     }
 
     #[test]
-    fn shader_benchmark_returns_all_four_modes() {
+    fn shader_benchmark_covers_every_shader_mode() {
         let engine = ShaderEngine::new();
         let results = engine.benchmark_shaders(320, 180, 1.0, EcoRenderPolicy::Eco30Fps, 3);
-        assert_eq!(results.len(), 4);
+        let shader_modes = VisualizerMode::ALL.into_iter().filter(|m| m.uses_wgpu_shader());
+        assert!(results.iter().map(|r| r.mode).eq(shader_modes));
         for res in &results {
             assert!(res.avg_frame_ms > 0.0 && res.avg_frame_ms.is_finite());
             assert!(res.fps > 0.0 && res.fps.is_finite());
@@ -376,7 +364,7 @@ mod tests {
     }
 
     #[test]
-    fn shader_pipelines_compile_lazily_and_lyrics_uses_compact_resolution() {
+    fn shader_pipelines_compile_lazily() {
         let engine = ShaderEngine::new();
         // Zero WGSL shaders should be compiled until first draw!
         assert_eq!(engine.compiled_pipeline_count(), 0);
@@ -402,37 +390,22 @@ mod tests {
             );
         }
 
-        // Lyrics soft-gradient optical backdrop renders at ultra-compact <=640x420 (< 1.1 MiB)
-        let lyrics_req = ShaderRenderRequest {
-            mode: VisualizerMode::Lyrics,
+        let aurora_req = ShaderRenderRequest {
+            mode: VisualizerMode::Aurora,
             ..orb_req
         };
-        let (lw, lh, _) = engine
-            .render_into(&lyrics_req, &mut buf)
-            .expect("lyrics render_into");
-        assert!(
-            lw <= 640 && lh <= 420,
-            "Lyrics backdrop should use compact soft-gradient cap, got {lw}x{lh}"
-        );
-        assert!(
-            (lw * lh * 4) <= 1_100_000,
-            "Lyrics frame should stay under 1.1 MB"
-        );
+        engine
+            .render_into(&aurora_req, &mut buf)
+            .expect("aurora render_into");
         if backend.is_gpu() {
             assert_eq!(engine.compiled_pipeline_count(), 2);
         }
 
-        // Pulse returns None from mode-aware extent helper too
-        assert_eq!(
-            resolve_target_extent_for_mode(
-                VisualizerMode::Pulse,
-                1280,
-                800,
-                2.0,
-                EcoRenderPolicy::Full120Fps
-            ),
-            None
-        );
+        for mode in VisualizerMode::ALL {
+            let extent =
+                resolve_target_extent_for_mode(mode, 1280, 800, 2.0, EcoRenderPolicy::Full120Fps);
+            assert_eq!(extent.is_some(), mode.uses_wgpu_shader(), "{mode:?}");
+        }
     }
 
     #[test]
@@ -498,7 +471,7 @@ mod tests {
                 );
             }
 
-            // Benchmark all 4 modes at crisp Full120Fps Retina cap (1600x1066)
+            // Benchmark the shader modes at crisp Full120Fps Retina cap (1600x1066)
             let bench = engine.benchmark_shaders(1920, 1280, 1.0, EcoRenderPolicy::Full120Fps, 24);
             for b in bench {
                 eprintln!(
@@ -571,7 +544,7 @@ mod tests {
         assert!(!lazy.is_initialized());
 
         let req = ShaderRenderRequest {
-            mode: VisualizerMode::Silk,
+            mode: VisualizerMode::Aurora,
             logical_width: 320,
             logical_height: 180,
             dpi_scale: 1.0,
@@ -694,8 +667,7 @@ mod tests {
         assert!(!RenderBackend::CpuFallback.is_gpu());
 
         for mode in VisualizerMode::ALL {
-            if mode.uses_wgpu_shader() {
-                let src = combined_wgsl_source(mode);
+            if let Some(src) = combined_wgsl_source(mode) {
                 assert!(src.contains("fn vs_main"), "{mode:?} WGSL missing vs_main");
                 assert!(src.contains("fn fs_main"), "{mode:?} WGSL missing fs_main");
                 assert!(

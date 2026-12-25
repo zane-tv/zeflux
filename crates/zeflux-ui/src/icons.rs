@@ -66,6 +66,7 @@ pub enum IconKind {
     Shuffle,
     Sort,
     Display,
+    More,
 }
 
 /// Render a vector icon at exact `icon_size` pixels in `color`.
@@ -86,7 +87,7 @@ pub fn paint_icon(window: &mut Window, bounds: Bounds<Pixels>, kind: IconKind, c
     let w = f32::from(bounds.size.width);
     let h = f32::from(bounds.size.height);
     let s = w.min(h);
-    if s <= 2.0 {
+    if s <= 2.0 || !window.content_mask().bounds.intersects(&bounds) {
         return;
     }
     let ox = f32::from(bounds.origin.x) + (w - s) * 0.5;
@@ -981,6 +982,12 @@ pub fn paint_icon(window: &mut Window, bounds: Bounds<Pixels>, kind: IconKind, c
             b.line_to(pt(0.46, 0.61));
             b.line_to(pt(0.66, 0.39));
             paint_stroke(window, b);
+        }
+        IconKind::More => {
+            // Three horizontal dots (opens the item menu)
+            for nx in [0.20_f32, 0.50_f32, 0.80_f32] {
+                paint_dot(window, nx, 0.50, 0.085);
+            }
         }
         IconKind::Shuffle => {
             // Crisp minimalist crossed-arrows shuffle stroke

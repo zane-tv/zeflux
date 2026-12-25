@@ -1,17 +1,20 @@
+use crate::chrome_pane::recorded;
 use crate::icons::{render_icon, IconKind};
 use crate::macos_window;
 use crate::state::{ActiveRoute, LibraryTab, UpdateUiState, ZefluxAppShell};
 use crate::tooltip::zeflux_tooltip;
 use gpui::{
-    canvas, div, point, prelude::*, px, quad, rgb, rgba, size, BorderStyle, Bounds, Context,
-    Corners, Edges, FontWeight, Hsla, MouseButton, Rgba, WindowControlArea,
+    canvas, div, point, prelude::*, px, quad, rgb, rgba, size, AnyElement, BorderStyle, Bounds,
+    Context, Corners, Edges, FontWeight, Hsla, MouseButton, Rgba, StyleRefinement,
+    WindowControlArea,
 };
 use zeflux_core::{
     theme::lerp_hsla_via_rgba, Atmosphere, EcoRenderPolicy, PlaybackMode, ZefluxPalette,
 };
 use zeflux_gpu::{paint_brand_mark, paint_glass_panel_rim, paint_mini_bars};
 
-/// Render the 52px Custom Frameless Desktop App Bar (`WindowDecorations::Client`).
+/// Render the 52px Custom Frameless Desktop App Bar (`WindowDecorations::Client`): the glass rim,
+/// brand beam and live bars follow the sound every frame, everything else is a recorded pane.
 pub fn render_app_bar(
     shell: &ZefluxAppShell,
     palette: &ZefluxPalette,
@@ -42,11 +45,91 @@ pub fn render_app_bar(
     } else {
         palette.appbar_translucent(shell.atmosphere_t)
     };
-    let border = palette.border_hairline;
-    let active_downloads = shell.active_downloads_count();
     let glass_t = shell.glass_t;
     let lighting_aura = shell.active_lighting_aura_rgb();
-    let beat_pulse = shell.metrics.beat_pulse;
+    let metrics = shell.metrics;
+    let beat_pulse = metrics.beat_pulse;
+    let is_playing = shell.snapshot.is_playing || shell.snapshot.mic_active;
+    let beam_energy = if is_playing {
+        (metrics.rms * 0.7 + metrics.beat_pulse * 0.5).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let brand_color = palette.text_primary;
+    let brand_slot = shell.live.app_bar_brand.clone();
+    let bars_slot = shell.live.app_bar_bars.clone();
+
+    div()
+        .id("zeflux-appbar")
+        .h(px(52.0))
+        .w_full()
+        .min_w_0()
+        .flex_none()
+        .relative()
+        .overflow_hidden()
+        .bg(bg)
+        .border_b_1()
+        .border_color(palette.border_hairline)
+        .opacity(bar_opacity)
+        .when(glass_t > 0.01, |bar| {
+            bar.child(
+                div().absolute().inset_0().child(
+                    canvas(
+                        |_, _, _| {},
+                        move |bounds, _, window, _| {
+                            paint_glass_panel_rim(
+                                window,
+                                bounds,
+                                px(0.0),
+                                lighting_aura,
+                                glass_t,
+                                beat_pulse,
+                            );
+                        },
+                    )
+                    .size_full(),
+                ),
+            )
+        })
+        .on_hover(cx.listener(|shell, hovered: &bool, _, cx| {
+            if shell.appbar_hovered != *hovered {
+                shell.appbar_hovered = *hovered;
+                cx.notify();
+            }
+        }))
+        // GPUI does not replay the native caption areas Windows hit-tests against.
+        .child(if cfg!(target_os = "windows") {
+            render_app_bar_content(shell, palette, cx)
+        } else {
+            recorded(&shell.chrome.app_bar, StyleRefinement::default().size_full())
+                .into_any_element()
+        })
+        .child(
+            canvas(
+                |_, _, _| {},
+                move |_, _, window, _| {
+                    brand_slot.paint(window, |bounds, window| {
+                        paint_brand_mark(window, bounds, brand_color, true, beam_energy);
+                    });
+                    if is_playing {
+                        bars_slot.paint(window, |bounds, window| {
+                            paint_mini_bars(window, bounds, &metrics, brand_color);
+                        });
+                    }
+                },
+            )
+            .absolute()
+            .size_full(),
+        )
+}
+
+/// Everything in the app bar that only changes with the shell state.
+pub fn render_app_bar_content(
+    shell: &ZefluxAppShell,
+    palette: &ZefluxPalette,
+    cx: &mut Context<ZefluxAppShell>,
+) -> AnyElement {
+    let active_downloads = shell.active_downloads_count();
 
     // Real dynamic codec / resolution + refresh telemetry (zero fake spec jargon)
     let codec_label = shell
@@ -92,19 +175,11 @@ pub fn render_app_bar(
         },
     };
 
-    let beam_energy = if shell.snapshot.is_playing || shell.snapshot.mic_active {
-        (shell.metrics.rms * 0.7 + shell.metrics.beat_pulse * 0.5).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-
     let can_back = !shell.history_back.is_empty();
     let can_forward = !shell.history_forward.is_empty();
     let controls_hovered = shell.window_controls_hovered;
     let is_dark = shell.atmosphere_t > 0.5;
     let is_playing = shell.snapshot.is_playing || shell.snapshot.mic_active;
-    let metrics = shell.metrics;
-    let brand_color = palette.text_primary;
     let muted_color = palette.text_muted;
     let active_atmo = shell.effective_atmosphere();
     let is_light = active_atmo == Atmosphere::EditorialLight;
@@ -119,12 +194,8 @@ pub fn render_app_bar(
     let pal_copy = *palette;
 
     div()
-        .id("zeflux-appbar")
-        .h(px(52.0))
-        .w_full()
+        .size_full()
         .min_w_0()
-        .flex_none()
-        .relative()
         .overflow_hidden()
         .px(px(14.0))
         .flex()
@@ -132,36 +203,6 @@ pub fn render_app_bar(
         .items_center()
         .justify_between()
         .gap(px(10.0))
-        .bg(bg)
-        .border_b_1()
-        .border_color(border)
-        .opacity(bar_opacity)
-        .when(glass_t > 0.01, |bar| {
-            bar.child(
-                div().absolute().inset_0().child(
-                    canvas(
-                        |_, _, _| {},
-                        move |bounds, _, window, _| {
-                            paint_glass_panel_rim(
-                                window,
-                                bounds,
-                                px(0.0),
-                                lighting_aura,
-                                glass_t,
-                                beat_pulse,
-                            );
-                        },
-                    )
-                    .size_full(),
-                ),
-            )
-        })
-        .on_hover(cx.listener(|shell, hovered: &bool, _, cx| {
-            if shell.appbar_hovered != *hovered {
-                shell.appbar_hovered = *hovered;
-                cx.notify();
-            }
-        }))
         // ZONE 1 (LEFT): Monochrome-Until-Hover Window Controls | Hairline | Rail + History + Monogram
         .child(
             div()
@@ -272,16 +313,7 @@ pub fn render_app_bar(
                         .on_click(cx.listener(|shell, _, _, cx| {
                             shell.navigate(ActiveRoute::Watch, cx);
                         }))
-                        .child(
-                            canvas(
-                                |_, _, _| {},
-                                move |bounds, _, window, _| {
-                                    paint_brand_mark(window, bounds, brand_color, true, beam_energy);
-                                },
-                            )
-                            .w(px(18.0))
-                            .h(px(18.0)),
-                        )
+                        .child(shell.live.app_bar_brand.placeholder().w(px(18.0)).h(px(18.0)))
                         .child(
                             div()
                                 .max_w(px(140.0))
@@ -353,16 +385,14 @@ pub fn render_app_bar(
                                 .gap(px(8.0))
                                 .overflow_hidden()
                                 .child(if is_playing {
-                                    canvas(
-                                        |_, _, _| {},
-                                        move |bounds, _, window, _| {
-                                            paint_mini_bars(window, bounds, &metrics, brand_color);
-                                        },
-                                    )
-                                    .w(px(14.0))
-                                    .h(px(12.0))
-                                    .flex_none()
-                                    .into_any_element()
+                                    shell
+                                        .live
+                                        .app_bar_bars
+                                        .placeholder()
+                                        .w(px(14.0))
+                                        .h(px(12.0))
+                                        .flex_none()
+                                        .into_any_element()
                                 } else {
                                     div()
                                         .flex_none()
@@ -800,13 +830,14 @@ pub fn render_app_bar(
                         ),
                 ),
         )
+        .into_any_element()
 }
 
 fn render_window_controls(
     hovered: bool,
     is_dark: bool,
     close_hides_to_bg: bool,
-    s: crate::i18n::UiStrings,
+    s: crate::i18n::Strings,
     palette: &ZefluxPalette,
     cx: &mut Context<ZefluxAppShell>,
 ) -> impl IntoElement {

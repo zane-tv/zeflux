@@ -32,10 +32,11 @@ actions!(
         NavStage,
         NavLibrary,
         VizOrb,
-        VizSilk,
+        VizRidge,
         VizAurora,
         VizPulse,
         VizLyrics,
+        VizGrille,
         QuitApp,
     ]
 );
@@ -70,9 +71,10 @@ pub fn register_keybindings(cx: &mut App) {
         KeyBinding::new("cmd-3", NavStage, Some(SHELL_KEY_CONTEXT)),
         KeyBinding::new("cmd-4", NavLibrary, Some(SHELL_KEY_CONTEXT)),
         KeyBinding::new("1", VizOrb, Some(SHELL_KEY_CONTEXT)),
-        KeyBinding::new("2", VizSilk, Some(SHELL_KEY_CONTEXT)),
+        KeyBinding::new("2", VizRidge, Some(SHELL_KEY_CONTEXT)),
         KeyBinding::new("3", VizAurora, Some(SHELL_KEY_CONTEXT)),
         KeyBinding::new("4", VizPulse, Some(SHELL_KEY_CONTEXT)),
         KeyBinding::new("5", VizLyrics, Some(SHELL_KEY_CONTEXT)),
+        KeyBinding::new("6", VizGrille, Some(SHELL_KEY_CONTEXT)),
     ]);
 }

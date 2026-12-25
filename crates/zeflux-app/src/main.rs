@@ -109,7 +109,7 @@ fn run_cli_benchmark() -> anyhow::Result<()> {
         iterations: DB_ITERS,
     };
 
-    // 3. Hardware wgpu / Metal WGSL Shader Benchmarks (all 4 scenes)
+    // 3. Hardware wgpu / Metal WGSL Shader Benchmarks (Orb & Aurora)
     let engine = ShaderEngine::new();
     let gpu_backend = format!("{:?}", engine.backend());
     let gpu_adapter = engine.adapter_name().to_string();

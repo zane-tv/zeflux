@@ -3,6 +3,14 @@
 //! Avoids GPUI 0.2.2's `TextOverflow::Truncate` 0px-min-content cache bug and
 //! `line_clamp` mid-character clipping on centered/long YouTube titles.
 
+/// Line height of text without an explicit `line_height`, as a multiple of its font size (GPUI's
+/// `phi()`).
+#[allow(
+    clippy::approx_constant,
+    reason = "`GOLDEN_RATIO` needs a newer Rust than the workspace supports"
+)]
+pub const DEFAULT_LINE_HEIGHT: f32 = 1.618_034;
+
 /// Strip invisible control, bidi, zero-width, replacement, and private-use characters
 /// while preserving all valid Latin, Vietnamese stacked diacritics, and CJK text.
 pub fn sanitize_ui_text(raw: &str) -> String {

@@ -1,3 +1,4 @@
+use crate::chrome_pane::recorded;
 use crate::icons::{render_icon, IconKind};
 use crate::loading::{render_liquid_arc_spinner, render_stage_loading_backdrop};
 use crate::marquee::{render_marquee, MarqueeConfig};
@@ -5,20 +6,23 @@ use crate::motion::ease_out_cubic;
 use crate::state::{ActiveRoute, VideoHudMenu, VideoHudRippleKind, ZefluxAppShell};
 use crate::text::clean_clamp;
 use crate::tooltip::zeflux_tooltip;
+use crate::views::lyrics_stage::render_lyrics_stage;
 use gpui::{
-    canvas, div, img, point, prelude::*, px, quad, rgb, rgba, size, transparent_black, BorderStyle,
-    Bounds, BoxShadow, ContentMask, Context, Corners, Edges, FontWeight, Hsla, MouseButton,
-    MouseDownEvent, MouseMoveEvent, ObjectFit, Pixels, Rgba, SharedString, Window,
+    canvas, div, img, point, prelude::*, px, quad, rgb, rgba, size, transparent_black, AnyElement,
+    BorderStyle, Bounds, BoxShadow, ContentMask, Context, Corners, Edges, FontWeight, Hsla,
+    MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit, Pixels, Rgba, SharedString,
+    StyleRefinement, Window,
 };
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
 use zeflux_core::{
-    model::format_duration, PlaybackMode, RepeatMode, VideoQuality, VisualizerMode, ZefluxPalette,
+    model::format_duration, resolve_palette, PlaybackMode, RepeatMode, VideoQuality,
+    VisualizerMode, ZefluxPalette,
 };
 use zeflux_gpu::{
-    paint_glass_panel_rim, paint_mini_orb_with_phase, paint_pulse_visualizer, paint_shader_image,
-    paint_vinyl_halo, paint_waveform_scrubber_with_duration,
+    paint_glass_panel_rim, paint_mini_orb_with_phase, paint_shader_image, paint_vector_visualizer,
+    paint_vinyl_halo, paint_waveform_scrubber_with_duration, VectorVizFrame,
 };
 
 /// Compute exact uncropped natural aspect-ratio bounds (`contain` / Fit) centered inside `container`
@@ -103,6 +107,11 @@ fn paint_ambient_video_aura(
     }
 }
 
+/// Metrics of the action pill, which has to be sized from outside.
+const ACTION_BTN: f32 = 32.0;
+const ACTION_GAP: f32 = 2.0;
+const ACTION_PAD: f32 = 2.0;
+
 /// Render the Unified Seamless Stage (Cinema Video <-> Audio Studio morph).
 pub fn render_stage_view(
     shell: &ZefluxAppShell,
@@ -112,10 +121,8 @@ pub fn render_stage_view(
 ) -> impl IntoElement {
     let s = shell.strings();
     let is_video = shell.playback_mode == PlaybackMode::CinemaVideo;
-    let has_video = shell.snapshot.has_video || shell.is_resolving_stream;
-    let current = shell.current_item.clone();
 
-    let Some(item) = current else {
+    let Some(item) = shell.current_item.as_ref() else {
         return div()
             .size_full()
             .flex()
@@ -198,40 +205,17 @@ pub fn render_stage_view(
             .into_any_element();
     };
 
-    let is_subbed = shell.is_item_channel_subscribed(&item);
-    let is_liked = item
-        .source
-        .youtube_id()
-        .is_some_and(|vid| shell.liked_video_ids.contains(vid));
-    let item_dl = item.clone();
-    let item_sub = item.clone();
-    let item_pl = item.clone();
-    let item_like = item.clone();
-    let item_radio = item.clone();
-
-    let top_controls = render_stage_top_controls(
-        shell,
-        &item,
-        is_video,
-        has_video,
-        is_subbed,
-        is_liked,
-        item_dl,
-        item_sub,
-        item_pl,
-        item_like,
-        item_radio,
-        palette,
-        cx,
-    );
+    let top_controls = render_stage_top_controls(shell, item, is_video);
 
     if is_video {
         // 100% borderless, full-bleed edge-to-edge Cinema Video Stage (#99, #176, #217)
-        render_cinema_video_stage(shell, &item, top_controls, palette, window, false, cx)
+        render_cinema_video_stage(shell, item, top_controls, palette, window, false, cx)
             .into_any_element()
+    } else if shell.visualizer_mode == VisualizerMode::Lyrics {
+        render_lyrics_stage(shell, item, top_controls, cx).into_any_element()
     } else {
         // 100% borderless, full-bleed edge-to-edge Audio Studio (#75)
-        render_audio_studio_stage(shell, &item, top_controls, palette, cx).into_any_element()
+        render_audio_studio_stage(shell, item, top_controls, palette, cx).into_any_element()
     }
 }
 
@@ -244,32 +228,23 @@ pub fn render_fullscreen_video_view(
     window: &Window,
     cx: &mut Context<ZefluxAppShell>,
 ) -> impl IntoElement {
-    let Some(item) = shell.current_item.clone() else {
+    let Some(item) = shell.current_item.as_ref() else {
         return div().size_full().bg(rgb(0x000000)).into_any_element();
     };
-    render_cinema_video_stage(shell, &item, div(), palette, window, true, cx).into_any_element()
+    render_cinema_video_stage(shell, item, div(), palette, window, true, cx).into_any_element()
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Mode switch, scene switch and action pill above the stage. Each is a recorded pane; this row only
+/// wraps them.
 fn render_stage_top_controls(
     shell: &ZefluxAppShell,
     item: &zeflux_core::MediaItem,
     is_video: bool,
-    has_video: bool,
-    is_subbed: bool,
-    is_liked: bool,
-    item_dl: zeflux_core::MediaItem,
-    item_sub: zeflux_core::MediaItem,
-    item_pl: zeflux_core::MediaItem,
-    item_like: zeflux_core::MediaItem,
-    item_radio: zeflux_core::MediaItem,
-    palette: &ZefluxPalette,
-    cx: &mut Context<ZefluxAppShell>,
 ) -> impl IntoElement {
-    let s = shell.strings();
-    let mode_slot = shell.stage_mode_spring.value.clamp(0.0, 1.0);
-    let viz_slot = shell.stage_viz_spring.value.clamp(0.0, 4.0);
-    let thumb_fill = palette.cta_fill;
+    let actions = if item.source.is_youtube() { 6.0 } else { 2.0 };
+    let actions_w =
+        actions * ACTION_BTN + (actions - 1.0) * ACTION_GAP + 2.0 * (ACTION_PAD + 1.0);
+    let fixed = |w: f32, h: f32| StyleRefinement::default().w(px(w)).h(px(h));
     div()
         .w_full()
         .min_w_0()
@@ -280,352 +255,413 @@ fn render_stage_top_controls(
         .items_center()
         .justify_between()
         .gap(px(8.0))
-                // Left: Video / Audio Morph Switch (M) with 120Hz Liquid Spring Sliding Thumb (#158)
-                .child(
-                    div()
-                        .relative()
-                        .w(px(124.0))
-                        .h(px(32.0))
-                        .p(px(2.0))
-                        .rounded_full()
-                        .bg(palette.panel)
-                        .border_1()
-                        .border_color(palette.border_hairline)
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(2.0))
-                        .child(
-                            div().absolute().inset_0().child(
-                                canvas(
-                                    |_, _, _| {},
-                                    move |bounds, _, window, _| {
-                                        let pad = 3.0_f32;
-                                        let gap = 2.0_f32;
-                                        let inner_w =
-                                            (f32::from(bounds.size.width) - pad * 2.0).max(20.0);
-                                        let slot_w = (inner_w - gap) * 0.5;
-                                        let tx = f32::from(bounds.origin.x)
-                                            + pad
-                                            + mode_slot * (slot_w + gap);
-                                        let ty = f32::from(bounds.origin.y) + 3.0;
-                                        window.paint_quad(quad(
-                                            Bounds::new(
-                                                point(px(tx), px(ty)),
-                                                size(px(slot_w), px(26.0)),
-                                            ),
-                                            Corners::all(px(13.0)),
-                                            thumb_fill,
-                                            Edges::all(px(0.0)),
-                                            thumb_fill,
-                                            BorderStyle::Solid,
-                                        ));
-                                    },
-                                )
-                                .size_full(),
+        .child(recorded(&shell.chrome.stage_mode, fixed(124.0, 32.0)))
+        .child(if is_video {
+            div().into_any_element()
+        } else {
+            let scenes_w = 62.0 * VisualizerMode::ALL.len() as f32;
+            recorded(&shell.chrome.stage_scenes, fixed(scenes_w, 32.0)).into_any_element()
+        })
+        .child(recorded(&shell.chrome.stage_actions, fixed(actions_w, 36.0)))
+}
+
+/// Palette of the controls floating on the stage. The Lyrics scene is dark in every atmosphere, and
+/// so are the controls while it is shown.
+fn controls_palette(shell: &ZefluxAppShell, palette: &ZefluxPalette) -> ZefluxPalette {
+    if shell.playback_mode == PlaybackMode::AudioStudio
+        && shell.visualizer_mode == VisualizerMode::Lyrics
+    {
+        resolve_palette(1.0, shell.glass_t)
+    } else {
+        *palette
+    }
+}
+
+/// Video / Audio Morph Switch (M) with 120Hz Liquid Spring Sliding Thumb (#158).
+pub fn render_stage_mode_switch(
+    shell: &ZefluxAppShell,
+    palette: &ZefluxPalette,
+    cx: &mut Context<ZefluxAppShell>,
+) -> AnyElement {
+    let palette = controls_palette(shell, palette);
+    let is_video = shell.playback_mode == PlaybackMode::CinemaVideo;
+    let has_video = shell.snapshot.has_video || shell.is_resolving_stream;
+    let mode_slot = shell.stage_mode_spring.value.clamp(0.0, 1.0);
+    let thumb_fill = palette.cta_fill;
+    div()
+        .relative()
+        .size_full()
+        .p(px(2.0))
+        .rounded_full()
+        .bg(palette.panel)
+        .border_1()
+        .border_color(palette.border_hairline)
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(2.0))
+        .child(
+            div().absolute().inset_0().child(
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, _| {
+                        let pad = 3.0_f32;
+                        let gap = 2.0_f32;
+                        let inner_w =
+                            (f32::from(bounds.size.width) - pad * 2.0).max(20.0);
+                        let slot_w = (inner_w - gap) * 0.5;
+                        let tx = f32::from(bounds.origin.x)
+                            + pad
+                            + mode_slot * (slot_w + gap);
+                        let ty = f32::from(bounds.origin.y) + 3.0;
+                        window.paint_quad(quad(
+                            Bounds::new(
+                                point(px(tx), px(ty)),
+                                size(px(slot_w), px(26.0)),
                             ),
-                        )
-                        .child(
-                            div()
-                                .id("stage-mode-video")
-                                .flex_1()
-                                .h(px(26.0))
-                                .rounded_full()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .cursor_pointer()
-                                .opacity(if has_video { 1.0 } else { 0.45 })
-                                .text_color(if is_video {
-                                    palette.cta_text
-                                } else {
-                                    palette.text_secondary
-                                })
-                                .text_size(px(12.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .on_click(cx.listener(|shell, _, _, cx| {
-                                    shell.set_playback_mode(PlaybackMode::CinemaVideo, cx);
-                                }))
-                                .child("Video"),
-                        )
-                        .child(
-                            div()
-                                .id("stage-mode-audio")
-                                .flex_1()
-                                .h(px(26.0))
-                                .rounded_full()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .cursor_pointer()
-                                .text_color(if !is_video {
-                                    palette.cta_text
-                                } else {
-                                    palette.text_secondary
-                                })
-                                .text_size(px(12.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .on_click(cx.listener(|shell, _, _, cx| {
-                                    shell.set_playback_mode(PlaybackMode::AudioStudio, cx);
-                                }))
-                                .child("Audio"),
-                        ),
+                            Corners::all(px(13.0)),
+                            thumb_fill,
+                            Edges::all(px(0.0)),
+                            thumb_fill,
+                            BorderStyle::Solid,
+                        ));
+                    },
                 )
-                // Center: Visualizer Scene Selector (Orb / Silk / Aurora / Pulse / Lyrics) with 120Hz Sliding Thumb (#158, #162)
-                .child(if !is_video {
-                    let viz_count = VisualizerMode::ALL.len() as f32;
-                    div()
-                        .relative()
-                        .w(px(310.0))
-                        .h(px(32.0))
-                        .p(px(2.0))
-                        .rounded_full()
-                        .bg(palette.panel)
-                        .border_1()
-                        .border_color(palette.border_hairline)
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(2.0))
-                        .child(
-                            div().absolute().inset_0().child(
-                                canvas(
-                                    |_, _, _| {},
-                                    move |bounds, _, window, _| {
-                                        let pad = 3.0_f32;
-                                        let gap = 2.0_f32;
-                                        let inner_w =
-                                            (f32::from(bounds.size.width) - pad * 2.0).max(20.0);
-                                        let slot_w =
-                                            (inner_w - gap * (viz_count - 1.0)) / viz_count;
-                                        let tx = f32::from(bounds.origin.x)
-                                            + pad
-                                            + viz_slot * (slot_w + gap);
-                                        let ty = f32::from(bounds.origin.y) + 3.0;
-                                        window.paint_quad(quad(
-                                            Bounds::new(
-                                                point(px(tx), px(ty)),
-                                                size(px(slot_w), px(26.0)),
-                                            ),
-                                            Corners::all(px(13.0)),
-                                            thumb_fill,
-                                            Edges::all(px(0.0)),
-                                            thumb_fill,
-                                            BorderStyle::Solid,
-                                        ));
-                                    },
-                                )
-                                .size_full(),
-                            ),
-                        )
-                        .children(VisualizerMode::ALL.into_iter().map(|mode| {
-                            let active = shell.visualizer_mode == mode;
-                            div()
-                                .id(SharedString::from(format!("stage-viz-{}", mode.label())))
-                                .flex_1()
-                                .h(px(26.0))
-                                .rounded_full()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .cursor_pointer()
-                                .text_color(if active {
-                                    palette.cta_text
-                                } else {
-                                    palette.text_secondary
-                                })
-                                .text_size(px(12.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .on_click(cx.listener(move |shell, _, _, cx| {
-                                    shell.set_visualizer_mode(mode, cx);
-                                }))
-                                .child(mode.label())
-                        }))
-                        .into_any_element()
+                .size_full(),
+            ),
+        )
+        .child(
+            div()
+                .id("stage-mode-video")
+                .flex_1()
+                .h(px(26.0))
+                .rounded_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .opacity(if has_video { 1.0 } else { 0.45 })
+                .text_color(if is_video {
+                    palette.cta_text
                 } else {
-                    div().into_any_element()
+                    palette.text_secondary
                 })
-                // Right: Cohesive Frosted Pill Group of 6 Crisp PathBuilder Vector Icons with ZefluxTooltip (#109, #118)
-                .child({
-                    let pal = *palette;
-                    div()
-                        .h(px(36.0))
-                        .p(px(2.0))
-                        .rounded_full()
-                        .bg(palette.panel)
-                        .border_1()
-                        .border_color(palette.border_hairline)
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(2.0))
-                        .when(item.source.is_youtube(), |r| {
-                            let tip_like = if is_liked { s.liked } else { s.like };
-                            let tip_sub = if is_subbed { s.subscribed } else { s.subscribe };
-                            r.child(
-                                div()
-                                    .id("stage-radio-btn")
-                                    .w(px(32.0))
-                                    .h(px(32.0))
-                                    .rounded_full()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .cursor_pointer()
-                                    .hover(|st| st.bg(palette.plate))
-                                    .tooltip(move |_, cx| {
-                                        zeflux_tooltip(s.start_radio, None, pal, cx)
-                                    })
-                                    .on_click(cx.listener(move |shell, _, _, cx| {
-                                        shell.start_radio_for_item(&item_radio, cx);
-                                    }))
-                                    .child(render_icon(
-                                        IconKind::Radio,
-                                        px(15.0),
-                                        palette.text_secondary,
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .id("stage-like-btn")
-                                    .w(px(32.0))
-                                    .h(px(32.0))
-                                    .rounded_full()
-                                    .bg(if is_liked {
-                                        palette.cta_fill
-                                    } else {
-                                        rgba(0x00000000).into()
-                                    })
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .cursor_pointer()
-                                    .hover(|st| if is_liked { st } else { st.bg(palette.plate) })
-                                    .tooltip(move |_, cx| zeflux_tooltip(tip_like, None, pal, cx))
-                                    .on_click(cx.listener(move |shell, _, _, cx| {
-                                        shell.toggle_like_item(&item_like, cx);
-                                    }))
-                                    .child(render_icon(
-                                        if is_liked {
-                                            IconKind::HeartFilled
-                                        } else {
-                                            IconKind::HeartOutline
-                                        },
-                                        px(15.0),
-                                        if is_liked {
-                                            palette.cta_text
-                                        } else {
-                                            palette.text_secondary
-                                        },
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .id("stage-download-btn")
-                                    .w(px(32.0))
-                                    .h(px(32.0))
-                                    .rounded_full()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .cursor_pointer()
-                                    .hover(|st| st.bg(palette.plate))
-                                    .tooltip(move |_, cx| zeflux_tooltip(s.download, None, pal, cx))
-                                    .on_click(cx.listener(move |shell, _, _, cx| {
-                                        shell.open_download_picker(item_dl.clone(), cx);
-                                    }))
-                                    .child(render_icon(
-                                        IconKind::Download,
-                                        px(15.0),
-                                        palette.text_secondary,
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .id("stage-sub-btn")
-                                    .w(px(32.0))
-                                    .h(px(32.0))
-                                    .rounded_full()
-                                    .bg(if is_subbed {
-                                        palette.cta_fill
-                                    } else {
-                                        rgba(0x00000000).into()
-                                    })
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .cursor_pointer()
-                                    .hover(|st| if is_subbed { st } else { st.bg(palette.plate) })
-                                    .tooltip(move |_, cx| zeflux_tooltip(tip_sub, None, pal, cx))
-                                    .on_click(cx.listener(move |shell, _, _, cx| {
-                                        shell.toggle_subscription_for_item(&item_sub, cx);
-                                    }))
-                                    .child(render_icon(
-                                        if is_subbed {
-                                            IconKind::BellSubscribed
-                                        } else {
-                                            IconKind::BellOutline
-                                        },
-                                        px(15.0),
-                                        if is_subbed {
-                                            palette.cta_text
-                                        } else {
-                                            palette.text_secondary
-                                        },
-                                    )),
-                            )
-                        })
-                        .child(
-                            div()
-                                .id("stage-save-pl-btn")
-                                .w(px(32.0))
-                                .h(px(32.0))
-                                .rounded_full()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .cursor_pointer()
-                                .hover(|st| st.bg(palette.plate))
-                                .tooltip(move |_, cx| {
-                                    zeflux_tooltip(s.tt_save_to_playlist, None, pal, cx)
-                                })
-                                .on_click(cx.listener(move |shell, _, _, cx| {
-                                    shell.open_playlist_picker(item_pl.clone(), cx);
-                                }))
-                                .child(render_icon(
-                                    IconKind::PlaylistAdd,
-                                    px(15.0),
-                                    palette.text_secondary,
-                                )),
-                        )
-                        .child(
-                            div()
-                                .id("stage-fullscreen-btn")
-                                .w(px(32.0))
-                                .h(px(32.0))
-                                .rounded_full()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .cursor_pointer()
-                                .hover(|st| st.bg(palette.plate))
-                                .tooltip(move |_, cx| {
-                                    zeflux_tooltip(s.tt_fullscreen, Some("F"), pal, cx)
-                                })
-                                .on_click(cx.listener(move |shell, _, window, cx| {
-                                    if is_video {
-                                        shell.toggle_video_fullscreen(window, cx);
-                                    } else {
-                                        window.toggle_fullscreen();
-                                    }
-                                }))
-                                .child(render_icon(
-                                    IconKind::Fullscreen,
-                                    px(14.5),
-                                    palette.text_secondary,
-                                )),
-                        )
+                .text_size(px(12.0))
+                .font_weight(FontWeight::MEDIUM)
+                .on_click(cx.listener(|shell, _, _, cx| {
+                    shell.set_playback_mode(PlaybackMode::CinemaVideo, cx);
+                }))
+                .child("Video"),
+        )
+        .child(
+            div()
+                .id("stage-mode-audio")
+                .flex_1()
+                .h(px(26.0))
+                .rounded_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .text_color(if !is_video {
+                    palette.cta_text
+                } else {
+                    palette.text_secondary
                 })
+                .text_size(px(12.0))
+                .font_weight(FontWeight::MEDIUM)
+                .on_click(cx.listener(|shell, _, _, cx| {
+                    shell.set_playback_mode(PlaybackMode::AudioStudio, cx);
+                }))
+                .child("Audio"),
+        )
+        .into_any_element()
+}
+
+/// Visualizer Scene Selector with 120Hz Sliding Thumb (#158, #162).
+pub fn render_stage_scene_switch(
+    shell: &ZefluxAppShell,
+    palette: &ZefluxPalette,
+    cx: &mut Context<ZefluxAppShell>,
+) -> AnyElement {
+    let palette = controls_palette(shell, palette);
+    let viz_count = VisualizerMode::ALL.len() as f32;
+    let viz_slot = shell.stage_viz_spring.value.clamp(0.0, viz_count - 1.0);
+    let thumb_fill = palette.cta_fill;
+    div()
+        .relative()
+        .size_full()
+        .p(px(2.0))
+        .rounded_full()
+        .bg(palette.panel)
+        .border_1()
+        .border_color(palette.border_hairline)
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(2.0))
+        .child(
+            div().absolute().inset_0().child(
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, _| {
+                        let pad = 3.0_f32;
+                        let gap = 2.0_f32;
+                        let inner_w =
+                            (f32::from(bounds.size.width) - pad * 2.0).max(20.0);
+                        let slot_w =
+                            (inner_w - gap * (viz_count - 1.0)) / viz_count;
+                        let tx = f32::from(bounds.origin.x)
+                            + pad
+                            + viz_slot * (slot_w + gap);
+                        let ty = f32::from(bounds.origin.y) + 3.0;
+                        window.paint_quad(quad(
+                            Bounds::new(
+                                point(px(tx), px(ty)),
+                                size(px(slot_w), px(26.0)),
+                            ),
+                            Corners::all(px(13.0)),
+                            thumb_fill,
+                            Edges::all(px(0.0)),
+                            thumb_fill,
+                            BorderStyle::Solid,
+                        ));
+                    },
+                )
+                .size_full(),
+            ),
+        )
+        .children(VisualizerMode::ALL.into_iter().map(|mode| {
+            let active = shell.visualizer_mode == mode;
+            div()
+                .id(SharedString::from(format!("stage-viz-{}", mode.label())))
+                .flex_1()
+                .h(px(26.0))
+                .rounded_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .text_color(if active {
+                    palette.cta_text
+                } else {
+                    palette.text_secondary
+                })
+                .text_size(px(12.0))
+                .font_weight(FontWeight::MEDIUM)
+                .on_click(cx.listener(move |shell, _, _, cx| {
+                    shell.set_visualizer_mode(mode, cx);
+                }))
+                .child(mode.label())
+        }))
+        .into_any_element()
+}
+
+/// Cohesive Frosted Pill Group of 6 Crisp PathBuilder Vector Icons with ZefluxTooltip (#109, #118).
+/// The buttons act on whatever is on stage when they are pressed.
+pub fn render_stage_actions(
+    shell: &ZefluxAppShell,
+    palette: &ZefluxPalette,
+    cx: &mut Context<ZefluxAppShell>,
+) -> AnyElement {
+    let s = shell.strings();
+    let pal = controls_palette(shell, palette);
+    let palette = &pal;
+    let item = shell.current_item.as_ref();
+    let is_video = shell.playback_mode == PlaybackMode::CinemaVideo;
+    let is_youtube = item.is_some_and(|item| item.source.is_youtube());
+    let is_subbed = item.is_some_and(|item| shell.is_item_channel_subscribed(item));
+    let is_liked = item
+        .and_then(|item| item.source.youtube_id())
+        .is_some_and(|vid| shell.liked_video_ids.contains(vid));
+    div()
+        .size_full()
+        .p(px(ACTION_PAD))
+        .rounded_full()
+        .bg(palette.panel)
+        .border_1()
+        .border_color(palette.border_hairline)
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(ACTION_GAP))
+        .when(is_youtube, |r| {
+            let tip_like = if is_liked { s.liked } else { s.like };
+            let tip_sub = if is_subbed { s.subscribed } else { s.subscribe };
+            r.child(
+                div()
+                    .id("stage-radio-btn")
+                    .w(px(32.0))
+                    .h(px(32.0))
+                    .rounded_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(|st| st.bg(palette.plate))
+                    .tooltip(move |_, cx| {
+                        zeflux_tooltip(s.start_radio, None, pal, cx)
+                    })
+                    .on_click(cx.listener(move |shell, _, _, cx| {
+                        if let Some(item) = shell.current_item.clone() {
+                        shell.start_radio_for_item(&item, cx);
+                    }
+                    }))
+                    .child(render_icon(
+                        IconKind::Radio,
+                        px(15.0),
+                        palette.text_secondary,
+                    )),
+            )
+            .child(
+                div()
+                    .id("stage-like-btn")
+                    .w(px(32.0))
+                    .h(px(32.0))
+                    .rounded_full()
+                    .bg(if is_liked {
+                        palette.cta_fill
+                    } else {
+                        rgba(0x00000000).into()
+                    })
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(|st| if is_liked { st } else { st.bg(palette.plate) })
+                    .tooltip(move |_, cx| zeflux_tooltip(tip_like, None, pal, cx))
+                    .on_click(cx.listener(move |shell, _, _, cx| {
+                        if let Some(item) = shell.current_item.clone() {
+                        shell.toggle_like_item(&item, cx);
+                    }
+                    }))
+                    .child(render_icon(
+                        if is_liked {
+                            IconKind::HeartFilled
+                        } else {
+                            IconKind::HeartOutline
+                        },
+                        px(15.0),
+                        if is_liked {
+                            palette.cta_text
+                        } else {
+                            palette.text_secondary
+                        },
+                    )),
+            )
+            .child(
+                div()
+                    .id("stage-download-btn")
+                    .w(px(32.0))
+                    .h(px(32.0))
+                    .rounded_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(|st| st.bg(palette.plate))
+                    .tooltip(move |_, cx| zeflux_tooltip(s.download, None, pal, cx))
+                    .on_click(cx.listener(move |shell, _, _, cx| {
+                        if let Some(item) = shell.current_item.clone() {
+                        shell.open_download_picker(item, cx);
+                    }
+                    }))
+                    .child(render_icon(
+                        IconKind::Download,
+                        px(15.0),
+                        palette.text_secondary,
+                    )),
+            )
+            .child(
+                div()
+                    .id("stage-sub-btn")
+                    .w(px(32.0))
+                    .h(px(32.0))
+                    .rounded_full()
+                    .bg(if is_subbed {
+                        palette.cta_fill
+                    } else {
+                        rgba(0x00000000).into()
+                    })
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(|st| if is_subbed { st } else { st.bg(palette.plate) })
+                    .tooltip(move |_, cx| zeflux_tooltip(tip_sub, None, pal, cx))
+                    .on_click(cx.listener(move |shell, _, _, cx| {
+                        if let Some(item) = shell.current_item.clone() {
+                        shell.toggle_subscription_for_item(&item, cx);
+                    }
+                    }))
+                    .child(render_icon(
+                        if is_subbed {
+                            IconKind::BellSubscribed
+                        } else {
+                            IconKind::BellOutline
+                        },
+                        px(15.0),
+                        if is_subbed {
+                            palette.cta_text
+                        } else {
+                            palette.text_secondary
+                        },
+                    )),
+            )
+        })
+        .child(
+            div()
+                .id("stage-save-pl-btn")
+                .w(px(32.0))
+                .h(px(32.0))
+                .rounded_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .hover(|st| st.bg(palette.plate))
+                .tooltip(move |_, cx| {
+                    zeflux_tooltip(s.tt_save_to_playlist, None, pal, cx)
+                })
+                .on_click(cx.listener(|shell, _, _, cx| {
+                    if let Some(item) = shell.current_item.clone() {
+                        shell.open_playlist_picker(item, cx);
+                    }
+                }))
+                .child(render_icon(
+                    IconKind::PlaylistAdd,
+                    px(15.0),
+                    palette.text_secondary,
+                )),
+        )
+        .child(
+            div()
+                .id("stage-fullscreen-btn")
+                .w(px(32.0))
+                .h(px(32.0))
+                .rounded_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .hover(|st| st.bg(palette.plate))
+                .tooltip(move |_, cx| {
+                    zeflux_tooltip(s.tt_fullscreen, Some("F"), pal, cx)
+                })
+                .on_click(cx.listener(move |shell, _, window, cx| {
+                    if is_video {
+                        shell.toggle_video_fullscreen(window, cx);
+                    } else {
+                        window.toggle_fullscreen();
+                    }
+                }))
+                .child(render_icon(
+                    IconKind::Fullscreen,
+                    px(14.5),
+                    palette.text_secondary,
+                )),
+        )
+        .into_any_element()
 }
 
 /// Frameless Floating Cinema Video Stage (#122, #176):
@@ -2257,9 +2293,10 @@ fn render_cinema_video_stage(
 }
 
 /// 100% borderless, full-bleed Audio Studio Stage (#75, #158, #162):
-/// - Supports both Metal WGSL shaders (`Orb`, `Silk`, `Aurora`, `Lyrics`) with 260ms optical crossfade
-///   AND the **Zero-Shader Pure-Vector `Pulse`** mode (`0 MB` wgpu VRAM, transparent over Dark Glass
-///   vibrancy & 4-Layer Cinematic Lighting, with a centered `176×176` spinning circular artwork disc!).
+/// - Metal WGSL shaders (`Orb`, `Aurora`) with 260ms optical crossfade.
+/// - Zero-shader vector instruments (`Pulse`, `Ridge`, `Grille`; `0 MB` wgpu VRAM), transparent over
+///   Dark Glass vibrancy & 4-Layer Cinematic Lighting. `Pulse` frames a centered `176×176` spinning
+///   circular artwork disc.
 fn render_audio_studio_stage(
     shell: &ZefluxAppShell,
     item: &zeflux_core::MediaItem,
@@ -2277,10 +2314,10 @@ fn render_audio_studio_stage(
     let morph_settle_y = (1.0 - morph) * 240.0;
     let morph_alpha = (0.76 + (morph - 0.95) * 4.8).clamp(0.0, 1.0);
 
-    let is_lyrics_mode = shell.visualizer_mode == VisualizerMode::Lyrics;
-    let is_pulse_mode = shell.visualizer_mode == VisualizerMode::Pulse;
-    let active_lyric = shell.active_lyric_index();
-    let vocal_boost = shell.metrics.vocal.clamp(0.0, 1.0);
+    let viz_mode = shell.visualizer_mode;
+    let is_vector_mode = viz_mode.is_vector_instrument();
+    let is_pulse_mode = viz_mode == VisualizerMode::Pulse;
+    let vector_viz = Rc::clone(&shell.vector_viz);
     let metrics = shell.metrics;
     let aura_rgb = shell.active_lighting_aura_rgb();
     let time_sec = shell.shader_start.elapsed().as_secs_f32();
@@ -2288,6 +2325,21 @@ fn render_audio_studio_stage(
     let atmo_t = shell.atmosphere_t;
     let glass_t = shell.glass_t;
     let is_playing = shell.snapshot.is_playing || shell.snapshot.mic_active;
+    let duration_sec = shell.effective_duration_sec();
+    let viz_frame = VectorVizFrame {
+        metrics,
+        aura_rgb,
+        time_sec,
+        vinyl_angle_rad: vinyl_phase,
+        playback_progress: if duration_sec > 0.0 {
+            (shell.snapshot.position_sec / duration_sec).clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        },
+        atmosphere_t: atmo_t,
+        glass_t,
+        is_playing,
+    };
 
     let disc_url = ZefluxAppShell::effective_thumbnail_url(item);
     let disc_art = if is_pulse_mode {
@@ -2303,7 +2355,7 @@ fn render_audio_studio_stage(
         .min_w_0()
         .min_h_0()
         .overflow_hidden()
-        .bg(if is_pulse_mode {
+        .bg(if is_vector_mode {
             transparent_black()
         } else {
             palette.canvas
@@ -2336,7 +2388,7 @@ fn render_audio_studio_stage(
             })
         })
         // 100% Full-Bleed Edge-to-Edge wgpu/Metal GPU Shader Surface (zero frame, zero border, 0px radius)
-        .when(!is_pulse_mode, |stage| {
+        .when(!is_vector_mode, |stage| {
             stage.when_some(shader_img, |st, img_ref| {
                 st.child(
                     div()
@@ -2365,12 +2417,9 @@ fn render_audio_studio_stage(
                 .pt(px(14.0))
                 .child(top_controls),
         )
-        // Centerpiece: Vocal-Reactive Kinetic Lyrics OR Exact 0.00px-Concentric Pulse Visualizer + 176×176 Disc (#181)
-        .child(if is_lyrics_mode {
-            render_kinetic_lyrics_overlay(shell, active_lyric, vocal_boost, palette, cx)
-                .into_any_element()
-        } else if is_pulse_mode {
-            // BOTH `paint_pulse_visualizer` AND the `176×176` circular disc share this EXACT wrapper box
+        // Centerpiece: vector instrument, with the exact 0.00px-concentric 176×176 disc in `Pulse` (#181)
+        .child(if is_vector_mode {
+            // BOTH the instrument canvas AND the `176×176` circular disc share this EXACT wrapper box
             // so `bounds.center()` == `flex().items_center().justify_center()` with mathematically 0.00px offset!
             div()
                 .flex_1()
@@ -2378,22 +2427,17 @@ fn render_audio_studio_stage(
                 .min_h_0()
                 .relative()
                 .opacity(viz_fade)
-                // Zero-Shader Pure-Vector `Pulse` Canvas (`0 MB` wgpu VRAM, transparent over Dark Glass!)
                 .child(
                     div().absolute().inset_0().child(
                         canvas(
                             |_, _, _| {},
                             move |bounds, _, window, _| {
-                                paint_pulse_visualizer(
+                                paint_vector_visualizer(
                                     window,
                                     bounds,
-                                    &metrics,
-                                    aura_rgb,
-                                    time_sec,
-                                    vinyl_phase,
-                                    atmo_t,
-                                    glass_t,
-                                    is_playing,
+                                    viz_mode,
+                                    &vector_viz.borrow(),
+                                    &viz_frame,
                                 );
                             },
                         )
@@ -2401,7 +2445,7 @@ fn render_audio_studio_stage(
                     ),
                 )
                 // Exact 0.00px concentric 176×176 spinning circular album artwork disc
-                .child(
+                .when(is_pulse_mode, |stage| stage.child(
                     div()
                         .absolute()
                         .inset_0()
@@ -2506,7 +2550,7 @@ fn render_audio_studio_stage(
                                     ),
                                 ),
                         ),
-                )
+                ))
                 .into_any_element()
         } else {
             div().flex_1().into_any_element()
@@ -2566,157 +2610,6 @@ fn render_audio_studio_stage(
                         .child(clean_clamp(&item.channel, 48)),
                 )
         })
-}
-
-fn render_kinetic_lyrics_overlay(
-    shell: &ZefluxAppShell,
-    active_idx: Option<usize>,
-    vocal: f32,
-    palette: &ZefluxPalette,
-    cx: &mut Context<ZefluxAppShell>,
-) -> impl IntoElement {
-    let s = shell.strings();
-    if shell.lyrics.is_empty() {
-        return div()
-            .flex_1()
-            .w_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(
-                div()
-                    .text_size(px(18.0))
-                    .font_weight(FontWeight::LIGHT)
-                    .text_color(palette.text_muted)
-                    .child(s.no_synced_lyrics),
-            )
-            .into_any_element();
-    }
-
-    let center = active_idx.unwrap_or(0);
-    let start = center.saturating_sub(2);
-    let end = (center + 4).min(shell.lyrics.len());
-    let slice: Vec<(usize, f64, String)> = shell.lyrics[start..end]
-        .iter()
-        .enumerate()
-        .map(|(offset, l)| (start + offset, l.time_sec, l.text.clone()))
-        .collect();
-
-    let spring_pos = shell.lyrics_scroll_spring.value;
-    let spring_shift = (spring_pos - center as f32).clamp(-1.5, 1.5);
-    let offset_sec = shell.lyrics_offset_sec;
-
-    div()
-        .flex_1()
-        .min_h_0()
-        .w_full()
-        .relative()
-        .flex()
-        .flex_col()
-        .items_center()
-        .justify_center()
-        .child(
-            div()
-                .w_full()
-                .max_w(px(760.0))
-                .px(px(36.0))
-                .mt(px(-spring_shift * 34.0))
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap(px(16.0))
-                .children(slice.into_iter().map(|(idx, ts, text)| {
-                    // Continuous 120Hz focus interpolation across lines (zero discrete jump!) (#158)
-                    let dist_f = (idx as f32 - spring_pos).abs();
-                    let focus = (1.0 - dist_f).clamp(0.0, 1.0);
-                    let near = (1.0 - (dist_f - 1.0).max(0.0)).clamp(0.0, 1.0);
-                    let font_px = 19.0 + near * 4.0 + focus * (9.0 + vocal * 2.5);
-                    let opacity = (0.22 + near * 0.24 + focus * 0.54).clamp(0.20, 1.0);
-                    div()
-                        .id(SharedString::from(format!("stage-lyric-{idx}")))
-                        .w_full()
-                        .min_w_0()
-                        .text_center()
-                        .text_size(px(font_px))
-                        .line_height(px(font_px * 1.28))
-                        .font_weight(FontWeight::LIGHT)
-                        .text_color(palette.text_primary)
-                        .opacity(opacity)
-                        .cursor_pointer()
-                        .hover(|st| st.opacity(0.92))
-                        .on_click(cx.listener(move |shell, _, _, cx| {
-                            shell.seek_to((ts - shell.lyrics_offset_sec).max(0.0), cx);
-                        }))
-                        .child(clean_clamp(&text, 120))
-                })),
-        )
-        // Subtle Lyrics Sync Offset micro-pill (-0.5s / 0.0s / +0.5s)
-        .child(
-            div()
-                .absolute()
-                .bottom(px(8.0))
-                .right(px(28.0))
-                .h(px(26.0))
-                .px(px(4.0))
-                .rounded_full()
-                .bg(palette.panel)
-                .border_1()
-                .border_color(palette.border_hairline)
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(2.0))
-                .child(
-                    div()
-                        .id("stage-lyric-offset-minus")
-                        .px(px(7.0))
-                        .py(px(2.0))
-                        .rounded_full()
-                        .text_size(px(10.5))
-                        .text_color(palette.text_secondary)
-                        .cursor_pointer()
-                        .hover(|st| st.bg(palette.plate))
-                        .on_click(cx.listener(|shell, _, _, cx| {
-                            shell.adjust_lyrics_offset(-0.5, cx);
-                        }))
-                        .child("−0.5s"),
-                )
-                .child(
-                    div()
-                        .id("stage-lyric-offset-reset")
-                        .px(px(6.0))
-                        .py(px(2.0))
-                        .rounded_full()
-                        .text_size(px(10.5))
-                        .text_color(if offset_sec.abs() > 0.05 {
-                            palette.text_primary
-                        } else {
-                            palette.text_muted
-                        })
-                        .cursor_pointer()
-                        .on_click(cx.listener(|shell, _, _, cx| {
-                            shell.reset_lyrics_offset(cx);
-                        }))
-                        .child(format!("{:+.1}s", offset_sec)),
-                )
-                .child(
-                    div()
-                        .id("stage-lyric-offset-plus")
-                        .px(px(7.0))
-                        .py(px(2.0))
-                        .rounded_full()
-                        .text_size(px(10.5))
-                        .text_color(palette.text_secondary)
-                        .cursor_pointer()
-                        .hover(|st| st.bg(palette.plate))
-                        .on_click(cx.listener(|shell, _, _, cx| {
-                            shell.adjust_lyrics_offset(0.5, cx);
-                        }))
-                        .child("+0.5s"),
-                ),
-        )
-        .into_any_element()
 }
 
 #[cfg(test)]

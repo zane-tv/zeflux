@@ -1,8 +1,9 @@
 use crate::http::{read_bounded_json, read_bounded_text, shared_http_client, MAX_RESPONSE_BYTES};
-use crate::text::sanitize_display_text;
+use crate::text::clean_display_text;
 use crate::ytdlp::CaptionTrack;
 use reqwest::Client;
 use serde::Deserialize;
+use std::borrow::Cow;
 use std::time::Duration;
 use tracing::debug;
 use zeflux_core::LyricLine;
@@ -162,6 +163,7 @@ pub fn split_artist_title(raw_title: &str, raw_channel: &str) -> (String, String
 pub fn parse_lrc(lrc: &str) -> Vec<LyricLine> {
     let mut offset_sec = 0.0_f64;
     let mut lines: Vec<LyricLine> = Vec::new();
+    let mut timestamps = Vec::new();
 
     for raw_line in lrc.lines() {
         let line = raw_line.trim();
@@ -179,7 +181,7 @@ pub fn parse_lrc(lrc: &str) -> Vec<LyricLine> {
             continue;
         }
 
-        let mut timestamps = Vec::new();
+        timestamps.clear();
         let mut cursor = line;
 
         while cursor.starts_with('[') {
@@ -203,16 +205,17 @@ pub fn parse_lrc(lrc: &str) -> Vec<LyricLine> {
             continue;
         }
 
-        let cleaned_text = sanitize_display_text(&strip_inline_word_tags(cursor));
+        let untagged = strip_inline_word_tags(cursor);
+        let cleaned_text = clean_display_text(&untagged);
         if cleaned_text.is_empty() {
             continue;
         }
 
-        for ts in timestamps {
+        for ts in &timestamps {
             let adjusted = (ts - offset_sec).max(0.0);
             lines.push(LyricLine {
                 time_sec: adjusted,
-                text: cleaned_text.clone(),
+                text: cleaned_text.to_string(),
             });
         }
     }
@@ -222,40 +225,25 @@ pub fn parse_lrc(lrc: &str) -> Vec<LyricLine> {
 }
 
 fn parse_lrc_timestamp(tag: &str) -> Option<f64> {
-    let trimmed = tag.trim();
-    let parts: Vec<&str> = trimmed.split(':').collect();
-    match parts.as_slice() {
-        [mm, ss] => {
-            let minutes: f64 = mm.parse().ok()?;
-            let seconds: f64 = ss.parse().ok()?;
-            if minutes.is_finite() && seconds.is_finite() && minutes >= 0.0 && seconds >= 0.0 {
-                Some(minutes * 60.0 + seconds)
-            } else {
-                None
-            }
-        }
-        [hh, mm, ss] => {
-            let hours: f64 = hh.parse().ok()?;
-            let minutes: f64 = mm.parse().ok()?;
-            let seconds: f64 = ss.parse().ok()?;
-            if hours.is_finite()
-                && minutes.is_finite()
-                && seconds.is_finite()
-                && hours >= 0.0
-                && minutes >= 0.0
-                && seconds >= 0.0
-            {
-                Some(hours * 3600.0 + minutes * 60.0 + seconds)
-            } else {
-                None
-            }
-        }
+    let part = |text: &str| {
+        text.parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite() && *v >= 0.0)
+    };
+    let mut parts = tag.trim().split(':');
+    let (first, second) = (parts.next()?, parts.next()?);
+    match (parts.next(), parts.next()) {
+        (None, _) => Some(part(first)? * 60.0 + part(second)?),
+        (Some(ss), None) => Some(part(first)? * 3600.0 + part(second)? * 60.0 + part(ss)?),
         _ => None,
     }
 }
 
 /// Remove inline Enhanced LRC syllable timestamps like `<00:12.45>` while preserving text.
-fn strip_inline_word_tags(text: &str) -> String {
+fn strip_inline_word_tags(text: &str) -> Cow<'_, str> {
+    if !text.contains('<') {
+        return Cow::Borrowed(text);
+    }
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(start) = rest.find('<') {
@@ -272,7 +260,7 @@ fn strip_inline_word_tags(text: &str) -> String {
         rest = after;
     }
     out.push_str(rest);
-    out
+    Cow::Owned(out)
 }
 
 /// LRCLIB synced lyrics client.
@@ -479,30 +467,17 @@ fn pick_best_candidate(
     candidates: &[LrcLibResponse],
     target_duration: Option<f64>,
 ) -> Option<Vec<LyricLine>> {
-    let mut best: Option<(f64, Vec<LyricLine>)> = None;
-
-    for cand in candidates {
-        if cand.instrumental {
-            continue;
-        }
-        if !duration_matches_guard(target_duration, cand.duration) {
-            continue;
-        }
-        let Some(lines) = extract_lines(cand) else {
-            continue;
-        };
-
-        let score = match (target_duration, cand.duration) {
-            (Some(t), Some(d)) if t > 0.0 => (t - d).abs(),
-            _ => 10.0,
-        };
-
-        if best.as_ref().is_none_or(|(best_score, _)| score < *best_score) {
-            best = Some((score, lines));
-        }
-    }
-
-    best.map(|(_, lines)| lines)
+    let mut ranked: Vec<(f64, &LrcLibResponse)> = candidates
+        .iter()
+        .filter(|c| !c.instrumental && duration_matches_guard(target_duration, c.duration))
+        .map(|c| match (target_duration, c.duration) {
+            (Some(t), Some(d)) if t > 0.0 => ((t - d).abs(), c),
+            _ => (10.0, c),
+        })
+        .collect();
+    // Stable: of equally close candidates the first one listed wins.
+    ranked.sort_by(|a, b| a.0.total_cmp(&b.0));
+    ranked.into_iter().find_map(|(_, c)| extract_lines(c))
 }
 
 fn contains_vietnamese_diacritics(text: &str) -> bool {
@@ -565,29 +540,32 @@ pub fn rank_caption_tracks(tracks: &[CaptionTrack], title_hint: &str) -> Vec<Cap
 }
 
 #[derive(Debug, Deserialize)]
-struct Json3CaptionDoc {
-    #[serde(default)]
-    events: Vec<Json3Event>,
+struct Json3CaptionDoc<'a> {
+    #[serde(borrow, default)]
+    events: Vec<Json3Event<'a>>,
 }
 
 #[derive(Debug, Deserialize)]
-struct Json3Event {
+struct Json3Event<'a> {
     #[serde(rename = "tStartMs", default)]
     t_start_ms: Option<u64>,
-    #[serde(default)]
-    segs: Vec<Json3Seg>,
+    #[serde(borrow, default)]
+    segs: Vec<Json3Seg<'a>>,
 }
 
 #[derive(Debug, Deserialize)]
-struct Json3Seg {
-    #[serde(default)]
-    utf8: String,
+struct Json3Seg<'a> {
+    #[serde(borrow, default)]
+    utf8: Cow<'a, str>,
 }
 
 fn is_caption_noise_line(text: &str) -> bool {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return true;
+    }
+    if !trimmed.starts_with(['[', '(', '♪', '♫']) {
+        return false;
     }
     let lower = trimmed.to_lowercase();
     matches!(
@@ -612,18 +590,19 @@ pub fn parse_youtube_json3(raw: &str) -> Vec<LyricLine> {
     };
 
     let mut lines: Vec<LyricLine> = Vec::new();
-    for ev in doc.events {
+    let mut raw_text = String::new();
+    for ev in &doc.events {
         let Some(start_ms) = ev.t_start_ms else {
             continue;
         };
         if ev.segs.is_empty() {
             continue;
         }
-        let mut raw_text = String::new();
+        raw_text.clear();
         for seg in &ev.segs {
             raw_text.push_str(&seg.utf8);
         }
-        let clean = sanitize_display_text(&raw_text);
+        let clean = clean_display_text(&raw_text);
         if is_caption_noise_line(&clean) {
             continue;
         }
@@ -635,7 +614,7 @@ pub fn parse_youtube_json3(raw: &str) -> Vec<LyricLine> {
         }
         lines.push(LyricLine {
             time_sec,
-            text: clean,
+            text: clean.into_owned(),
         });
     }
 
@@ -648,21 +627,21 @@ pub fn parse_youtube_json3(raw: &str) -> Vec<LyricLine> {
 pub fn parse_webvtt(raw: &str) -> Vec<LyricLine> {
     let mut lines: Vec<LyricLine> = Vec::new();
     let mut current_start: Option<f64> = None;
-    let mut cue_buf: Vec<String> = Vec::new();
+    let mut cue_buf = String::new();
 
-    let flush_cue = |start_opt: &mut Option<f64>, buf: &mut Vec<String>, out: &mut Vec<LyricLine>| {
+    let flush_cue = |start_opt: &mut Option<f64>, buf: &mut String, out: &mut Vec<LyricLine>| {
         if let Some(start_sec) = start_opt.take() {
-            let joined = buf.join(" ");
-            let stripped = strip_vtt_markup(&joined);
-            let clean = sanitize_display_text(&stripped);
+            let stripped = strip_vtt_markup(buf);
+            let clean = clean_display_text(&stripped);
             if !is_caption_noise_line(&clean) {
-                let duplicate = out
-                    .last()
-                    .is_some_and(|prev| prev.text == clean || (prev.text.ends_with(&clean) && (start_sec - prev.time_sec).abs() < 3.0));
+                let duplicate = out.last().is_some_and(|prev| {
+                    prev.text == clean
+                        || (prev.text.ends_with(&*clean) && (start_sec - prev.time_sec).abs() < 3.0)
+                });
                 if !duplicate {
                     out.push(LyricLine {
                         time_sec: start_sec,
-                        text: clean,
+                        text: clean.into_owned(),
                     });
                 }
             }
@@ -692,7 +671,10 @@ pub fn parse_webvtt(raw: &str) -> Vec<LyricLine> {
         }
         if current_start.is_some() {
             // Skip pure cue index numbers if encountered before text.
-            cue_buf.push(line.to_string());
+            if !cue_buf.is_empty() {
+                cue_buf.push(' ');
+            }
+            cue_buf.push_str(line);
         }
     }
     flush_cue(&mut current_start, &mut cue_buf, &mut lines);
@@ -701,18 +683,19 @@ pub fn parse_webvtt(raw: &str) -> Vec<LyricLine> {
     lines
 }
 
-fn strip_vtt_markup(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut inside_tag = false;
-    for ch in input.chars() {
-        match ch {
-            '<' => inside_tag = true,
-            '>' if inside_tag => inside_tag = false,
-            _ if !inside_tag => out.push(ch),
-            _ => {}
-        }
+fn strip_vtt_markup(input: &str) -> Cow<'_, str> {
+    if !input.contains('<') {
+        return Cow::Borrowed(input);
     }
-    out
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some((text, tag)) = rest.split_once('<') {
+        out.push_str(text);
+        // An unclosed tag swallows the remaining cue.
+        rest = tag.split_once('>').map_or("", |(_, after)| after);
+    }
+    out.push_str(rest);
+    Cow::Owned(out)
 }
 
 #[cfg(test)]

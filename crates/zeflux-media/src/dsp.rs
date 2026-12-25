@@ -26,6 +26,58 @@ pub const SLEEP_FADE_DURATION_SEC: f64 = 60.0;
 /// Threshold below which decaying IIR states are flushed to zero to prevent FPU denormal stalls.
 const DENORMAL_THRESHOLD_F64: f64 = 1e-24;
 
+/// Frames per stack-buffered DSP block. Delay lines are flushed once per block: the fastest-decaying
+/// EQ pole loses ~49 decades over 128 samples, so a state above `1e-24` stays far from subnormal range.
+pub(crate) const DSP_BLOCK_FRAMES: usize = 128;
+
+/// `a * b + c`, fused only where the target has a hardware FMA (the software fallback is far slower).
+#[inline(always)]
+fn madd(a: f64, b: f64, c: f64) -> f64 {
+    if cfg!(any(target_arch = "aarch64", target_feature = "fma")) {
+        a.mul_add(b, c)
+    } else {
+        a * b + c
+    }
+}
+
+/// [`madd`] in single precision.
+#[inline(always)]
+pub(crate) fn madd_f32(a: f32, b: f32, c: f32) -> f32 {
+    if cfg!(any(target_arch = "aarch64", target_feature = "fma")) {
+        a.mul_add(b, c)
+    } else {
+        a * b + c
+    }
+}
+
+/// One step of `y += alpha * (scale * x - y)`, arranged so only a single multiply-add sits in the
+/// feedback path; that latency is what bounds the serial envelope loops.
+#[inline(always)]
+fn one_pole(y: f64, x: f64, alpha: f64, scale: f64) -> f64 {
+    madd(1.0 - alpha, y, (alpha * scale) * x)
+}
+
+/// `2^v` for `0 <= v <= 60` within `2e-7` relative, branch-free so block loops vectorize.
+///
+/// Adding `ROUND` leaves `round(v)` in the low mantissa bits, which become the result's exponent; a
+/// minimax polynomial covers the remaining `[-0.5, 0.5]` fraction.
+#[inline(always)]
+fn exp2_bounded(v: f32) -> f32 {
+    const ROUND: f32 = 12_582_912.0; // 1.5 * 2^23
+    let shifted = v + ROUND;
+    let f = v - (shifted - ROUND);
+    let p = madd_f32(f, 1.326_476_7e-3, 9.671_511e-3);
+    let p = madd_f32(f, p, 5.550_733_6e-2);
+    let p = madd_f32(f, p, 2.402_224_2e-1);
+    #[allow(
+        clippy::approx_constant,
+        reason = "fitted with the others; ln 2 itself would exceed the stated error"
+    )]
+    let p = madd_f32(f, p, 6.931_47e-1);
+    let p = madd_f32(f, p, 1.0);
+    f32::from_bits(p.to_bits().wrapping_add(shifted.to_bits() << 23))
+}
+
 #[inline]
 fn sanitize_f64(x: f64) -> f64 {
     if !x.is_finite() || x.abs() < DENORMAL_THRESHOLD_F64 {
@@ -275,12 +327,9 @@ pub struct StereoBiquad {
     b2: f64,
     a1: f64,
     a2: f64,
-    // Left state
-    z1_l: f64,
-    z2_l: f64,
-    // Right state
-    z1_r: f64,
-    z2_r: f64,
+    /// Delay lines as `[left, right]`.
+    z1: [f64; 2],
+    z2: [f64; 2],
     bypass: bool,
 }
 
@@ -298,10 +347,8 @@ impl StereoBiquad {
             b2: 0.0,
             a1: 0.0,
             a2: 0.0,
-            z1_l: 0.0,
-            z2_l: 0.0,
-            z1_r: 0.0,
-            z2_r: 0.0,
+            z1: [0.0; 2],
+            z2: [0.0; 2],
             bypass: true,
         }
     }
@@ -342,31 +389,19 @@ impl StereoBiquad {
     }
 
     pub fn reset_state(&mut self) {
-        self.z1_l = 0.0;
-        self.z2_l = 0.0;
-        self.z1_r = 0.0;
-        self.z2_r = 0.0;
+        self.z1 = [0.0; 2];
+        self.z2 = [0.0; 2];
     }
 
     /// Process one stereo frame in-place using Direct Form II Transposed.
     /// Sanitizes `NaN`/`Inf` inputs and flushes subnormal delay lines to zero.
     #[inline]
     pub fn process_stereo(&mut self, left: f64, right: f64) -> (f64, f64) {
-        let l = sanitize_f64(left);
-        let r = sanitize_f64(right);
-        if self.bypass {
-            return (l, r);
+        let mut frame = [[sanitize_f64(left), sanitize_f64(right)]];
+        if !self.bypass {
+            run_cascade(std::array::from_mut(self), &mut frame);
         }
-
-        let y_l = sanitize_f64(self.b0 * l + self.z1_l);
-        self.z1_l = sanitize_f64(self.b1 * l - self.a1 * y_l + self.z2_l);
-        self.z2_l = sanitize_f64(self.b2 * l - self.a2 * y_l);
-
-        let y_r = sanitize_f64(self.b0 * r + self.z1_r);
-        self.z1_r = sanitize_f64(self.b1 * r - self.a1 * y_r + self.z2_r);
-        self.z2_r = sanitize_f64(self.b2 * r - self.a2 * y_r);
-
-        (y_l, y_r)
+        (frame[0][0], frame[0][1])
     }
 
     /// Exact analytical magnitude response in dB at `freq_hz`.
@@ -388,6 +423,74 @@ impl StereoBiquad {
         let num_mag2 = num_re * num_re + num_im * num_im;
         let den_mag2 = (den_re * den_re + den_im * den_im).max(1e-18);
         10.0 * (num_mag2 / den_mag2).max(1e-18).log10()
+    }
+}
+
+/// Run finite `frames` through `K` cascaded peaking sections and flush their delay lines.
+///
+/// Peaking sections satisfy `b1 == a1` and `b0 + b2 == 1 + a2`, so both Direct Form II Transposed
+/// delay updates depend on the frame only through `x - y`.
+fn run_cascade<const K: usize>(sections: &mut [StereoBiquad; K], frames: &mut [[f64; 2]]) {
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: NEON, the callee's only requirement, is part of the aarch64 baseline.
+    unsafe {
+        filter_cascade_neon(sections, frames);
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    filter_cascade(sections, frames);
+
+    for section in sections {
+        section.z1 = section.z1.map(sanitize_f64);
+        section.z2 = section.z2.map(sanitize_f64);
+    }
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+fn filter_cascade<const K: usize>(sections: &mut [StereoBiquad; K], frames: &mut [[f64; 2]]) {
+    let coeffs = sections.map(|s| (s.b0, s.b1, 1.0 + s.a2));
+    let mut state = sections.map(|s| (s.z1, s.z2));
+    for frame in frames {
+        for ((z1, z2), &(b0, b1, k2)) in state.iter_mut().zip(&coeffs) {
+            for c in 0..2 {
+                let y = madd(b0, frame[c], z1[c]);
+                let d = frame[c] - y;
+                let next = madd(b1, d, z2[c]);
+                z2[c] = madd(k2, d, z1[c]);
+                z1[c] = next;
+                frame[c] = y;
+            }
+        }
+    }
+    for (section, (z1, z2)) in sections.iter_mut().zip(state) {
+        (section.z1, section.z2) = (z1, z2);
+    }
+}
+
+/// Holds each stereo frame in one NEON register. The autovectorizer gives up on this recurrence at
+/// ten sections, which costs 2.5x.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+fn filter_cascade_neon<const K: usize>(sections: &mut [StereoBiquad; K], frames: &mut [[f64; 2]]) {
+    use core::arch::aarch64::*;
+    let load = |[l, r]: [f64; 2]| vsetq_lane_f64::<1>(r, vdupq_n_f64(l));
+    let store = |v| [vgetq_lane_f64::<0>(v), vgetq_lane_f64::<1>(v)];
+
+    let coeffs = sections.map(|s| (s.b0, s.b1, 1.0 + s.a2));
+    let mut state = sections.map(|s| (load(s.z1), load(s.z2)));
+    for frame in frames {
+        let mut x = load(*frame);
+        for ((z1, z2), &(b0, b1, k2)) in state.iter_mut().zip(&coeffs) {
+            let y = vfmaq_n_f64(*z1, x, b0);
+            let d = vsubq_f64(x, y);
+            let next = vfmaq_n_f64(*z2, d, b1);
+            *z2 = vfmaq_n_f64(*z1, d, k2);
+            *z1 = next;
+            x = y;
+        }
+        *frame = store(x);
+    }
+    for (section, (z1, z2)) in sections.iter_mut().zip(state) {
+        (section.z1, section.z2) = (store(z1), store(z2));
     }
 }
 
@@ -431,11 +534,46 @@ impl TenBandEq {
     }
 
     #[inline]
-    pub fn process_stereo(&mut self, mut left: f64, mut right: f64) -> (f64, f64) {
-        for band in &mut self.bands {
-            (left, right) = band.process_stereo(left, right);
+    pub fn process_stereo(&mut self, left: f64, right: f64) -> (f64, f64) {
+        let mut frame = [[sanitize_f64(left), sanitize_f64(right)]];
+        self.process_block(&mut frame);
+        (frame[0][0], frame[0][1])
+    }
+
+    /// Filter finite `frames` through every active band in one pass, so the core overlaps the
+    /// per-band recurrences. Flat bands cost nothing and keep their delay lines.
+    fn process_block(&mut self, frames: &mut [[f64; 2]]) {
+        type Cascade = fn(&mut [StereoBiquad], &mut [[f64; 2]]);
+        fn run<const K: usize>(active: &mut [StereoBiquad], frames: &mut [[f64; 2]]) {
+            if let Some(sections) = active.first_chunk_mut::<K>() {
+                run_cascade(sections, frames);
+            }
         }
-        (left, right)
+        const BY_ACTIVE_COUNT: [Cascade; 11] = [
+            |_, _| {},
+            run::<1>,
+            run::<2>,
+            run::<3>,
+            run::<4>,
+            run::<5>,
+            run::<6>,
+            run::<7>,
+            run::<8>,
+            run::<9>,
+            run::<10>,
+        ];
+
+        let mut active = [StereoBiquad::identity(); 10];
+        let mut count = 0;
+        for band in self.bands.iter().filter(|band| !band.bypass) {
+            active[count] = *band;
+            count += 1;
+        }
+        BY_ACTIVE_COUNT[count](&mut active, frames);
+        let filtered = self.bands.iter_mut().filter(|band| !band.bypass);
+        for (band, state) in filtered.zip(active) {
+            *band = state;
+        }
     }
 
     /// Combined analytical frequency response (in dB) of all 10 cascaded bands.
@@ -458,11 +596,23 @@ pub struct LufsLimiter {
     gain_slew_alpha: f64,
     lim_attack: f64,
     lim_release: f64,
+    /// Loudness target and its cached linear RMS equivalent.
+    target_db: f64,
+    target_rms: f64,
 }
 
 impl LufsLimiter {
     /// `-0.5 dBFS` true anti-clipping ceiling (`10^(-0.5 / 20)`).
     pub const CEILING_LINEAR: f64 = 0.944_060_876;
+
+    const KNEE_START: f64 = Self::CEILING_LINEAR * 0.84;
+    const KNEE_SPAN: f64 = Self::CEILING_LINEAR - Self::KNEE_START;
+
+    /// Mean square of the `-52 dBFS` gate (`10^(-52 / 10)`).
+    const GATE_MEAN_SQUARE: f64 = 6.309_573_444_801_93e-6;
+    /// Linear `-9 dB` / `+9 dB` bounds of the loudness gain.
+    const MIN_LOUDNESS_GAIN: f64 = 0.354_813_389_233_575_5;
+    const MAX_LOUDNESS_GAIN: f64 = 2.818_382_931_264_454;
 
     pub fn new(sample_rate: f64) -> Self {
         let sr = sample_rate.max(8000.0);
@@ -475,6 +625,8 @@ impl LufsLimiter {
             gain_slew_alpha: 1.0 - (-1.0 / (1.200 * sr)).exp(),
             lim_attack: 1.0 - (-1.0 / (0.0003 * sr)).exp(), // 0.3ms fast attack
             lim_release: 1.0 - (-1.0 / (0.060 * sr)).exp(), // 60ms smooth release
+            target_db: -14.0,
+            target_rms: 10.0_f64.powf(-14.0 / 20.0),
         }
     }
 
@@ -494,77 +646,104 @@ impl LufsLimiter {
         lufs_enabled: bool,
         target_lufs: f64,
     ) -> (f64, f64) {
-        let mut left = sanitize_f64(left);
-        let mut right = sanitize_f64(right);
-        let energy = 0.5 * (left * left + right * right);
-        self.rms_sq_env = sanitize_f64(self.rms_sq_env + self.rms_alpha * (energy - self.rms_sq_env));
+        let mut frame = [[sanitize_f64(left), sanitize_f64(right)]];
+        let mut out = [[0.0f32; 2]];
+        self.process_block(&mut frame, &mut out, lufs_enabled, target_lufs);
+        (out[0][0] as f64, out[0][1] as f64)
+    }
 
-        if lufs_enabled {
-            let rms = self.rms_sq_env.max(1e-10).sqrt();
-            let current_db = 20.0 * rms.log10();
-            let target = if target_lufs.is_finite() {
-                target_lufs.clamp(-24.0, -6.0)
-            } else {
-                -14.0
-            };
+    /// [`Self::process_stereo`] over at most [`DSP_BLOCK_FRAMES`] finite `frames`, which are consumed
+    /// as scratch space while the limited signal lands in `out`.
+    // `clamp` compiles to two compare/select pairs where `max().min()` is two instructions
+    #[allow(clippy::manual_clamp)]
+    fn process_block(
+        &mut self,
+        frames: &mut [[f64; 2]],
+        out: &mut [[f32; 2]],
+        lufs_enabled: bool,
+        target_lufs: f64,
+    ) {
+        let target_db = if target_lufs.is_finite() {
+            target_lufs.clamp(-24.0, -6.0)
+        } else {
+            -14.0
+        };
+        if target_db != self.target_db {
+            self.target_db = target_db;
+            self.target_rms = 10.0_f64.powf(target_db / 20.0);
+        }
+
+        let mut mean_square = self.rms_sq_env;
+        let mut gain = self.lufs_gain;
+        let mut peak_env = self.peak_env;
+        let mut loudest = peak_env;
+        let mut envelope = [0.0f64; DSP_BLOCK_FRAMES];
+        for (frame, env) in frames.iter_mut().zip(&mut envelope) {
+            let [l, r] = *frame;
+            mean_square = one_pole(mean_square, madd(l, l, r * r), self.rms_alpha, 0.5);
+
             // Only normalize audible signals above -52 dBFS to avoid boosting silence/noise floor
-            let desired_gain = if current_db > -52.0 {
-                let delta_db = (target - current_db).clamp(-9.0, 9.0);
-                10.0_f64.powf(delta_db / 20.0)
+            let desired_gain = if lufs_enabled && mean_square > Self::GATE_MEAN_SQUARE {
+                (self.target_rms / mean_square.sqrt())
+                    .max(Self::MIN_LOUDNESS_GAIN)
+                    .min(Self::MAX_LOUDNESS_GAIN)
             } else {
                 1.0
             };
-            self.lufs_gain += self.gain_slew_alpha * (desired_gain - self.lufs_gain);
-            if !self.lufs_gain.is_finite() {
-                self.lufs_gain = 1.0;
+            gain = one_pole(gain, desired_gain, self.gain_slew_alpha, 1.0);
+            let [l, r] = [l * gain, r * gain];
+            *frame = [l, r];
+
+            // Attack exceeds release, so the larger of the two updates is always the applicable one
+            let peak = l.abs().max(r.abs());
+            let attacked = one_pole(peak_env, peak, self.lim_attack, 1.0);
+            let released = one_pole(peak_env, peak, self.lim_release, 1.0);
+            peak_env = attacked.max(released);
+            *env = peak_env;
+            loudest = loudest.max(peak);
+        }
+        self.rms_sq_env = sanitize_f64(mean_square);
+        self.lufs_gain = gain;
+        self.peak_env = sanitize_f64(peak_env);
+
+        if loudest <= Self::KNEE_START {
+            for (out, x) in out.as_flattened_mut().iter_mut().zip(frames.as_flattened()) {
+                *out = *x as f32;
             }
-            left *= self.lufs_gain;
-            right *= self.lufs_gain;
-        } else {
-            self.lufs_gain += self.gain_slew_alpha * (1.0 - self.lufs_gain);
-            if !self.lufs_gain.is_finite() {
-                self.lufs_gain = 1.0;
-            }
-            left *= self.lufs_gain;
-            right *= self.lufs_gain;
+            return;
         }
 
         // Fast-attack, smooth-release soft-knee limiter at -0.5 dBFS ceiling
-        let peak = left.abs().max(right.abs());
-        let env_coeff = if peak > self.peak_env {
-            self.lim_attack
-        } else {
-            self.lim_release
-        };
-        self.peak_env = sanitize_f64(self.peak_env + env_coeff * (peak - self.peak_env));
-
-        let ceiling = Self::CEILING_LINEAR;
-        let knee_start = ceiling * 0.84;
-        if self.peak_env > knee_start {
-            let over = self.peak_env - knee_start;
-            let knee_span = ceiling - knee_start;
-            let limited_peak = knee_start + knee_span * (over / knee_span).tanh();
-            let lim_gain = (limited_peak / self.peak_env).min(1.0);
-            left *= lim_gain;
-            right *= lim_gain;
+        for ((out, frame), env) in out.iter_mut().zip(&*frames).zip(envelope) {
+            let limit = if env > Self::KNEE_START {
+                Self::soft_knee(env as f32) as f64 / env
+            } else {
+                1.0
+            };
+            *out = [(frame[0] * limit) as f32, (frame[1] * limit) as f32];
         }
 
         // Instantaneous soft-saturation transient guard: guarantees <= ceiling
         // with zero hard digital clipping even on sudden +24 dB impulses.
-        let guard = |x: f64| -> f64 {
-            let sx = sanitize_f64(x);
-            let ax = sx.abs();
-            if ax <= knee_start {
-                sx
+        for x in out.as_flattened_mut() {
+            let level = x.abs();
+            *x = if level > Self::KNEE_START as f32 {
+                Self::soft_knee(level).copysign(*x)
             } else {
-                let sign = sx.signum();
-                let knee_span = ceiling - knee_start;
-                let excess = (ax - knee_start) / knee_span;
-                (sign * (knee_start + knee_span * excess.tanh())).clamp(-1.0, 1.0)
-            }
-        };
+                *x
+            };
+        }
+    }
 
-        (guard(left), guard(right))
+    /// Bend a level above the knee into `[KNEE_START, CEILING_LINEAR]`.
+    ///
+    /// Equals `KNEE_START + KNEE_SPAN * tanh((level - KNEE_START) / KNEE_SPAN)`, written so the
+    /// subtracted term is never negative and no level can round past the ceiling.
+    #[inline(always)]
+    fn soft_knee(level: f32) -> f32 {
+        const STEEPNESS: f32 = (2.0 * std::f64::consts::LOG2_E / LufsLimiter::KNEE_SPAN) as f32;
+        let bend = exp2_bounded(((level - Self::KNEE_START as f32) * STEEPNESS).min(60.0));
+        Self::CEILING_LINEAR as f32 - 2.0 * Self::KNEE_SPAN as f32 / (bend + 1.0)
     }
 
     pub fn sample_rate(&self) -> f64 {
@@ -573,7 +752,7 @@ impl LufsLimiter {
 }
 
 /// Real-Time DSP Processor owned exclusively by the audio output thread.
-/// Performs ZERO heap allocations and ZERO lock acquisitions during `process_track_frame`.
+/// Performs ZERO heap allocations and ZERO lock acquisitions while processing.
 pub struct RtDspGraph {
     eq: TenBandEq,
     limiter: LufsLimiter,
@@ -586,8 +765,9 @@ pub struct RtDspGraph {
     eq_wet_mix: f64,
     /// Smoothed master output volume.
     smoothed_volume: f64,
-    /// 15ms 1-pole smoothing factor for volume, preamp, and bypass crossfades.
-    ramp_alpha: f64,
+    /// 15ms 1-pole ramp shared by volume, preamp, and bypass crossfades: the fraction of the
+    /// distance to the target still remaining after `n + 1` frames.
+    ramp_remaining: [f64; DSP_BLOCK_FRAMES],
     /// Low-pass state for keeping sub-bass < 120 Hz mono during M/S spatial widening.
     side_lp_state: f64,
     side_lp_alpha: f64,
@@ -601,6 +781,7 @@ pub struct RtDspGraph {
 impl RtDspGraph {
     pub fn new(sample_rate: f64) -> Self {
         let sr = sample_rate.max(8000.0);
+        let ramp_decay = (-1.0 / (0.015 * sr)).exp(); // 15ms click-free ramp
         Self {
             eq: TenBandEq::new(sr),
             limiter: LufsLimiter::new(sr),
@@ -609,7 +790,7 @@ impl RtDspGraph {
             target_preamp: 1.0,
             eq_wet_mix: 1.0,
             smoothed_volume: 0.85,
-            ramp_alpha: 1.0 - (-1.0 / (0.015 * sr)).exp(), // 15ms click-free ramp
+            ramp_remaining: std::array::from_fn(|n| ramp_decay.powi(n as i32 + 1)),
             side_lp_state: 0.0,
             side_lp_alpha: 1.0 - (-2.0 * PI * 120.0 / sr).exp(),
             cached_bypass: false,
@@ -652,53 +833,103 @@ impl RtDspGraph {
         right: f32,
         _state: &AtomicDspState,
     ) -> (f32, f32) {
-        let dry_l = sanitize_f64(left as f64);
-        let dry_r = sanitize_f64(right as f64);
+        let mut frame = [[left, right]];
+        self.process_track_block(&mut frame);
+        (frame[0][0], frame[0][1])
+    }
 
-        // Smooth pre-amp gain per sample (zero zipper noise)
-        self.smoothed_preamp += self.ramp_alpha * (self.target_preamp - self.smoothed_preamp);
-
-        // Smooth bypass crossfade per sample (1.0 = wet active, 0.0 = bypassed)
-        let target_wet = if self.cached_bypass { 0.0 } else { 1.0 };
-        self.eq_wet_mix += self.ramp_alpha * (target_wet - self.eq_wet_mix);
-
-        // Always keep biquad state warm even when bypassing so un-bypassing has zero transient thump
-        let pre_l = dry_l * self.smoothed_preamp;
-        let pre_r = dry_r * self.smoothed_preamp;
-        let (wet_l, wet_r) = self.eq.process_stereo(pre_l, pre_r);
-
-        let mix = self.eq_wet_mix;
-        let mut l = dry_l + (wet_l - dry_l) * mix;
-        let mut r = dry_r + (wet_r - dry_r) * mix;
-
-        // Stereo M/S spatial width with bass-mono coherence below 120 Hz
-        let width = self.cached_spatial_width;
-        if (width - 1.0).abs() > 0.005 {
-            let mid = 0.5 * (l + r);
-            let side = 0.5 * (l - r);
-            self.side_lp_state =
-                sanitize_f64(self.side_lp_state + self.side_lp_alpha * (side - self.side_lp_state));
-            let side_hi = side - self.side_lp_state;
-            let side_out = self.side_lp_state + side_hi * width;
-            l = mid + side_out;
-            r = mid - side_out;
+    /// [`Self::process_track_frame`] over a block of `[left, right]` frames in place. The result does
+    /// not depend on how a stream is split into blocks.
+    pub(crate) fn process_track_block(&mut self, frames: &mut [[f32; 2]]) {
+        #[inline(always)]
+        fn finite(x: f32) -> f64 {
+            if x.is_finite() {
+                x as f64
+            } else {
+                0.0
+            }
         }
 
-        let (out_l, out_r) = self.limiter.process_stereo(
-            l,
-            r,
-            self.cached_lufs_normalize,
-            self.cached_target_lufs,
-        );
-        ((out_l as f32).clamp(-1.0, 1.0), (out_r as f32).clamp(-1.0, 1.0))
+        for dry in frames.chunks_mut(DSP_BLOCK_FRAMES) {
+            let mut block = [[0.0f64; 2]; DSP_BLOCK_FRAMES];
+            let wet = &mut block[..dry.len()];
+
+            // Smooth pre-amp gain per sample (zero zipper noise)
+            let target = self.target_preamp;
+            let offset = self.smoothed_preamp - target;
+            for ((wet, dry), remaining) in wet.iter_mut().zip(&*dry).zip(&self.ramp_remaining) {
+                let preamp = madd(offset, *remaining, target);
+                *wet = dry.map(|x| finite(x) * preamp);
+            }
+            self.smoothed_preamp = ramp_end(offset, target, &self.ramp_remaining[..dry.len()]);
+
+            // Always keep biquad state warm even when bypassing so un-bypassing has zero transient thump
+            self.eq.process_block(wet);
+
+            // Smooth bypass crossfade per sample (1.0 = wet active, 0.0 = bypassed)
+            let target = if self.cached_bypass { 0.0 } else { 1.0 };
+            let offset = self.eq_wet_mix - target;
+            if self.cached_bypass || offset != 0.0 {
+                for ((wet, dry), remaining) in wet.iter_mut().zip(&*dry).zip(&self.ramp_remaining) {
+                    let mix = madd(offset, *remaining, target);
+                    for (wet, dry) in wet.iter_mut().zip(dry) {
+                        let dry = finite(*dry);
+                        *wet = madd(*wet - dry, mix, dry);
+                    }
+                }
+                self.eq_wet_mix = ramp_end(offset, target, &self.ramp_remaining[..dry.len()]);
+            }
+
+            // Stereo M/S spatial width with bass-mono coherence below 120 Hz
+            let width = self.cached_spatial_width;
+            if (width - 1.0).abs() > 0.005 {
+                let mut side_lp = self.side_lp_state;
+                for frame in wet.iter_mut() {
+                    let [l, r] = *frame;
+                    let mid = 0.5 * (l + r);
+                    let side = 0.5 * (l - r);
+                    side_lp = one_pole(side_lp, side, self.side_lp_alpha, 1.0);
+                    let side_out = madd(side - side_lp, width, side_lp);
+                    *frame = [mid + side_out, mid - side_out];
+                }
+                self.side_lp_state = sanitize_f64(side_lp);
+            }
+
+            self.limiter.process_block(
+                wet,
+                dry,
+                self.cached_lufs_normalize,
+                self.cached_target_lufs,
+            );
+        }
     }
 
     /// Smoothly ramp master volume one sample forward to prevent zipper noise.
     #[inline]
     pub fn next_smoothed_volume(&mut self, target_volume: f32) -> f32 {
-        self.smoothed_volume += self.ramp_alpha * (target_volume as f64 - self.smoothed_volume);
-        self.smoothed_volume as f32
+        let mut volume = [0.0];
+        self.fill_smoothed_volume(target_volume, &mut volume);
+        volume[0]
     }
+
+    /// [`Self::next_smoothed_volume`] for at most [`DSP_BLOCK_FRAMES`] consecutive frames.
+    pub(crate) fn fill_smoothed_volume(&mut self, target_volume: f32, volumes: &mut [f32]) {
+        let target = target_volume as f64;
+        let offset = self.smoothed_volume - target;
+        let remaining = &self.ramp_remaining[..volumes.len()];
+        for (volume, remaining) in volumes.iter_mut().zip(remaining) {
+            *volume = madd(offset, *remaining, target) as f32;
+        }
+        self.smoothed_volume = ramp_end(offset, target, remaining);
+    }
+}
+
+/// Value of a one-pole ramp after the frames covered by `remaining`, landing exactly on a zero target.
+#[inline]
+fn ramp_end(offset: f64, target: f64, remaining: &[f64]) -> f64 {
+    remaining.last().map_or(target + offset, |last| {
+        sanitize_f64(madd(offset, *last, target))
+    })
 }
 
 #[cfg(test)]
@@ -866,6 +1097,49 @@ mod tests {
         assert_eq!(g_end, 0.0);
         assert!(state.take_sleep_expired());
         assert!(!state.take_sleep_expired());
+    }
+
+    #[test]
+    fn track_blocks_match_single_frames_for_any_block_size_across_parameter_changes() {
+        let state = AtomicDspState::new();
+        let mut settings = DspSettings::default();
+        settings.apply_preset(EqPreset::Cinema);
+        settings.preamp_db = 9.0;
+        settings.spatial_width = 1.4;
+        settings.lufs_normalize = false;
+
+        let input: Vec<[f32; 2]> = (0..6_000)
+            .map(|n| {
+                let t = 2.0 * PI * n as f64 / 48_000.0;
+                [(90.0 * t).sin() as f32, (1_300.0 * t).sin() as f32 * 0.7]
+            })
+            .collect();
+        // Every segment starts new ramps: bypass and pre-amp change while the previous ones still move
+        let render = |block_frames: usize| {
+            let mut graph = RtDspGraph::new(48_000.0);
+            let mut settings = settings.clone();
+            let mut output = input.clone();
+            for (segment, frames) in output.chunks_mut(1_000).enumerate() {
+                settings.bypass = segment % 2 == 1;
+                settings.preamp_db = 9.0 - 3.0 * segment as f32;
+                state.apply_dsp_settings(&settings);
+                graph.sync_from_atomics(&state);
+                for block in frames.chunks_mut(block_frames) {
+                    graph.process_track_block(block);
+                }
+            }
+            output
+        };
+
+        let single = render(1);
+        for block_frames in [7, DSP_BLOCK_FRAMES, DSP_BLOCK_FRAMES + 1, 1_000] {
+            for (n, (a, b)) in single.iter().zip(render(block_frames)).enumerate() {
+                assert!(
+                    (a[0] - b[0]).abs() < 1e-6 && (a[1] - b[1]).abs() < 1e-6,
+                    "block size {block_frames} diverged at frame {n}: {a:?} vs {b:?}"
+                );
+            }
+        }
     }
 
     #[test]

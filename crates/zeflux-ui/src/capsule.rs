@@ -1,11 +1,13 @@
+use crate::chrome_pane::recorded;
 use crate::icons::{render_icon, IconKind};
 use crate::loading::render_capsule_play_ring;
 use crate::marquee::{render_marquee, MarqueeConfig};
 use crate::state::{ActiveRoute, ContextMenuOrigin, ZefluxAppShell};
 use crate::tooltip::zeflux_tooltip;
 use gpui::{
-    canvas, div, img, point, prelude::*, px, quad, rgb, rgba, size, BorderStyle, BoxShadow, Bounds,
-    Context, Corners, Edges, FontWeight, Hsla, MouseButton, MouseMoveEvent, ObjectFit, Pixels,
+    canvas, div, img, point, prelude::*, px, quad, rgb, rgba, size, AnyElement, BorderStyle,
+    BoxShadow, Bounds, Context, Corners, Edges, FontWeight, Hsla, MouseButton, MouseMoveEvent,
+    ObjectFit, Pixels, StyleRefinement,
 };
 use std::cell::Cell;
 use std::rc::Rc;
@@ -41,11 +43,7 @@ pub fn render_capsule(
     };
 
     let peaks = shell.effective_peaks();
-    let chapters = shell
-        .current_item
-        .as_ref()
-        .map(|i| i.chapters.clone())
-        .unwrap_or_default();
+    let chapters = shell.current_chapters();
     let sponsors = Arc::clone(&shell.sponsors);
     let metrics = shell.metrics;
     let pal_copy = *palette;
@@ -105,18 +103,7 @@ pub fn render_capsule(
     let scrub_bounds_down = Rc::clone(&scrub_bounds);
     let scrub_bounds_move = Rc::clone(&scrub_bounds);
 
-    let vol_bounds: Rc<Cell<Bounds<Pixels>>> = Rc::new(Cell::new(Bounds::default()));
-    let vol_bounds_paint = Rc::clone(&vol_bounds);
-    let vol_bounds_down = Rc::clone(&vol_bounds);
-    let vol_bounds_move = Rc::clone(&vol_bounds);
-
-    let volume_pct = shell.snapshot.volume.clamp(0.0, 1.0);
     let is_playing = shell.snapshot.is_playing;
-    let is_video = shell.playback_mode == PlaybackMode::CinemaVideo;
-    let has_video = shell.snapshot.has_video;
-    let pip_open = shell.pip_window.is_some();
-    let inspector_open = shell.inspector_open;
-    let volume_hovered = shell.volume_hovered || shell.volume_dragging;
 
     let orb_colors = [palette.spark_violet, palette.spark_rose, palette.spark_ember];
     let orb_energy = (metrics.rms * 0.8 + metrics.beat_pulse * 0.4).clamp(0.0, 1.0);
@@ -158,24 +145,6 @@ pub fn render_capsule(
     // Optical-glass floating island fill (balanced translucent smoked glass in DarkGlass, crisp alabaster/obsidian otherwise)
     let island_bg = palette.capsule_glass_surface(atmo_t, glass_t);
 
-    let vol_icon = if volume_pct <= 0.01 {
-        IconKind::VolumeMuted
-    } else if volume_pct < 0.55 {
-        IconKind::VolumeLow
-    } else {
-        IconKind::VolumeHigh
-    };
-    let morph_tooltip = if is_video {
-        s.tt_switch_to_audio
-    } else {
-        s.tt_switch_to_video
-    };
-    let viz_tooltip = format!("{}: {}", s.tt_visualizer, shell.visualizer_mode.label());
-    let mute_tooltip = if volume_pct <= 0.01 {
-        s.tt_unmute
-    } else {
-        s.tt_mute
-    };
     let play_tooltip = if is_playing { s.tt_pause } else { s.tt_play };
 
     div()
@@ -473,96 +442,19 @@ pub fn render_capsule(
                                 )
                                 // Crisp Hardware Vector Transport Cluster (Shuffle · Prev · Play-Pause · Next · Repeat)
                                 .child({
-                                    let shuffle_on = shell.shuffle_enabled;
-                                    let repeat_mode = shell.repeat_mode;
-                                    let shuffle_tip = if shuffle_on {
-                                        s.tt_shuffle_on
-                                    } else {
-                                        s.tt_shuffle_off
-                                    };
-                                    let repeat_tip = match repeat_mode {
-                                        RepeatMode::Off => s.tt_repeat_off,
-                                        RepeatMode::All => s.tt_repeat_all,
-                                        RepeatMode::One => s.tt_repeat_one,
-                                    };
                                     div()
                                         .flex_none()
                                         .flex()
                                         .flex_row()
                                         .items_center()
                                         .gap(px(2.0))
-                                        .child(
-                                            div()
-                                                .id("capsule-shuffle")
-                                                .w(px(26.0))
-                                                .h(px(26.0))
-                                                .relative()
-                                                .rounded_full()
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .cursor_pointer()
-                                                .hover(|st| st.bg(palette.plate))
-                                                .tooltip(move |_, cx| {
-                                                    zeflux_tooltip(
-                                                        shuffle_tip,
-                                                        Some("S"),
-                                                        pal_copy,
-                                                        cx,
-                                                    )
-                                                })
-                                                .on_click(cx.listener(|shell, _, _, cx| {
-                                                    shell.toggle_shuffle(cx);
-                                                }))
-                                                .child(render_icon(
-                                                    IconKind::Shuffle,
-                                                    px(12.5),
-                                                    if shuffle_on {
-                                                        palette.spark_violet
-                                                    } else {
-                                                        palette.text_tertiary
-                                                    },
-                                                ))
-                                                .when(shuffle_on, |b| {
-                                                    b.child(
-                                                        div()
-                                                            .absolute()
-                                                            .bottom(px(1.5))
-                                                            .w(px(3.5))
-                                                            .h(px(3.5))
-                                                            .rounded_full()
-                                                            .bg(palette.spark_violet),
-                                                    )
-                                                }),
-                                        )
-                                        .child(
-                                            div()
-                                                .id("capsule-prev")
-                                                .w(px(26.0))
-                                                .h(px(26.0))
-                                                .rounded_full()
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .cursor_pointer()
-                                                .hover(|st| st.bg(palette.plate))
-                                                .tooltip(move |_, cx| {
-                                                    zeflux_tooltip(
-                                                        s.tt_previous,
-                                                        None,
-                                                        pal_copy,
-                                                        cx,
-                                                    )
-                                                })
-                                                .on_click(cx.listener(|shell, _, _, cx| {
-                                                    shell.play_prev(cx);
-                                                }))
-                                                .child(render_icon(
-                                                    IconKind::Prev,
-                                                    px(13.0),
-                                                    palette.text_secondary,
-                                                )),
-                                        )
+                                        .child(recorded(
+                                            &shell.chrome.capsule_back,
+                                            StyleRefinement::default()
+                                                .w(px(TRANSPORT_PAIR_W))
+                                                .h(px(TRANSPORT_BTN))
+                                                .flex_none(),
+                                        ))
                                         .child({
                                             let play_loading = shell.current_item.is_some()
                                                 && (shell.is_resolving_stream
@@ -638,92 +530,13 @@ pub fn render_capsule(
                                                         )),
                                                 )
                                         })
-                                        .child(
-                                            div()
-                                                .id("capsule-next")
-                                                .w(px(26.0))
-                                                .h(px(26.0))
-                                                .rounded_full()
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .cursor_pointer()
-                                                .hover(|st| st.bg(palette.plate))
-                                                .tooltip(move |_, cx| {
-                                                    zeflux_tooltip(s.tt_next, None, pal_copy, cx)
-                                                })
-                                                .on_click(cx.listener(|shell, _, _, cx| {
-                                                    shell.play_next(cx);
-                                                }))
-                                                .child(render_icon(
-                                                    IconKind::Next,
-                                                    px(13.0),
-                                                    palette.text_secondary,
-                                                )),
-                                        )
-                                        .child(
-                                            div()
-                                                .id("capsule-repeat")
-                                                .w(px(26.0))
-                                                .h(px(26.0))
-                                                .relative()
-                                                .rounded_full()
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .cursor_pointer()
-                                                .hover(|st| st.bg(palette.plate))
-                                                .tooltip(move |_, cx| {
-                                                    zeflux_tooltip(
-                                                        repeat_tip,
-                                                        Some("R"),
-                                                        pal_copy,
-                                                        cx,
-                                                    )
-                                                })
-                                                .on_click(cx.listener(|shell, _, _, cx| {
-                                                    shell.cycle_repeat_mode(cx);
-                                                }))
-                                                .child(render_icon(
-                                                    IconKind::Loop,
-                                                    px(12.5),
-                                                    if repeat_mode.is_active() {
-                                                        palette.spark_violet
-                                                    } else {
-                                                        palette.text_tertiary
-                                                    },
-                                                ))
-                                                .when(repeat_mode == RepeatMode::One, |b| {
-                                                    b.child(
-                                                        div()
-                                                            .absolute()
-                                                            .top(px(1.0))
-                                                            .right(px(1.5))
-                                                            .w(px(10.0))
-                                                            .h(px(10.0))
-                                                            .rounded_full()
-                                                            .bg(palette.spark_violet)
-                                                            .text_size(px(7.5))
-                                                            .font_weight(FontWeight::BOLD)
-                                                            .text_color(rgba(0xffffffff))
-                                                            .flex()
-                                                            .items_center()
-                                                            .justify_center()
-                                                            .child("1"),
-                                                    )
-                                                })
-                                                .when(repeat_mode.is_active(), |b| {
-                                                    b.child(
-                                                        div()
-                                                            .absolute()
-                                                            .bottom(px(1.5))
-                                                            .w(px(3.5))
-                                                            .h(px(3.5))
-                                                            .rounded_full()
-                                                            .bg(palette.spark_violet),
-                                                    )
-                                                }),
-                                        )
+                                        .child(recorded(
+                                            &shell.chrome.capsule_forward,
+                                            StyleRefinement::default()
+                                                .w(px(TRANSPORT_PAIR_W))
+                                                .h(px(TRANSPORT_BTN))
+                                                .flex_none(),
+                                        ))
                                 }),
                         ),
                 )
@@ -918,376 +731,13 @@ pub fn render_capsule(
                                         .bg(palette.border_hairline),
                                 )
                                 // 100% Hardware PathBuilder Vector Icon Cluster (ZERO raw text!)
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(4.0))
-                                        // Video <-> Audio Morph (M)
-                                        .child(
-                                            div()
-                                                .id("capsule-morph-btn")
-                                                .w(px(30.0))
-                                                .h(px(30.0))
-                                                .rounded_full()
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .cursor_pointer()
-                                                .opacity(if has_video || !is_video {
-                                                    1.0
-                                                } else {
-                                                    0.45
-                                                })
-                                                .hover(|st| st.bg(palette.plate))
-                                                .tooltip(move |_, cx| {
-                                                    zeflux_tooltip(
-                                                        morph_tooltip,
-                                                        Some("M"),
-                                                        pal_copy,
-                                                        cx,
-                                                    )
-                                                })
-                                                .on_click(cx.listener(|shell, _, _, cx| {
-                                                    shell.morph_playback_mode(cx);
-                                                }))
-                                                .child(render_icon(
-                                                    if is_video {
-                                                        IconKind::CinemaLens
-                                                    } else {
-                                                        IconKind::AudioWave
-                                                    },
-                                                    px(15.5),
-                                                    palette.text_primary,
-                                                )),
-                                        )
-                                        // Visualizer Cycle (V)
-                                        .child(
-                                            div()
-                                                .id("capsule-viz-btn")
-                                                .w(px(30.0))
-                                                .h(px(30.0))
-                                                .rounded_full()
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .cursor_pointer()
-                                                .hover(|st| st.bg(palette.plate))
-                                                .tooltip(move |_, cx| {
-                                                    zeflux_tooltip(
-                                                        viz_tooltip.clone(),
-                                                        Some("V"),
-                                                        pal_copy,
-                                                        cx,
-                                                    )
-                                                })
-                                                .on_click(cx.listener(|shell, _, _, cx| {
-                                                    shell.cycle_visualizer(cx);
-                                                }))
-                                                .child(render_icon(
-                                                    IconKind::VisualizerSpark,
-                                                    px(15.0),
-                                                    palette.text_secondary,
-                                                )),
-                                        )
-                                        // Dynamic Volume Speaker Icon (0/1/2 arcs) + Hover-Knob Slider
-                                        .child(
-                                            div()
-                                                .id("capsule-volume-cluster")
-                                                .flex()
-                                                .flex_row()
-                                                .items_center()
-                                                .gap(px(4.0))
-                                                .on_hover(cx.listener(|shell, over: &bool, _, cx| {
-                                                    if shell.volume_hovered != *over {
-                                                        shell.volume_hovered = *over;
-                                                        if !*over {
-                                                            shell.volume_dragging = false;
-                                                        }
-                                                        cx.notify();
-                                                    }
-                                                }))
-                                                .child(
-                                                    div()
-                                                        .id("capsule-mute-btn")
-                                                        .w(px(28.0))
-                                                        .h(px(28.0))
-                                                        .rounded_full()
-                                                        .flex()
-                                                        .items_center()
-                                                        .justify_center()
-                                                        .cursor_pointer()
-                                                        .hover(|st| st.bg(palette.plate))
-                                                        .tooltip(move |_, cx| {
-                                                            zeflux_tooltip(
-                                                                mute_tooltip,
-                                                                None,
-                                                                pal_copy,
-                                                                cx,
-                                                            )
-                                                        })
-                                                        .on_click(cx.listener(
-                                                            |shell, _, _, cx| {
-                                                                shell.toggle_mute_volume(cx);
-                                                            },
-                                                        ))
-                                                        .child(render_icon(
-                                                            vol_icon,
-                                                            px(15.0),
-                                                            palette.text_secondary,
-                                                        )),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .id("capsule-volume-track")
-                                                        .w(px(52.0))
-                                                        .h(px(24.0))
-                                                        .flex()
-                                                        .items_center()
-                                                        .cursor_pointer()
-                                                        .on_mouse_down(
-                                                            MouseButton::Left,
-                                                            cx.listener(
-                                                                move |shell,
-                                                                      ev: &gpui::MouseDownEvent,
-                                                                      _,
-                                                                      cx| {
-                                                                    let b = vol_bounds_down.get();
-                                                                    let w = f32::from(b.size.width);
-                                                                    if w > 4.0 {
-                                                                        let frac = ((f32::from(
-                                                                            ev.position.x,
-                                                                        ) - f32::from(b.origin.x))
-                                                                            / w)
-                                                                            .clamp(0.0, 1.0);
-                                                                        shell.volume_dragging =
-                                                                            true;
-                                                                        shell.set_volume(frac, cx);
-                                                                    }
-                                                                },
-                                                            ),
-                                                        )
-                                                        .on_mouse_move(cx.listener(
-                                                            move |shell,
-                                                                  ev: &MouseMoveEvent,
-                                                                  _,
-                                                                  cx| {
-                                                                if shell.volume_dragging
-                                                                    && ev.dragging()
-                                                                {
-                                                                    let b = vol_bounds_move.get();
-                                                                    let w = f32::from(b.size.width);
-                                                                    if w > 4.0 {
-                                                                        let frac = ((f32::from(
-                                                                            ev.position.x,
-                                                                        ) - f32::from(b.origin.x))
-                                                                            / w)
-                                                                            .clamp(0.0, 1.0);
-                                                                        shell.set_volume(frac, cx);
-                                                                    }
-                                                                } else if shell.volume_dragging {
-                                                                    shell.volume_dragging = false;
-                                                                }
-                                                            },
-                                                        ))
-                                                        .child(
-                                                            canvas(
-                                                                |_, _, _| {},
-                                                                move |bounds, _, window, _| {
-                                                                    vol_bounds_paint.set(bounds);
-                                                                    let w =
-                                                                        f32::from(bounds.size.width);
-                                                                    let cy = f32::from(
-                                                                        bounds.origin.y,
-                                                                    ) + f32::from(
-                                                                        bounds.size.height,
-                                                                    ) * 0.5;
-                                                                    let ox =
-                                                                        f32::from(bounds.origin.x);
-                                                                    let track_h =
-                                                                        if volume_hovered {
-                                                                            3.5
-                                                                        } else {
-                                                                            3.0
-                                                                        };
-                                                                    // Base track
-                                                                    window.paint_quad(quad(
-                                                                        Bounds::new(
-                                                                            point(
-                                                                                px(ox),
-                                                                                px(cy
-                                                                                    - track_h
-                                                                                        * 0.5),
-                                                                            ),
-                                                                            size(
-                                                                                px(w),
-                                                                                px(track_h),
-                                                                            ),
-                                                                        ),
-                                                                        Corners::all(px(
-                                                                            track_h * 0.5
-                                                                        )),
-                                                                        pal_copy.border_strong,
-                                                                        Edges::all(px(0.0)),
-                                                                        pal_copy.border_strong,
-                                                                        BorderStyle::Solid,
-                                                                    ));
-                                                                    // Filled level
-                                                                    let fill_w =
-                                                                        (w * volume_pct).max(2.0);
-                                                                    window.paint_quad(quad(
-                                                                        Bounds::new(
-                                                                            point(
-                                                                                px(ox),
-                                                                                px(cy
-                                                                                    - track_h
-                                                                                        * 0.5),
-                                                                            ),
-                                                                            size(
-                                                                                px(fill_w),
-                                                                                px(track_h),
-                                                                            ),
-                                                                        ),
-                                                                        Corners::all(px(
-                                                                            track_h * 0.5
-                                                                        )),
-                                                                        pal_copy.text_primary,
-                                                                        Edges::all(px(0.0)),
-                                                                        pal_copy.text_primary,
-                                                                        BorderStyle::Solid,
-                                                                    ));
-                                                                    // Crisp hover-knob thumb
-                                                                    if volume_hovered {
-                                                                        let knob_r = 4.5_f32;
-                                                                        let kx = (ox + fill_w)
-                                                                            .clamp(
-                                                                                ox + knob_r,
-                                                                                ox + w - knob_r,
-                                                                            );
-                                                                        window.paint_quad(quad(
-                                                                            Bounds::new(
-                                                                                point(
-                                                                                    px(kx - knob_r),
-                                                                                    px(cy - knob_r),
-                                                                                ),
-                                                                                size(
-                                                                                    px(knob_r
-                                                                                        * 2.0),
-                                                                                    px(knob_r
-                                                                                        * 2.0),
-                                                                                ),
-                                                                            ),
-                                                                            Corners::all(px(
-                                                                                knob_r,
-                                                                            )),
-                                                                            pal_copy.text_primary,
-                                                                            Edges::all(px(1.0)),
-                                                                            pal_copy.canvas,
-                                                                            BorderStyle::Solid,
-                                                                        ));
-                                                                    }
-                                                                },
-                                                            )
-                                                            .w_full()
-                                                            .h(px(18.0)),
-                                                        ),
-                                                ),
-                                        )
-                                        // Picture-in-Picture (P)
-                                        .child(
-                                            div()
-                                                .id("capsule-pip-btn")
-                                                .w(px(30.0))
-                                                .h(px(30.0))
-                                                .rounded_full()
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .cursor_pointer()
-                                                .bg(if pip_open {
-                                                    palette.cta_fill
-                                                } else {
-                                                    rgba(0x00000000).into()
-                                                })
-                                                .hover(|st| {
-                                                    if pip_open {
-                                                        st
-                                                    } else {
-                                                        st.bg(palette.plate)
-                                                    }
-                                                })
-                                                .tooltip(move |_, cx| {
-                                                    zeflux_tooltip(
-                                                        s.tt_pip_full,
-                                                        Some("P"),
-                                                        pal_copy,
-                                                        cx,
-                                                    )
-                                                })
-                                                .on_click(cx.listener(|shell, _, _, cx| {
-                                                    shell.toggle_pip_window(cx);
-                                                }))
-                                                .child(render_icon(
-                                                    IconKind::Pip,
-                                                    px(15.0),
-                                                    if pip_open {
-                                                        palette.cta_text
-                                                    } else {
-                                                        palette.text_secondary
-                                                    },
-                                                )),
-                                        )
-                                        // Inspector Drawer (I)
-                                        .child(
-                                            div()
-                                                .id("capsule-inspector-btn")
-                                                .w(px(30.0))
-                                                .h(px(30.0))
-                                                .rounded_full()
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .cursor_pointer()
-                                                .bg(if inspector_open {
-                                                    palette.cta_fill
-                                                } else {
-                                                    rgba(0x00000000).into()
-                                                })
-                                                .hover(|st| {
-                                                    if inspector_open {
-                                                        st
-                                                    } else {
-                                                        st.bg(palette.plate)
-                                                    }
-                                                })
-                                                .tooltip(move |_, cx| {
-                                                    zeflux_tooltip(
-                                                        s.tt_inspector_full,
-                                                        Some("I"),
-                                                        pal_copy,
-                                                        cx,
-                                                    )
-                                                })
-                                                .on_click(cx.listener(|shell, _, _, cx| {
-                                                    shell.toggle_inspector(cx);
-                                                }))
-                                                .child(render_icon(
-                                                    if inspector_open {
-                                                        IconKind::InspectorFilled
-                                                    } else {
-                                                        IconKind::Inspector
-                                                    },
-                                                    px(15.0),
-                                                    if inspector_open {
-                                                        palette.cta_text
-                                                    } else {
-                                                        palette.text_secondary
-                                                    },
-                                                )),
-                                        ),
-                                ),
+                                .child(recorded(
+                                    &shell.chrome.capsule_tools,
+                                    StyleRefinement::default()
+                                        .w(px(TOOLS_W))
+                                        .h(px(TOOLS_H))
+                                        .flex_none(),
+                                )),
                         ),
                 ),
         )
@@ -1313,4 +763,619 @@ pub fn render_capsule(
                     ),
             )
         })
+}
+
+/// Diameter of the secondary transport buttons and width of two of them with their 2px gap.
+const TRANSPORT_BTN: f32 = 26.0;
+const TRANSPORT_PAIR_W: f32 = 2.0 * TRANSPORT_BTN + 2.0;
+/// Four 30px buttons and the volume cluster (28px mute, 52px track), 4px apart.
+const TOOLS_W: f32 = 4.0 * 30.0 + (28.0 + 4.0 + 52.0) + 4.0 * 4.0;
+const TOOLS_H: f32 = 30.0;
+
+/// Shuffle and Previous, left of the Play button.
+pub fn render_transport_back(
+    shell: &ZefluxAppShell,
+    palette: &ZefluxPalette,
+    cx: &mut Context<ZefluxAppShell>,
+) -> AnyElement {
+    let s = shell.strings();
+    let pal_copy = *palette;
+    let shuffle_on = shell.shuffle_enabled;
+    let shuffle_tip = if shuffle_on {
+        s.tt_shuffle_on
+    } else {
+        s.tt_shuffle_off
+    };
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(2.0))
+        .child(
+            div()
+                .id("capsule-shuffle")
+                .w(px(26.0))
+                .h(px(26.0))
+                .relative()
+                .rounded_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .hover(|st| st.bg(palette.plate))
+                .tooltip(move |_, cx| {
+                    zeflux_tooltip(
+                        shuffle_tip,
+                        Some("S"),
+                        pal_copy,
+                        cx,
+                    )
+                })
+                .on_click(cx.listener(|shell, _, _, cx| {
+                    shell.toggle_shuffle(cx);
+                }))
+                .child(render_icon(
+                    IconKind::Shuffle,
+                    px(12.5),
+                    if shuffle_on {
+                        palette.spark_violet
+                    } else {
+                        palette.text_tertiary
+                    },
+                ))
+                .when(shuffle_on, |b| {
+                    b.child(
+                        div()
+                            .absolute()
+                            .bottom(px(1.5))
+                            .w(px(3.5))
+                            .h(px(3.5))
+                            .rounded_full()
+                            .bg(palette.spark_violet),
+                    )
+                }),
+        )
+        .child(
+            div()
+                .id("capsule-prev")
+                .w(px(26.0))
+                .h(px(26.0))
+                .rounded_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .hover(|st| st.bg(palette.plate))
+                .tooltip(move |_, cx| {
+                    zeflux_tooltip(
+                        s.tt_previous,
+                        None,
+                        pal_copy,
+                        cx,
+                    )
+                })
+                .on_click(cx.listener(|shell, _, _, cx| {
+                    shell.play_prev(cx);
+                }))
+                .child(render_icon(
+                    IconKind::Prev,
+                    px(13.0),
+                    palette.text_secondary,
+                )),
+        )
+        .into_any_element()
+}
+
+/// Next and Repeat, right of the Play button.
+pub fn render_transport_forward(
+    shell: &ZefluxAppShell,
+    palette: &ZefluxPalette,
+    cx: &mut Context<ZefluxAppShell>,
+) -> AnyElement {
+    let s = shell.strings();
+    let pal_copy = *palette;
+    let repeat_mode = shell.repeat_mode;
+    let repeat_tip = match repeat_mode {
+        RepeatMode::Off => s.tt_repeat_off,
+        RepeatMode::All => s.tt_repeat_all,
+        RepeatMode::One => s.tt_repeat_one,
+    };
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(2.0))
+        .child(
+            div()
+                .id("capsule-next")
+                .w(px(26.0))
+                .h(px(26.0))
+                .rounded_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .hover(|st| st.bg(palette.plate))
+                .tooltip(move |_, cx| {
+                    zeflux_tooltip(s.tt_next, None, pal_copy, cx)
+                })
+                .on_click(cx.listener(|shell, _, _, cx| {
+                    shell.play_next(cx);
+                }))
+                .child(render_icon(
+                    IconKind::Next,
+                    px(13.0),
+                    palette.text_secondary,
+                )),
+        )
+        .child(
+            div()
+                .id("capsule-repeat")
+                .w(px(26.0))
+                .h(px(26.0))
+                .relative()
+                .rounded_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .hover(|st| st.bg(palette.plate))
+                .tooltip(move |_, cx| {
+                    zeflux_tooltip(
+                        repeat_tip,
+                        Some("R"),
+                        pal_copy,
+                        cx,
+                    )
+                })
+                .on_click(cx.listener(|shell, _, _, cx| {
+                    shell.cycle_repeat_mode(cx);
+                }))
+                .child(render_icon(
+                    IconKind::Loop,
+                    px(12.5),
+                    if repeat_mode.is_active() {
+                        palette.spark_violet
+                    } else {
+                        palette.text_tertiary
+                    },
+                ))
+                .when(repeat_mode == RepeatMode::One, |b| {
+                    b.child(
+                        div()
+                            .absolute()
+                            .top(px(1.0))
+                            .right(px(1.5))
+                            .w(px(10.0))
+                            .h(px(10.0))
+                            .rounded_full()
+                            .bg(palette.spark_violet)
+                            .text_size(px(7.5))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgba(0xffffffff))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child("1"),
+                    )
+                })
+                .when(repeat_mode.is_active(), |b| {
+                    b.child(
+                        div()
+                            .absolute()
+                            .bottom(px(1.5))
+                            .w(px(3.5))
+                            .h(px(3.5))
+                            .rounded_full()
+                            .bg(palette.spark_violet),
+                    )
+                }),
+        )
+        .into_any_element()
+}
+
+/// Morph, visualizer, volume, PiP and inspector controls at the end of the right island.
+pub fn render_capsule_tools(
+    shell: &ZefluxAppShell,
+    palette: &ZefluxPalette,
+    cx: &mut Context<ZefluxAppShell>,
+) -> AnyElement {
+    let s = shell.strings();
+    let pal_copy = *palette;
+    let vol_bounds: Rc<Cell<Bounds<Pixels>>> = Rc::new(Cell::new(Bounds::default()));
+    let vol_bounds_paint = Rc::clone(&vol_bounds);
+    let vol_bounds_down = Rc::clone(&vol_bounds);
+    let vol_bounds_move = Rc::clone(&vol_bounds);
+    let volume_pct = shell.snapshot.volume.clamp(0.0, 1.0);
+    let volume_hovered = shell.volume_hovered || shell.volume_dragging;
+    let is_video = shell.playback_mode == PlaybackMode::CinemaVideo;
+    let has_video = shell.snapshot.has_video;
+    let pip_open = shell.pip_window.is_some();
+    let inspector_open = shell.inspector_open;
+    let vol_icon = if volume_pct <= 0.01 {
+        IconKind::VolumeMuted
+    } else if volume_pct < 0.55 {
+        IconKind::VolumeLow
+    } else {
+        IconKind::VolumeHigh
+    };
+    let morph_tooltip = if is_video {
+        s.tt_switch_to_audio
+    } else {
+        s.tt_switch_to_video
+    };
+    let viz_tooltip = format!("{}: {}", s.tt_visualizer, shell.visualizer_mode.label());
+    let mute_tooltip = if volume_pct <= 0.01 {
+        s.tt_unmute
+    } else {
+        s.tt_mute
+    };
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(4.0))
+        // Video <-> Audio Morph (M)
+        .child(
+            div()
+                .id("capsule-morph-btn")
+                .w(px(30.0))
+                .h(px(30.0))
+                .rounded_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .opacity(if has_video || !is_video {
+                    1.0
+                } else {
+                    0.45
+                })
+                .hover(|st| st.bg(palette.plate))
+                .tooltip(move |_, cx| {
+                    zeflux_tooltip(
+                        morph_tooltip,
+                        Some("M"),
+                        pal_copy,
+                        cx,
+                    )
+                })
+                .on_click(cx.listener(|shell, _, _, cx| {
+                    shell.morph_playback_mode(cx);
+                }))
+                .child(render_icon(
+                    if is_video {
+                        IconKind::CinemaLens
+                    } else {
+                        IconKind::AudioWave
+                    },
+                    px(15.5),
+                    palette.text_primary,
+                )),
+        )
+        // Visualizer Cycle (V)
+        .child(
+            div()
+                .id("capsule-viz-btn")
+                .w(px(30.0))
+                .h(px(30.0))
+                .rounded_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .hover(|st| st.bg(palette.plate))
+                .tooltip(move |_, cx| {
+                    zeflux_tooltip(
+                        viz_tooltip.clone(),
+                        Some("V"),
+                        pal_copy,
+                        cx,
+                    )
+                })
+                .on_click(cx.listener(|shell, _, _, cx| {
+                    shell.cycle_visualizer(cx);
+                }))
+                .child(render_icon(
+                    IconKind::VisualizerSpark,
+                    px(15.0),
+                    palette.text_secondary,
+                )),
+        )
+        // Dynamic Volume Speaker Icon (0/1/2 arcs) + Hover-Knob Slider
+        .child(
+            div()
+                .id("capsule-volume-cluster")
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(4.0))
+                .on_hover(cx.listener(|shell, over: &bool, _, cx| {
+                    if shell.volume_hovered != *over {
+                        shell.volume_hovered = *over;
+                        if !*over {
+                            shell.volume_dragging = false;
+                        }
+                        cx.notify();
+                    }
+                }))
+                .child(
+                    div()
+                        .id("capsule-mute-btn")
+                        .w(px(28.0))
+                        .h(px(28.0))
+                        .rounded_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(|st| st.bg(palette.plate))
+                        .tooltip(move |_, cx| {
+                            zeflux_tooltip(
+                                mute_tooltip,
+                                None,
+                                pal_copy,
+                                cx,
+                            )
+                        })
+                        .on_click(cx.listener(
+                            |shell, _, _, cx| {
+                                shell.toggle_mute_volume(cx);
+                            },
+                        ))
+                        .child(render_icon(
+                            vol_icon,
+                            px(15.0),
+                            palette.text_secondary,
+                        )),
+                )
+                .child(
+                    div()
+                        .id("capsule-volume-track")
+                        .w(px(52.0))
+                        .h(px(24.0))
+                        .flex()
+                        .items_center()
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(
+                                move |shell,
+                                      ev: &gpui::MouseDownEvent,
+                                      _,
+                                      cx| {
+                                    let b = vol_bounds_down.get();
+                                    let w = f32::from(b.size.width);
+                                    if w > 4.0 {
+                                        let frac = ((f32::from(
+                                            ev.position.x,
+                                        ) - f32::from(b.origin.x))
+                                            / w)
+                                            .clamp(0.0, 1.0);
+                                        shell.volume_dragging =
+                                            true;
+                                        shell.set_volume(frac, cx);
+                                    }
+                                },
+                            ),
+                        )
+                        .on_mouse_move(cx.listener(
+                            move |shell,
+                                  ev: &MouseMoveEvent,
+                                  _,
+                                  cx| {
+                                if shell.volume_dragging
+                                    && ev.dragging()
+                                {
+                                    let b = vol_bounds_move.get();
+                                    let w = f32::from(b.size.width);
+                                    if w > 4.0 {
+                                        let frac = ((f32::from(
+                                            ev.position.x,
+                                        ) - f32::from(b.origin.x))
+                                            / w)
+                                            .clamp(0.0, 1.0);
+                                        shell.set_volume(frac, cx);
+                                    }
+                                } else if shell.volume_dragging {
+                                    shell.volume_dragging = false;
+                                }
+                            },
+                        ))
+                        .child(
+                            canvas(
+                                |_, _, _| {},
+                                move |bounds, _, window, _| {
+                                    vol_bounds_paint.set(bounds);
+                                    let w =
+                                        f32::from(bounds.size.width);
+                                    let cy = f32::from(
+                                        bounds.origin.y,
+                                    ) + f32::from(
+                                        bounds.size.height,
+                                    ) * 0.5;
+                                    let ox =
+                                        f32::from(bounds.origin.x);
+                                    let track_h =
+                                        if volume_hovered {
+                                            3.5
+                                        } else {
+                                            3.0
+                                        };
+                                    // Base track
+                                    window.paint_quad(quad(
+                                        Bounds::new(
+                                            point(
+                                                px(ox),
+                                                px(cy
+                                                    - track_h
+                                                        * 0.5),
+                                            ),
+                                            size(
+                                                px(w),
+                                                px(track_h),
+                                            ),
+                                        ),
+                                        Corners::all(px(
+                                            track_h * 0.5
+                                        )),
+                                        pal_copy.border_strong,
+                                        Edges::all(px(0.0)),
+                                        pal_copy.border_strong,
+                                        BorderStyle::Solid,
+                                    ));
+                                    // Filled level
+                                    let fill_w =
+                                        (w * volume_pct).max(2.0);
+                                    window.paint_quad(quad(
+                                        Bounds::new(
+                                            point(
+                                                px(ox),
+                                                px(cy
+                                                    - track_h
+                                                        * 0.5),
+                                            ),
+                                            size(
+                                                px(fill_w),
+                                                px(track_h),
+                                            ),
+                                        ),
+                                        Corners::all(px(
+                                            track_h * 0.5
+                                        )),
+                                        pal_copy.text_primary,
+                                        Edges::all(px(0.0)),
+                                        pal_copy.text_primary,
+                                        BorderStyle::Solid,
+                                    ));
+                                    // Crisp hover-knob thumb
+                                    if volume_hovered {
+                                        let knob_r = 4.5_f32;
+                                        let kx = (ox + fill_w)
+                                            .clamp(
+                                                ox + knob_r,
+                                                ox + w - knob_r,
+                                            );
+                                        window.paint_quad(quad(
+                                            Bounds::new(
+                                                point(
+                                                    px(kx - knob_r),
+                                                    px(cy - knob_r),
+                                                ),
+                                                size(
+                                                    px(knob_r
+                                                        * 2.0),
+                                                    px(knob_r
+                                                        * 2.0),
+                                                ),
+                                            ),
+                                            Corners::all(px(
+                                                knob_r,
+                                            )),
+                                            pal_copy.text_primary,
+                                            Edges::all(px(1.0)),
+                                            pal_copy.canvas,
+                                            BorderStyle::Solid,
+                                        ));
+                                    }
+                                },
+                            )
+                            .w_full()
+                            .h(px(18.0)),
+                        ),
+                ),
+        )
+        // Picture-in-Picture (P)
+        .child(
+            div()
+                .id("capsule-pip-btn")
+                .w(px(30.0))
+                .h(px(30.0))
+                .rounded_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .bg(if pip_open {
+                    palette.cta_fill
+                } else {
+                    rgba(0x00000000).into()
+                })
+                .hover(|st| {
+                    if pip_open {
+                        st
+                    } else {
+                        st.bg(palette.plate)
+                    }
+                })
+                .tooltip(move |_, cx| {
+                    zeflux_tooltip(
+                        s.tt_pip_full,
+                        Some("P"),
+                        pal_copy,
+                        cx,
+                    )
+                })
+                .on_click(cx.listener(|shell, _, _, cx| {
+                    shell.toggle_pip_window(cx);
+                }))
+                .child(render_icon(
+                    IconKind::Pip,
+                    px(15.0),
+                    if pip_open {
+                        palette.cta_text
+                    } else {
+                        palette.text_secondary
+                    },
+                )),
+        )
+        // Inspector Drawer (I)
+        .child(
+            div()
+                .id("capsule-inspector-btn")
+                .w(px(30.0))
+                .h(px(30.0))
+                .rounded_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .bg(if inspector_open {
+                    palette.cta_fill
+                } else {
+                    rgba(0x00000000).into()
+                })
+                .hover(|st| {
+                    if inspector_open {
+                        st
+                    } else {
+                        st.bg(palette.plate)
+                    }
+                })
+                .tooltip(move |_, cx| {
+                    zeflux_tooltip(
+                        s.tt_inspector_full,
+                        Some("I"),
+                        pal_copy,
+                        cx,
+                    )
+                })
+                .on_click(cx.listener(|shell, _, _, cx| {
+                    shell.toggle_inspector(cx);
+                }))
+                .child(render_icon(
+                    if inspector_open {
+                        IconKind::InspectorFilled
+                    } else {
+                        IconKind::Inspector
+                    },
+                    px(15.0),
+                    if inspector_open {
+                        palette.cta_text
+                    } else {
+                        palette.text_secondary
+                    },
+                )),
+        )
+        .into_any_element()
 }

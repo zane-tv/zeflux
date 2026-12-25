@@ -1,4 +1,5 @@
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
 
@@ -438,49 +439,57 @@ impl PlaybackMode {
 pub enum VisualizerMode {
     #[default]
     Orb,
-    Silk,
+    /// Takes over the retired `Silk` slot, so preferences saved as `"Silk"` open here.
+    #[serde(alias = "Silk")]
+    Ridge,
     #[serde(alias = "Contour")]
     Aurora,
     Pulse,
     Lyrics,
+    Grille,
 }
 
 impl VisualizerMode {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Orb,
-        Self::Silk,
+        Self::Ridge,
         Self::Aurora,
         Self::Pulse,
         Self::Lyrics,
+        Self::Grille,
     ];
 
     pub fn next(self) -> Self {
         match self {
-            Self::Orb => Self::Silk,
-            Self::Silk => Self::Aurora,
+            Self::Orb => Self::Ridge,
+            Self::Ridge => Self::Aurora,
             Self::Aurora => Self::Pulse,
             Self::Pulse => Self::Lyrics,
-            Self::Lyrics => Self::Orb,
+            Self::Lyrics => Self::Grille,
+            Self::Grille => Self::Orb,
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Orb => "Orb",
-            Self::Silk => "Silk",
+            Self::Ridge => "Ridge",
             Self::Aurora => "Aurora",
             Self::Pulse => "Pulse",
             Self::Lyrics => "Lyrics",
+            Self::Grille => "Grille",
         }
     }
 
-    /// Returns `true` for offscreen `wgpu`/Metal shader modes, and `false` for zero-shader
-    /// pure GPUI vector visualizers (`Pulse`).
+    /// Returns `true` for offscreen `wgpu`/Metal shader modes, and `false` for modes drawn purely
+    /// with GPUI primitives (vector instruments and the artwork-lit `Lyrics` scene).
     pub fn uses_wgpu_shader(self) -> bool {
-        match self {
-            Self::Pulse => false,
-            Self::Orb | Self::Silk | Self::Aurora | Self::Lyrics => true,
-        }
+        matches!(self, Self::Orb | Self::Aurora)
+    }
+
+    /// Returns `true` for the audio-reactive pure-vector instruments.
+    pub fn is_vector_instrument(self) -> bool {
+        matches!(self, Self::Pulse | Self::Ridge | Self::Grille)
     }
 }
 
@@ -1491,11 +1500,97 @@ pub struct PlaybackOrderPrefs {
     pub shuffle: bool,
 }
 
+/// Length of the common prefix of `a` and `b` in whole characters.
+fn shared_prefix_len(a: &str, b: &str) -> usize {
+    const WORD: usize = 8;
+    let (x, y) = (a.as_bytes(), b.as_bytes());
+    let words = x
+        .as_chunks::<WORD>()
+        .0
+        .iter()
+        .zip(y.as_chunks::<WORD>().0)
+        .take_while(|(x, y)| x == y)
+        .count()
+        * WORD;
+    let mut len = words
+        + x[words..]
+            .iter()
+            .zip(&y[words..])
+            .take_while(|(x, y)| x == y)
+            .count();
+    // Equal leading bytes place the character boundaries of both strings alike.
+    while !a.is_char_boundary(len) {
+        len -= 1;
+    }
+    len
+}
+
 fn cmp_str_ci(a: &str, b: &str) -> Ordering {
-    a.trim()
+    let (a, b) = (a.trim(), b.trim());
+    // Identical text stays identical in lower case, so mapping starts where they differ.
+    let start = shared_prefix_len(a, b);
+    a[start..]
         .chars()
         .flat_map(char::to_lowercase)
-        .cmp(b.trim().chars().flat_map(char::to_lowercase))
+        .cmp(b[start..].chars().flat_map(char::to_lowercase))
+}
+
+/// Number of recent orders remembered per thread.
+const RECENT_ORDERS: usize = 8;
+
+/// An order returned by `sorted_indices` for the named list and sort mode.
+struct RecentOrder {
+    list: &'static str,
+    sort: u8,
+    order: Vec<u32>,
+}
+
+thread_local! {
+    /// Newest order last.
+    static RECENT: RefCell<Vec<RecentOrder>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Indices `0..len` ordered by `cmp`, equal items keeping their original position.
+///
+/// Views sort on every rendered frame although the list rarely changed, so earlier orders are
+/// tried first. `cmp` with the index as tie-break is a strict total order: a permutation whose
+/// neighbours all ascend is the one sorted order, no matter what happened to the list since.
+fn sorted_indices(
+    list: &'static str,
+    sort: u8,
+    len: usize,
+    cmp: impl Fn(usize, usize) -> Ordering,
+) -> Vec<usize> {
+    if len < 2 {
+        return (0..len).collect();
+    }
+    let still_sorted = |order: &[u32]| {
+        order.len() == len
+            && order.windows(2).all(|pair| {
+                cmp(pair[0] as usize, pair[1] as usize)
+                    .then(pair[0].cmp(&pair[1]))
+                    .is_lt()
+            })
+    };
+    RECENT.with_borrow_mut(|recent| {
+        let known = recent
+            .iter()
+            .rposition(|r| r.list == list && r.sort == sort && still_sorted(&r.order));
+        let latest = match known {
+            Some(at) => recent.remove(at),
+            None => {
+                if recent.len() >= RECENT_ORDERS {
+                    recent.remove(0);
+                }
+                let mut order: Vec<u32> = (0..len as u32).collect();
+                order.sort_by(|&i, &j| cmp(i as usize, j as usize));
+                RecentOrder { list, sort, order }
+            }
+        };
+        let indices = latest.order.iter().map(|&i| i as usize).collect();
+        recent.push(latest);
+        indices
+    })
 }
 
 fn sanitized_duration(seconds: f64) -> f64 {
@@ -1537,23 +1632,20 @@ fn download_kind_rank(kind: DownloadKind) -> u8 {
 /// Returns non-destructive sorted indices into `items` for `FeedSort`.
 /// `FeedSort::Default` preserves exact original order.
 pub fn sort_media_indices_by_feed(items: &[MediaItem], sort: FeedSort) -> Vec<usize> {
-    let mut indices: Vec<usize> = (0..items.len()).collect();
-    if matches!(sort, FeedSort::Default) || indices.len() < 2 {
-        return indices;
+    if sort == FeedSort::Default {
+        return (0..items.len()).collect();
     }
-    indices.sort_by(|&i, &j| {
+    sorted_indices("feed", sort as u8, items.len(), |i, j| {
         let a = &items[i];
         let b = &items[j];
-        let ord = match sort {
+        match sort {
             FeedSort::Default => Ordering::Equal,
             FeedSort::ViewsDesc => b.view_count.cmp(&a.view_count),
             FeedSort::DurationDesc => cmp_duration_desc(a.duration_sec, b.duration_sec),
             FeedSort::DurationAsc => cmp_duration_asc(a.duration_sec, b.duration_sec),
             FeedSort::TitleAsc => cmp_str_ci(&a.title, &b.title),
-        };
-        ord.then_with(|| i.cmp(&j))
-    });
-    indices
+        }
+    })
 }
 
 /// Returns non-destructive sorted indices into `items` for `ChannelVideoSort`.
@@ -1587,14 +1679,13 @@ pub fn sort_media_indices_by_playlist_track(
     items: &[MediaItem],
     sort: PlaylistTrackSort,
 ) -> Vec<usize> {
-    let mut indices: Vec<usize> = (0..items.len()).collect();
-    if matches!(sort, PlaylistTrackSort::Default) || indices.len() < 2 {
-        return indices;
+    if sort == PlaylistTrackSort::Default {
+        return (0..items.len()).collect();
     }
-    indices.sort_by(|&i, &j| {
+    sorted_indices("tracks", sort as u8, items.len(), |i, j| {
         let a = &items[i];
         let b = &items[j];
-        let ord = match sort {
+        match sort {
             PlaylistTrackSort::Default => Ordering::Equal,
             PlaylistTrackSort::TitleAsc => cmp_str_ci(&a.title, &b.title),
             PlaylistTrackSort::ArtistAsc => {
@@ -1603,66 +1694,51 @@ pub fn sort_media_indices_by_playlist_track(
             PlaylistTrackSort::DurationDesc => cmp_duration_desc(a.duration_sec, b.duration_sec),
             PlaylistTrackSort::DurationAsc => cmp_duration_asc(a.duration_sec, b.duration_sec),
             PlaylistTrackSort::ViewsDesc => b.view_count.cmp(&a.view_count),
-        };
-        ord.then_with(|| i.cmp(&j))
-    });
-    indices
+        }
+    })
 }
 
 /// Returns non-destructive sorted indices into `items` for `LocalLibrarySort`.
 pub fn sort_media_indices_by_local(items: &[MediaItem], sort: LocalLibrarySort) -> Vec<usize> {
-    let mut indices: Vec<usize> = (0..items.len()).collect();
-    if indices.len() < 2 {
-        return indices;
-    }
-    indices.sort_by(|&i, &j| {
+    sorted_indices("local", sort as u8, items.len(), |i, j| {
         let a = &items[i];
         let b = &items[j];
-        let ord = match sort {
+        match sort {
             LocalLibrarySort::TitleAsc => cmp_str_ci(&a.title, &b.title),
             LocalLibrarySort::ArtistAsc => {
                 cmp_str_ci(&a.channel, &b.channel).then_with(|| cmp_str_ci(&a.title, &b.title))
             }
             LocalLibrarySort::DurationDesc => cmp_duration_desc(a.duration_sec, b.duration_sec),
             LocalLibrarySort::DurationAsc => cmp_duration_asc(a.duration_sec, b.duration_sec),
-        };
-        ord.then_with(|| i.cmp(&j))
-    });
-    indices
+        }
+    })
 }
 
 /// Returns non-destructive sorted indices into `playlists` for `PlaylistListSort`.
 /// `PlaylistListSort::Default` preserves exact original order.
 pub fn sort_playlist_indices(playlists: &[Playlist], sort: PlaylistListSort) -> Vec<usize> {
-    let mut indices: Vec<usize> = (0..playlists.len()).collect();
-    if matches!(sort, PlaylistListSort::Default) || indices.len() < 2 {
-        return indices;
+    if sort == PlaylistListSort::Default {
+        return (0..playlists.len()).collect();
     }
-    indices.sort_by(|&i, &j| {
+    sorted_indices("playlists", sort as u8, playlists.len(), |i, j| {
         let a = &playlists[i];
         let b = &playlists[j];
-        let ord = match sort {
+        match sort {
             PlaylistListSort::Default => Ordering::Equal,
             PlaylistListSort::NameAsc => cmp_str_ci(&a.name, &b.name),
             PlaylistListSort::TrackCountDesc => {
                 b.item_count.cmp(&a.item_count).then_with(|| cmp_str_ci(&a.name, &b.name))
             }
-        };
-        ord.then_with(|| i.cmp(&j))
-    });
-    indices
+        }
+    })
 }
 
 /// Returns non-destructive sorted indices into `entries` for `HistorySort`.
 pub fn sort_history_indices(entries: &[HistoryEntry], sort: HistorySort) -> Vec<usize> {
-    let mut indices: Vec<usize> = (0..entries.len()).collect();
-    if indices.len() < 2 {
-        return indices;
-    }
-    indices.sort_by(|&i, &j| {
+    sorted_indices("history", sort as u8, entries.len(), |i, j| {
         let a = &entries[i];
         let b = &entries[j];
-        let ord = match sort {
+        match sort {
             HistorySort::Recent => b.played_at.cmp(&a.played_at),
             HistorySort::MostPlayed => b
                 .play_count
@@ -1670,31 +1746,23 @@ pub fn sort_history_indices(entries: &[HistoryEntry], sort: HistorySort) -> Vec<
                 .then_with(|| b.played_at.cmp(&a.played_at)),
             HistorySort::DurationDesc => cmp_duration_desc(a.item.duration_sec, b.item.duration_sec),
             HistorySort::TitleAsc => cmp_str_ci(&a.item.title, &b.item.title),
-        };
-        ord.then_with(|| i.cmp(&j))
-    });
-    indices
+        }
+    })
 }
 
 /// Returns non-destructive sorted indices into `jobs` (`&[DownloadRecord]`) for `DownloadsSort`.
 pub fn sort_download_indices(jobs: &[DownloadRecord], sort: DownloadsSort) -> Vec<usize> {
-    let mut indices: Vec<usize> = (0..jobs.len()).collect();
-    if indices.len() < 2 {
-        return indices;
-    }
-    indices.sort_by(|&i, &j| {
+    sorted_indices("downloads", sort as u8, jobs.len(), |i, j| {
         let a = &jobs[i];
         let b = &jobs[j];
-        let ord = match sort {
+        match sort {
             DownloadsSort::Newest => b.created_at.cmp(&a.created_at),
             DownloadsSort::TitleAsc => cmp_str_ci(&a.title, &b.title),
             DownloadsSort::Kind => download_kind_rank(a.kind)
                 .cmp(&download_kind_rank(b.kind))
                 .then_with(|| b.created_at.cmp(&a.created_at)),
-        };
-        ord.then_with(|| i.cmp(&j))
-    });
-    indices
+        }
+    })
 }
 
 /// Returns non-destructive sorted indices into `subs` for `SubscriptionSort`.
@@ -1702,14 +1770,10 @@ pub fn sort_subscription_indices(
     subs: &[ChannelSubscription],
     sort: SubscriptionSort,
 ) -> Vec<usize> {
-    let mut indices: Vec<usize> = (0..subs.len()).collect();
-    if indices.len() < 2 {
-        return indices;
-    }
-    indices.sort_by(|&i, &j| {
+    sorted_indices("subscriptions", sort as u8, subs.len(), |i, j| {
         let a = &subs[i];
         let b = &subs[j];
-        let ord = match sort {
+        match sort {
             SubscriptionSort::Activity => b
                 .unread
                 .cmp(&a.unread)
@@ -1720,10 +1784,8 @@ pub fn sort_subscription_indices(
                 .subscribed_at
                 .cmp(&a.subscribed_at)
                 .then_with(|| cmp_str_ci(&a.name, &b.name)),
-        };
-        ord.then_with(|| i.cmp(&j))
-    });
-    indices
+        }
+    })
 }
 
 #[cfg(test)]
@@ -1888,28 +1950,28 @@ mod tests {
     }
 
     #[test]
-    fn visualizer_mode_aurora_pulse_and_legacy_contour_alias() {
-        assert_eq!(VisualizerMode::Silk.next(), VisualizerMode::Aurora);
-        assert_eq!(VisualizerMode::Aurora.next(), VisualizerMode::Pulse);
-        assert_eq!(VisualizerMode::Pulse.next(), VisualizerMode::Lyrics);
-        assert_eq!(VisualizerMode::Lyrics.next(), VisualizerMode::Orb);
-        assert_eq!(VisualizerMode::Aurora.label(), "Aurora");
-        assert_eq!(VisualizerMode::Pulse.label(), "Pulse");
-        assert!(!VisualizerMode::Pulse.uses_wgpu_shader());
-        assert!(VisualizerMode::Orb.uses_wgpu_shader());
-        assert!(VisualizerMode::Silk.uses_wgpu_shader());
-        assert!(VisualizerMode::Aurora.uses_wgpu_shader());
-        assert!(VisualizerMode::Lyrics.uses_wgpu_shader());
-        assert_eq!(
-            VisualizerMode::ALL,
-            [
-                VisualizerMode::Orb,
-                VisualizerMode::Silk,
-                VisualizerMode::Aurora,
-                VisualizerMode::Pulse,
-                VisualizerMode::Lyrics,
-            ]
-        );
+    fn visualizer_mode_cycle_covers_all_modes_and_legacy_names_still_load() {
+        let mut mode = VisualizerMode::default();
+        for expected in VisualizerMode::ALL {
+            assert_eq!(mode, expected, "cycle order must match the selector order");
+            assert!(
+                !(mode.uses_wgpu_shader() && mode.is_vector_instrument()),
+                "{mode:?} cannot be both a shader and a vector instrument"
+            );
+            mode = mode.next();
+        }
+        assert_eq!(mode, VisualizerMode::default());
+
+        // Preferences written while `Silk` existed must keep every other setting intact.
+        let mut saved = serde_json::to_value(UserPreferences {
+            volume: 0.31,
+            ..Default::default()
+        })
+        .unwrap();
+        saved["visualizer_mode"] = "Silk".into();
+        let restored: UserPreferences = serde_json::from_value(saved).unwrap();
+        assert_eq!(restored.visualizer_mode, VisualizerMode::Ridge);
+        assert_eq!(restored.volume, 0.31);
         let serialized = serde_json::to_string(&VisualizerMode::Aurora).unwrap();
         assert_eq!(serialized, "\"Aurora\"");
         let pulse_json = serde_json::to_string(&VisualizerMode::Pulse).unwrap();

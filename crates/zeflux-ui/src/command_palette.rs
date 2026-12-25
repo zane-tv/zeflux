@@ -8,7 +8,7 @@ use gpui::{
     FontWeight, MouseButton, ObjectFit, SharedString, Window,
 };
 use zeflux_core::{
-    model::format_duration, sort_media_indices_by_search, DownloadKind, PlaybackMode, SearchSort,
+    model::format_duration, DownloadKind, MediaItem, PlaybackMode, SearchSort,
     ZefluxPalette,
 };
 use zeflux_gpu::{paint_brand_mark, paint_glass_panel_rim};
@@ -469,13 +469,10 @@ pub fn render_command_palette(
                         .when(
                             !is_url && !shell.cmd_searching && !shell.cmd_search_results.is_empty(),
                             |list| {
-                                let sorted_indices = sort_media_indices_by_search(
-                                    &shell.cmd_search_results,
-                                    shell.search_sort,
-                                );
-                                list.children(sorted_indices.into_iter().enumerate().map(
-                                    |(idx, orig_idx)| {
-                                        let item = &shell.cmd_search_results[orig_idx];
+                                let results = &shell.lists.search;
+                                list.children((0..results.len()).filter_map(
+                                    |idx| {
+                                    let item = results.entry(idx)?;
                                     let active = selected == idx;
                                     let is_audio_res = item.is_music || music_only;
                                     let thumb = if is_audio_res {
@@ -491,7 +488,7 @@ pub fn render_command_palette(
                                     } else {
                                         PlaybackMode::CinemaVideo
                                     };
-                                    div()
+                                    Some(div()
                                         .id(SharedString::from(format!("cmd-res-{idx}")))
                                         .h(px(52.0))
                                         .px(px(10.0))
@@ -517,7 +514,7 @@ pub fn render_command_palette(
                                             cx.listener(move |shell, ev: &gpui::MouseDownEvent, _, cx| {
                                                 cx.stop_propagation();
                                                 shell.open_context_menu(
-                                                    item_ctx.clone(),
+                                                    MediaItem::clone(&item_ctx),
                                                     ev.position,
                                                     ContextMenuOrigin::General,
                                                     None,
@@ -528,7 +525,7 @@ pub fn render_command_palette(
                                         .on_click(cx.listener(move |shell, _, window, cx| {
                                             shell.dismiss_modals(window, cx);
                                             let mode = shell.mode_for_track_switch(default_mode);
-                                            shell.play_item(item_play.clone(), mode, true, cx);
+                                            shell.play_item(MediaItem::clone(&item_play), mode, true, cx);
                                         }))
                                         .child(if is_audio_res {
                                             div()
@@ -610,10 +607,10 @@ pub fn render_command_palette(
                                                 .on_click(cx.listener(move |shell, _, window, cx| {
                                                     cx.stop_propagation();
                                                     shell.dismiss_modals(window, cx);
-                                                    shell.open_download_picker(item_dl.clone(), cx);
+                                                    shell.open_download_picker(MediaItem::clone(&item_dl), cx);
                                                 }))
                                                 .child("↓"),
-                                        )
+                                        ))
                                 },
                             ))
                             .when(shell.cmd_loading_more || shell.cmd_continuation.is_some(), |l| {

@@ -5,6 +5,7 @@ use crate::marquee::{render_conveyor_marquee, MarqueeConfig};
 use crate::motion::{SpringRgb, SpringValue, SPRING_INERTIA};
 use crate::state::ZefluxServices;
 use crate::text::clean_clamp;
+use crate::views::row_window::{ListAnchor, ListViewport};
 use gpui::{
     canvas, div, img, point, prelude::*, px, quad, rgba, size, BorderStyle, Bounds, BoxShadow,
     Context, Corners, Edges, ExternalPaths, FocusHandle, FontWeight, KeyDownEvent, MouseButton,
@@ -568,6 +569,26 @@ struct ActivePeek {
     started_at: Instant,
 }
 
+/// Everything a resting island draws. While it stays equal, the last painted frame is still right.
+#[derive(Clone, Debug, PartialEq)]
+struct StillPicture {
+    mode: IslandMode,
+    display: DisplayNotchGeometry,
+    /// RMS, vocal and beat, which tint the shell rim and the vinyl halo.
+    energy: [f32; 3],
+    /// Contents of the Compact wings.
+    wings: Option<StillWings>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct StillWings {
+    title: Option<String>,
+    artwork_ready: bool,
+    vinyl_angle_rad: f32,
+    download_pct: Option<f32>,
+    sleep_timer_set: bool,
+}
+
 /// System-wide floating Notch / Top-Pill Dynamic Island GPUI Window.
 pub struct DynamicIslandWindow {
     services: Arc<ZefluxServices>,
@@ -583,6 +604,7 @@ pub struct DynamicIslandWindow {
     last_display_name: Option<String>,
     last_display_poll: Instant,
     queue_scroll: ScrollHandle,
+    queue_anchor: ListAnchor,
     last_track_id: Option<String>,
     track_marquee_epoch: Instant,
 
@@ -628,6 +650,8 @@ pub struct DynamicIslandWindow {
     last_tick_at: Instant,
     expand_triggered_at: Option<Instant>,
     shimmer_burst_start: Option<Instant>,
+    /// Picture of the last painted frame, `None` while something on it was moving.
+    painted: Option<StillPicture>,
 }
 
 impl DynamicIslandWindow {
@@ -667,7 +691,7 @@ impl DynamicIslandWindow {
         let focus_handle = cx.focus_handle();
 
         // Adaptive 120Hz / 60Hz / 22Hz / 5Hz Eco render & global pointer poller
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             loop {
                 let sleep_ms = this
                     .read_with(cx, |island, _| island.recommended_tick_interval_ms())
@@ -676,8 +700,8 @@ impl DynamicIslandWindow {
                     .timer(Duration::from_millis(sleep_ms))
                     .await;
                 let alive = this
-                    .update(cx, |island, cx| {
-                        island.on_background_tick(cx);
+                    .update_in(cx, |island, window, cx| {
+                        island.on_background_tick(window, cx);
                     })
                     .is_ok();
                 if !alive {
@@ -699,6 +723,7 @@ impl DynamicIslandWindow {
             last_display_name: init_disp_name,
             last_display_poll: now,
             queue_scroll: ScrollHandle::new(),
+            queue_anchor: ListAnchor::default(),
             last_track_id: init_track_id,
             track_marquee_epoch: now,
             pointer_inside_hit: false,
@@ -740,6 +765,7 @@ impl DynamicIslandWindow {
             last_tick_at: now,
             expand_triggered_at: None,
             shimmer_burst_start: None,
+            painted: None,
         }
     }
 
@@ -777,10 +803,10 @@ impl DynamicIslandWindow {
         let playing = self.services.media.snapshot().is_playing;
         let (has_track, marquee_active) = {
             let b = self.services.shared_bridge.read();
-            (
-                b.current_item.is_some(),
-                b.marquee_enabled && !b.reduced_motion && b.current_item.is_some(),
-            )
+            let has_track = b.current_item.is_some();
+            // A physical notch leaves no room for the title between the Compact wings.
+            let title_shown = !self.display_geom.has_notch;
+            (has_track, title_shown && b.marquee_enabled && !b.reduced_motion && has_track)
         };
         match self.mode {
             IslandMode::Hidden => 180,
@@ -807,9 +833,52 @@ impl DynamicIslandWindow {
         }
     }
 
-    fn on_background_tick(&mut self, cx: &mut Context<Self>) {
-        // Trigger a render pass so window-bound macOS pointer polling & springs advance cleanly.
-        cx.notify();
+    /// A moving island advances in its render pass, right before it is drawn. At rest the pointer,
+    /// the display and the shared state are sampled here, and the window is left alone until that
+    /// changes the picture: an idle island costs no frames.
+    fn on_background_tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.still_picture().is_some() {
+            self.step_frame(window, cx);
+        }
+        let picture = self.still_picture();
+        if picture.is_none() || picture != self.painted {
+            cx.notify();
+        }
+    }
+
+    /// The picture at rest, or `None` while a spring, playback, a marquee or a gesture moves it.
+    fn still_picture(&self) -> Option<StillPicture> {
+        if self.recommended_tick_interval_ms() <= 16 {
+            return None;
+        }
+        let metrics = self.services.media.latest_metrics();
+        Some(StillPicture {
+            mode: self.mode,
+            display: self.display_geom,
+            energy: [metrics.rms, metrics.vocal, metrics.beat_pulse],
+            wings: (self.mode == IslandMode::Compact).then(|| {
+                let b = self.services.shared_bridge.read();
+                let item = b.current_item.as_ref();
+                StillWings {
+                    title: item.map(|i| i.title.clone()),
+                    artwork_ready: item
+                        .and_then(|i| i.thumbnail_url.as_deref())
+                        .is_some_and(|u| self.services.thumbnails.get_circle(u).is_some()),
+                    vinyl_angle_rad: b.vinyl_angle_rad,
+                    download_pct: b
+                        .downloads
+                        .iter()
+                        .find(|d| d.status.is_active())
+                        .map(|d| d.progress_pct),
+                    sleep_timer_set: self
+                        .services
+                        .media
+                        .snapshot()
+                        .sleep_timer_remaining_sec
+                        .is_some(),
+                }
+            }),
+        })
     }
 
     fn push_command(&self, cmd: IslandCommand) {
@@ -1495,6 +1564,7 @@ impl DynamicIslandWindow {
 impl Render for DynamicIslandWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.step_frame(window, cx);
+        self.painted = self.still_picture();
 
         let pal = ZefluxPalette::hardware_obsidian();
         let bridge = self.services.shared_bridge.read().clone();
@@ -3463,36 +3533,33 @@ impl DynamicIslandWindow {
         s: &UiStrings,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let cur_idx = bridge.queue_index.unwrap_or(0);
+        /// Fixed height of a queue row and the space between two of them.
+        const ROW_H: f32 = 34.0;
+        const ROW_GAP: f32 = 3.0;
         let shuffle_on = bridge.shuffle_enabled;
         let repeat_mode = bridge.repeat_mode;
         let autoplay_on = bridge.autoplay_enabled;
         let autoplay_loading = bridge.autoplay_loading;
 
-        let upcoming_queue: Vec<(usize, zeflux_core::MediaItem)> = if bridge.queue.is_empty() {
-            Vec::new()
+        let first = bridge
+            .queue_index
+            .unwrap_or(0)
+            .min(bridge.queue.len().saturating_sub(1));
+        let upcoming = &bridge.queue[first..];
+        let suggestions = &bridge.autoplay_suggestions;
+        let autoplay_items = if autoplay_on {
+            &suggestions[..suggestions.len().min(16)]
         } else {
-            let start = cur_idx.min(bridge.queue.len().saturating_sub(1));
-            bridge
-                .queue
-                .iter()
-                .enumerate()
-                .skip(start)
-                .map(|(i, item)| (i, item.clone()))
-                .collect()
+            &[]
         };
-        let autoplay_items: Vec<(usize, zeflux_core::MediaItem)> = if autoplay_on {
-            bridge
-                .autoplay_suggestions
-                .iter()
-                .enumerate()
-                .take(16)
-                .map(|(i, item)| (i, item.clone()))
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let total_up_next = upcoming_queue.len() + autoplay_items.len();
+        let total_up_next = upcoming.len() + autoplay_items.len();
+        let canvas_size = size(px(ISLAND_CANVAS_W), px(ISLAND_CANVAS_H));
+        let queue_rows = self.queue_anchor.window(
+            &ListViewport::new(&self.queue_scroll, canvas_size, "queue"),
+            upcoming.len(),
+            ROW_GAP,
+            |_| ROW_H,
+        );
 
         div()
             .size_full()
@@ -3613,7 +3680,7 @@ impl DynamicIslandWindow {
             )
             // Scrollable 2-Section Queue + Smart Autoplay Up Next list
             .child(
-                if upcoming_queue.is_empty() && autoplay_items.is_empty() && !autoplay_loading {
+                if upcoming.is_empty() && autoplay_items.is_empty() && !autoplay_loading {
                     div()
                         .flex_1()
                         .flex()
@@ -3631,6 +3698,7 @@ impl DynamicIslandWindow {
                     div()
                         .id("island-queue-scroll")
                         .flex_1()
+                        .w_full()
                         .min_h_0()
                         .overflow_y_scroll()
                         .track_scroll(&self.queue_scroll)
@@ -3639,9 +3707,11 @@ impl DynamicIslandWindow {
                                 .w_full()
                                 .flex()
                                 .flex_col()
-                                .gap(px(3.0))
+                                .gap(px(ROW_GAP))
                                 // Section 1: Manual Queue (from current track onward)
-                                .children(upcoming_queue.into_iter().map(|(idx, item)| {
+                                .children(queue_rows.children(|row| {
+                                    let idx = first + row;
+                                    let item = &upcoming[row];
                                     let is_current = bridge.queue_index == Some(idx);
                                     let art = item
                                         .thumbnail_url
@@ -3650,7 +3720,7 @@ impl DynamicIslandWindow {
                                     div()
                                         .id(SharedString::from(format!("island-q-row-{idx}")))
                                         .w_full()
-                                        .h(px(34.0))
+                                        .h(px(ROW_H))
                                         .px(px(7.0))
                                         .rounded(px(10.0))
                                         .bg(if is_current {
@@ -3759,7 +3829,7 @@ impl DynamicIslandWindow {
                                                 )
                                             }),
                                     )
-                                    .children(autoplay_items.into_iter().map(
+                                    .children(autoplay_items.iter().enumerate().map(
                                         |(idx, item)| {
                                             let art = item.thumbnail_url.as_deref().and_then(|u| {
                                                 self.services.thumbnails.get_circle(u)
@@ -3769,7 +3839,7 @@ impl DynamicIslandWindow {
                                                     "island-ap-row-{idx}"
                                                 )))
                                                 .w_full()
-                                                .h(px(34.0))
+                                                .h(px(ROW_H))
                                                 .px(px(7.0))
                                                 .rounded(px(10.0))
                                                 .hover(|st| st.bg(pal.panel))

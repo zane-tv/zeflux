@@ -2,6 +2,7 @@ use crate::http::{read_bounded_text, shared_http_client, MAX_RESPONSE_BYTES};
 use reqwest::Client;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::time::Duration;
 use tracing::debug;
 use zeflux_core::{SponsorCategory, SponsorSegment};
@@ -10,22 +11,24 @@ const SPONSORBLOCK_API_BASE: &str = "https://sponsor.ajay.app/api/skipSegments";
 const DEFAULT_CATEGORIES_PARAM: &str =
     "%5B%22sponsor%22,%22selfpromo%22,%22interaction%22,%22intro%22,%22outro%22,%22music_offtopic%22%5D";
 
+/// One of the many videos sharing the queried hash prefix; its text is borrowed because all
+/// but one entry is thrown away.
 #[derive(Debug, Deserialize)]
-struct SbVideoEntry {
-    #[serde(rename = "videoID")]
-    video_id: String,
-    #[serde(default)]
-    segments: Vec<SbRawSegment>,
+struct SbVideoEntry<'a> {
+    #[serde(borrow, rename = "videoID")]
+    video_id: Cow<'a, str>,
+    #[serde(borrow, default)]
+    segments: Vec<SbRawSegment<'a>>,
 }
 
 #[derive(Debug, Deserialize)]
-struct SbRawSegment {
-    #[serde(rename = "UUID", default)]
-    uuid: String,
-    #[serde(default)]
-    category: String,
-    #[serde(rename = "actionType", default)]
-    action_type: String,
+struct SbRawSegment<'a> {
+    #[serde(borrow, rename = "UUID", default)]
+    uuid: Cow<'a, str>,
+    #[serde(borrow, default)]
+    category: Cow<'a, str>,
+    #[serde(borrow, rename = "actionType", default)]
+    action_type: Cow<'a, str>,
     #[serde(default)]
     segment: Vec<f64>,
 }
@@ -72,7 +75,7 @@ pub fn parse_sponsorblock_response(video_id: &str, body: &str) -> Vec<SponsorSeg
                 continue;
             }
             result.push(SponsorSegment {
-                uuid: seg.uuid,
+                uuid: seg.uuid.into_owned(),
                 category: SponsorCategory::from_api_str(&seg.category),
                 start_sec: start_sec.max(0.0),
                 end_sec,

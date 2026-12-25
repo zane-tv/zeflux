@@ -1,10 +1,12 @@
 use crate::auth::{AuthManager, YOUTUBE_ORIGIN};
-use crate::http::{read_bounded_bytes, read_bounded_json, MAX_RESPONSE_BYTES};
+use crate::http::{read_bounded_bytes, read_bounded_doc, MAX_RESPONSE_BYTES};
 use crate::innertube::is_valid_video_id;
+use crate::json::{Json, Keys};
 use crate::text::{sanitize_display_text, sanitize_multiline_text};
 use anyhow::{anyhow, bail, Context, Result};
 use reqwest::Client;
 use serde_json::{json, Value};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use tracing::debug;
@@ -85,7 +87,7 @@ impl VideoDetailsClient {
             if !resp.status().is_success() {
                 bail!("InnerTube WEB /next returned status {}", resp.status());
             }
-            read_bounded_json::<Value>(resp, MAX_RESPONSE_BYTES)
+            read_bounded_doc(resp, MAX_RESPONSE_BYTES)
                 .await
                 .context("InnerTube WEB /next JSON decode failed")
         };
@@ -104,17 +106,16 @@ impl VideoDetailsClient {
             if !resp.status().is_success() {
                 bail!("InnerTube WEB /player returned status {}", resp.status());
             }
-            read_bounded_json::<Value>(resp, MAX_RESPONSE_BYTES)
+            read_bounded_doc(resp, MAX_RESPONSE_BYTES)
                 .await
                 .context("InnerTube WEB /player JSON decode failed")
         };
 
         let (next_res, player_res) = tokio::join!(next_fut, player_fut);
-        let next_json = next_res?;
-        let mut details = parse_video_details_json(vid, &next_json);
+        let mut details = video_details(vid, next_res?.root());
 
         match player_res {
-            Ok(player_json) => merge_player_details_json(&mut details, &player_json),
+            Ok(player) => merge_player_details(&mut details, player.root()),
             Err(err) => debug!("InnerTube /player tags lookup skipped for {vid}: {err}"),
         }
 
@@ -160,10 +161,10 @@ impl VideoDetailsClient {
             );
         }
 
-        let val: Value = read_bounded_json(resp, MAX_RESPONSE_BYTES)
+        let doc = read_bounded_doc(resp, MAX_RESPONSE_BYTES)
             .await
             .context("InnerTube WEB comments JSON decode failed")?;
-        Ok(parse_comments_page_json(&val))
+        Ok(comments_page(doc.root()))
     }
 
     /// Fetch replies for a specific comment thread using its `replies_continuation` token
@@ -228,11 +229,11 @@ impl VideoDetailsClient {
             );
         }
 
-        let val: Value = read_bounded_json(resp, MAX_RESPONSE_BYTES)
+        let doc = read_bounded_doc(resp, MAX_RESPONSE_BYTES)
             .await
             .context("InnerTube comment/create_comment JSON decode failed")?;
         let active_account = auth.active_account();
-        parse_create_comment_response_json(&val, trimmed_text, active_account.as_ref())
+        create_comment_response(doc.root(), trimmed_text, active_account.as_ref())
     }
 
     /// Download the highest-resolution YouTube thumbnail available for `video_id`,
@@ -359,6 +360,10 @@ pub fn is_valid_image_bytes(bytes: &[u8]) -> bool {
 
 /// Parse InnerTube `/youtubei/v1/next` (`videoId`) JSON into `VideoDetails`.
 pub fn parse_video_details_json(video_id: &str, next_json: &Value) -> VideoDetails {
+    video_details(video_id, next_json)
+}
+
+fn video_details<'a, J: Json<'a>>(video_id: &str, next_json: J) -> VideoDetails {
     let vid = video_id.trim().to_string();
     let mut details = VideoDetails {
         video_id: vid.clone(),
@@ -390,7 +395,7 @@ pub fn parse_video_details_json(video_id: &str, next_json: &Value) -> VideoDetai
 
         if let Some(buttons) = primary
             .pointer("/videoActions/menuRenderer/topLevelButtons")
-            .and_then(Value::as_array)
+            .and_then(J::as_array)
         {
             details.like_count_text = extract_like_count_from_buttons(buttons);
         }
@@ -404,7 +409,7 @@ pub fn parse_video_details_json(video_id: &str, next_json: &Value) -> VideoDetai
             details.channel_id = owner
                 .pointer("/title/runs/0/navigationEndpoint/browseEndpoint/browseId")
                 .or_else(|| owner.pointer("/navigationEndpoint/browseEndpoint/browseId"))
-                .and_then(Value::as_str)
+                .and_then(J::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToString::to_string);
@@ -417,7 +422,7 @@ pub fn parse_video_details_json(video_id: &str, next_json: &Value) -> VideoDetai
 
         if let Some(desc) = secondary
             .pointer("/attributedDescription/content")
-            .and_then(Value::as_str)
+            .and_then(J::as_str)
             .map(sanitize_multiline_text)
             .filter(|s| !s.is_empty())
             .or_else(|| extract_multiline_text(secondary.get("description")))
@@ -449,7 +454,7 @@ pub fn parse_video_details_json(video_id: &str, next_json: &Value) -> VideoDetai
         }
         if let Some(sub_items) = panel
             .pointer("/header/engagementPanelTitleHeaderRenderer/menu/sortFilterSubMenuRenderer/subMenuItems")
-            .and_then(Value::as_array)
+            .and_then(J::as_array)
         {
             let (top_tok, newest_tok) = extract_sort_menu_tokens(sub_items);
             if details.top_comments_continuation.is_none() {
@@ -479,11 +484,15 @@ pub fn parse_video_details_json(video_id: &str, next_json: &Value) -> VideoDetai
 
 /// Extract sanitized, deduplicated `keywords` / tags from InnerTube `/youtubei/v1/player` JSON.
 pub fn parse_player_tags_json(player_json: &Value) -> Vec<String> {
+    player_tags(player_json)
+}
+
+fn player_tags<'a, J: Json<'a>>(player_json: J) -> Vec<String> {
     let mut tags = Vec::new();
     let mut seen = HashSet::new();
     if let Some(arr) = player_json
         .pointer("/videoDetails/keywords")
-        .and_then(Value::as_array)
+        .and_then(J::as_array)
     {
         for raw in arr {
             if let Some(s) = raw.as_str() {
@@ -502,39 +511,43 @@ pub fn parse_player_tags_json(player_json: &Value) -> Vec<String> {
 
 /// Merge tags and backfill any missing fields in `VideoDetails` from `/youtubei/v1/player` JSON.
 pub fn merge_player_details_json(details: &mut VideoDetails, player_json: &Value) {
-    let tags = parse_player_tags_json(player_json);
+    merge_player_details(details, player_json);
+}
+
+fn merge_player_details<'a, J: Json<'a>>(details: &mut VideoDetails, player_json: J) {
+    let tags = player_tags(player_json);
     if !tags.is_empty() {
         details.tags = tags;
     }
 
     if let Some(vd) = player_json.get("videoDetails") {
         if details.title.is_empty() {
-            if let Some(t) = vd.get("title").and_then(Value::as_str) {
+            if let Some(t) = vd.get("title").and_then(J::as_str) {
                 details.title = sanitize_display_text(t);
             }
         }
         if details.channel.is_empty() {
-            if let Some(ch) = vd.get("author").and_then(Value::as_str) {
+            if let Some(ch) = vd.get("author").and_then(J::as_str) {
                 details.channel = sanitize_display_text(ch);
             }
         }
         if details.channel_id.is_none() {
             details.channel_id = vd
                 .get("channelId")
-                .and_then(Value::as_str)
+                .and_then(J::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToString::to_string);
         }
         if details.description.is_empty() {
-            if let Some(desc) = vd.get("shortDescription").and_then(Value::as_str) {
+            if let Some(desc) = vd.get("shortDescription").and_then(J::as_str) {
                 details.description = sanitize_multiline_text(desc);
             }
         }
         if details.view_count_text.is_none() {
             if let Some(vc) = vd
                 .get("viewCount")
-                .and_then(Value::as_str)
+                .and_then(J::as_str)
                 .and_then(|s| s.parse::<u64>().ok())
             {
                 details.view_count_text = Some(format!("{} views", format_with_commas(vc)));
@@ -545,7 +558,7 @@ pub fn merge_player_details_json(details: &mut VideoDetails, player_json: &Value
     if details.publish_date_text.is_none() {
         details.publish_date_text = player_json
             .pointer("/microformat/playerMicroformatRenderer/publishDate")
-            .and_then(Value::as_str)
+            .and_then(J::as_str)
             .map(sanitize_display_text)
             .filter(|s| !s.is_empty());
     }
@@ -555,19 +568,23 @@ pub fn merge_player_details_json(details: &mut VideoDetails, player_json: &Value
 /// `PagedComments`, supporting BOTH modern 2026 `commentViewModel` + `frameworkUpdates` entity
 /// payloads AND legacy `commentRenderer` responses.
 pub fn parse_comments_page_json(root: &Value) -> PagedComments {
+    comments_page(root)
+}
+
+fn comments_page<'a, J: Json<'a>>(root: J) -> PagedComments {
     let mut page = PagedComments::default();
     let entity_index = EntityIndex::from_response(root);
     let mut seen_ids = HashSet::new();
 
     for key in ["onResponseReceivedEndpoints", "onResponseReceivedActions"] {
-        let Some(endpoints) = root.get(key).and_then(Value::as_array) else {
+        let Some(endpoints) = root.get(key).and_then(J::as_array) else {
             continue;
         };
         for ep in endpoints {
             let items_arr = ep
                 .pointer("/reloadContinuationItemsCommand/continuationItems")
                 .or_else(|| ep.pointer("/appendContinuationItemsAction/continuationItems"))
-                .and_then(Value::as_array);
+                .and_then(J::as_array);
 
             let Some(continuation_items) = items_arr else {
                 continue;
@@ -643,18 +660,26 @@ pub fn parse_create_comment_response_json(
     fallback_text: &str,
     active_account: Option<&AccountProfile>,
 ) -> Result<VideoComment> {
+    create_comment_response(root, fallback_text, active_account)
+}
+
+fn create_comment_response<'a, J: Json<'a>>(
+    root: J,
+    fallback_text: &str,
+    active_account: Option<&AccountProfile>,
+) -> Result<VideoComment> {
     if let Some(err_msg) = root
         .pointer("/error/message")
-        .and_then(Value::as_str)
+        .and_then(J::as_str)
         .map(sanitize_display_text)
         .filter(|s| !s.is_empty())
     {
         bail!("YouTube comment error: {err_msg}");
     }
 
-    if let Some(results) = root.get("actionResults").and_then(Value::as_array) {
+    if let Some(results) = root.get("actionResults").and_then(J::as_array) {
         for r in results {
-            if r.get("status").and_then(Value::as_str) == Some("STATUS_FAILED") {
+            if r.get("status").and_then(J::as_str) == Some("STATUS_FAILED") {
                 let reason = r
                     .pointer("/feedbackText")
                     .and_then(|v| extract_single_line_text(Some(v)))
@@ -683,7 +708,7 @@ pub fn parse_create_comment_response_json(
             return Ok(c);
         }
     }
-    if let Some(payload) = entity_index.first_comment_payload() {
+    if let Some(payload) = entity_index.first_payload {
         if let Some(c) = parse_comment_entity_payload(payload, None, false) {
             return Ok(c);
         }
@@ -767,78 +792,66 @@ pub fn parse_compact_count_u32(raw: &str) -> u32 {
 // Internal Entity Index & Comment Parsers
 // ---------------------------------------------------------------------------
 
-struct EntityIndex<'a> {
-    by_key: HashMap<String, &'a Value>,
-    by_comment_id: HashMap<String, &'a Value>,
-    toolbar_states: HashMap<String, &'a Value>,
-    first_payload: Option<&'a Value>,
+struct EntityIndex<'a, J> {
+    by_key: HashMap<&'a str, J>,
+    by_comment_id: HashMap<&'a str, J>,
+    toolbar_states: HashMap<&'a str, J>,
+    first_payload: Option<J>,
 }
 
-impl<'a> EntityIndex<'a> {
-    fn from_response(root: &'a Value) -> Self {
-        let mut by_key = HashMap::new();
-        let mut by_comment_id = HashMap::new();
-        let mut toolbar_states = HashMap::new();
-        let mut first_payload = None;
+impl<'a, J: Json<'a>> EntityIndex<'a, J> {
+    fn from_response(root: J) -> Self {
+        let mut index = Self {
+            by_key: HashMap::new(),
+            by_comment_id: HashMap::new(),
+            toolbar_states: HashMap::new(),
+            first_payload: None,
+        };
 
-        if let Some(mutations) = root
+        let mutations = root
             .pointer("/frameworkUpdates/entityBatchUpdate/mutations")
-            .and_then(Value::as_array)
-        {
-            for m in mutations {
-                let entity_key = m.get("entityKey").and_then(Value::as_str);
+            .and_then(J::as_array);
+        for m in mutations.into_iter().flatten() {
+            let entity_key = m.get("entityKey").and_then(J::as_str);
 
-                if let Some(payload) = m.pointer("/payload/commentEntityPayload") {
-                    if first_payload.is_none() {
-                        first_payload = Some(payload);
-                    }
-                    if let Some(k) = entity_key.or_else(|| payload.get("key").and_then(Value::as_str))
-                    {
-                        by_key.insert(k.to_string(), payload);
-                    }
-                    if let Some(cid) = payload
-                        .pointer("/properties/commentId")
-                        .and_then(Value::as_str)
-                    {
-                        by_comment_id.insert(cid.to_string(), payload);
-                    }
+            if let Some(payload) = m.pointer("/payload/commentEntityPayload") {
+                index.first_payload.get_or_insert(payload);
+                if let Some(k) = entity_key.or_else(|| payload.get("key").and_then(J::as_str)) {
+                    index.by_key.insert(k, payload);
                 }
+                if let Some(cid) = payload.pointer("/properties/commentId").and_then(J::as_str) {
+                    index.by_comment_id.insert(cid, payload);
+                }
+            }
 
-                if let Some(tb) = m.pointer("/payload/engagementToolbarStateEntityPayload") {
-                    if let Some(k) = entity_key.or_else(|| tb.get("key").and_then(Value::as_str)) {
-                        toolbar_states.insert(k.to_string(), tb);
-                    }
+            if let Some(tb) = m.pointer("/payload/engagementToolbarStateEntityPayload") {
+                if let Some(k) = entity_key.or_else(|| tb.get("key").and_then(J::as_str)) {
+                    index.toolbar_states.insert(k, tb);
                 }
             }
         }
 
-        Self {
-            by_key,
-            by_comment_id,
-            toolbar_states,
-            first_payload,
-        }
+        index
     }
 
-    fn get_comment(&self, key: Option<&str>, comment_id: Option<&str>) -> Option<&'a Value> {
+    fn get_comment(&self, key: Option<&str>, comment_id: Option<&str>) -> Option<J> {
         key.and_then(|k| self.by_key.get(k).copied())
             .or_else(|| comment_id.and_then(|cid| self.by_comment_id.get(cid).copied()))
     }
 
-    fn get_toolbar_state(&self, key: Option<&str>) -> Option<&'a Value> {
+    fn get_toolbar_state(&self, key: Option<&str>) -> Option<J> {
         key.and_then(|k| self.toolbar_states.get(k).copied())
-    }
-
-    fn first_comment_payload(&self) -> Option<&'a Value> {
-        self.first_payload
     }
 }
 
-fn unwrap_comment_view_model(node: &Value) -> &Value {
+fn unwrap_comment_view_model<'a, J: Json<'a>>(node: J) -> J {
     node.get("commentViewModel").unwrap_or(node)
 }
 
-fn parse_comment_thread(thread: &Value, index: &EntityIndex<'_>) -> Option<VideoComment> {
+fn parse_comment_thread<'a, J: Json<'a>>(
+    thread: J,
+    index: &EntityIndex<'a, J>,
+) -> Option<VideoComment> {
     let mut comment = if let Some(vm_node) = thread.get("commentViewModel") {
         parse_comment_view_model(unwrap_comment_view_model(vm_node), index)?
     } else {
@@ -848,7 +861,7 @@ fn parse_comment_thread(thread: &Value, index: &EntityIndex<'_>) -> Option<Video
     if let Some(replies_renderer) = thread.pointer("/replies/commentRepliesRenderer") {
         // Extract replies continuation token (either in `contents[]` or `viewReplies.buttonRenderer`).
         let mut replies_cont = None;
-        if let Some(contents) = replies_renderer.get("contents").and_then(Value::as_array) {
+        if let Some(contents) = replies_renderer.get("contents").and_then(J::as_array) {
             for entry in contents {
                 if let Some(cir) = entry.get("continuationItemRenderer") {
                     if replies_cont.is_none() {
@@ -875,7 +888,7 @@ fn parse_comment_thread(thread: &Value, index: &EntityIndex<'_>) -> Option<Video
                         "/viewReplies/buttonRenderer/navigationEndpoint/continuationCommand/token",
                     )
                 })
-                .and_then(Value::as_str)
+                .and_then(J::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToString::to_string);
@@ -902,10 +915,13 @@ fn parse_comment_thread(thread: &Value, index: &EntityIndex<'_>) -> Option<Video
     Some(comment)
 }
 
-fn parse_comment_view_model(vm: &Value, index: &EntityIndex<'_>) -> Option<VideoComment> {
-    let comment_key = vm.get("commentKey").and_then(Value::as_str);
-    let comment_id = vm.get("commentId").and_then(Value::as_str);
-    let toolbar_state_key = vm.get("toolbarStateKey").and_then(Value::as_str);
+fn parse_comment_view_model<'a, J: Json<'a>>(
+    vm: J,
+    index: &EntityIndex<'a, J>,
+) -> Option<VideoComment> {
+    let comment_key = vm.get("commentKey").and_then(J::as_str);
+    let comment_id = vm.get("commentId").and_then(J::as_str);
+    let toolbar_state_key = vm.get("toolbarStateKey").and_then(J::as_str);
 
     let payload = index.get_comment(comment_key, comment_id)?;
     let toolbar_state = index.get_toolbar_state(toolbar_state_key);
@@ -918,49 +934,48 @@ fn parse_comment_view_model(vm: &Value, index: &EntityIndex<'_>) -> Option<Video
     parse_comment_entity_payload(payload, toolbar_state, is_pinned)
 }
 
-fn parse_comment_entity_payload(
-    payload: &Value,
-    toolbar_state: Option<&Value>,
+fn parse_comment_entity_payload<'a, J: Json<'a>>(
+    payload: J,
+    toolbar_state: Option<J>,
     vm_pinned: bool,
 ) -> Option<VideoComment> {
     let id = payload
         .pointer("/properties/commentId")
-        .and_then(Value::as_str)
+        .and_then(J::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string)?;
 
     let text = payload
         .pointer("/properties/content/content")
-        .and_then(Value::as_str)
+        .and_then(J::as_str)
         .map(sanitize_multiline_text)
         .unwrap_or_default();
 
     let published_text = payload
         .pointer("/properties/publishedTime")
-        .and_then(Value::as_str)
+        .and_then(J::as_str)
         .map(sanitize_display_text)
         .unwrap_or_default();
 
     let author = payload
         .pointer("/author/displayName")
-        .and_then(Value::as_str)
+        .and_then(J::as_str)
         .map(sanitize_display_text)
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "YouTube User".to_string());
 
     let author_avatar_url = payload
         .pointer("/author/avatarThumbnailUrl")
-        .and_then(Value::as_str)
+        .and_then(J::as_str)
         .and_then(normalize_url)
         .or_else(|| {
             payload
                 .pointer("/avatar/image/sources")
-                .and_then(Value::as_array)
+                .and_then(J::as_array)
                 .and_then(|arr| {
-                    arr.iter()
-                        .filter_map(|s| s.get("url").and_then(Value::as_str))
-                        .next_back()
+                    arr.filter_map(|s| s.get("url").and_then(J::as_str))
+                        .last()
                         .and_then(normalize_url)
                 })
         });
@@ -970,14 +985,14 @@ fn parse_comment_entity_payload(
         .or_else(|| {
             payload.pointer("/author/channelCommand/innertubeCommand/browseEndpoint/browseId")
         })
-        .and_then(Value::as_str)
+        .and_then(J::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
 
     let is_channel_owner = payload
         .pointer("/author/isCreator")
-        .and_then(Value::as_bool)
+        .and_then(J::as_bool)
         .unwrap_or(false);
 
     let is_pinned = vm_pinned
@@ -988,12 +1003,12 @@ fn parse_comment_entity_payload(
 
     let is_hearted = toolbar_state
         .and_then(|ts| ts.get("heartState"))
-        .and_then(Value::as_str)
+        .and_then(J::as_str)
         == Some("TOOLBAR_HEART_STATE_HEARTED");
 
     let is_liked = toolbar_state
         .and_then(|ts| ts.get("likeState"))
-        .and_then(Value::as_str)
+        .and_then(J::as_str)
         == Some("TOOLBAR_LIKE_STATE_LIKED");
 
     let like_raw = if is_liked {
@@ -1006,16 +1021,15 @@ fn parse_comment_entity_payload(
             .or_else(|| payload.pointer("/toolbar/likeCountLiked"))
     };
     let like_count_text = like_raw
-        .and_then(Value::as_str)
+        .and_then(J::as_str)
         .map(sanitize_display_text)
         .unwrap_or_default();
 
     let reply_count = payload
         .pointer("/toolbar/replyCount")
-        .map(|v| match v {
-            Value::Number(n) => n.as_u64().unwrap_or(0) as u32,
-            Value::String(s) => parse_compact_count_u32(s),
-            _ => 0,
+        .map(|v| match v.as_str() {
+            Some(s) => parse_compact_count_u32(s),
+            None => v.as_u64().unwrap_or(0) as u32,
         })
         .unwrap_or(0);
 
@@ -1036,10 +1050,10 @@ fn parse_comment_entity_payload(
     })
 }
 
-fn parse_legacy_comment_renderer(r: &Value) -> Option<VideoComment> {
+fn parse_legacy_comment_renderer<'a, J: Json<'a>>(r: J) -> Option<VideoComment> {
     let id = r
         .get("commentId")
-        .and_then(Value::as_str)
+        .and_then(J::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string)?;
@@ -1050,19 +1064,19 @@ fn parse_legacy_comment_renderer(r: &Value) -> Option<VideoComment> {
         extract_largest_thumbnail_url(r.pointer("/authorThumbnail/thumbnails"));
     let author_channel_id = r
         .pointer("/authorEndpoint/browseEndpoint/browseId")
-        .and_then(Value::as_str)
+        .and_then(J::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
 
     let is_channel_owner = r
         .get("authorIsChannelOwner")
-        .and_then(Value::as_bool)
+        .and_then(J::as_bool)
         .unwrap_or(false);
     let is_pinned = r.get("pinnedCommentBadge").is_some();
     let is_hearted = r
         .pointer("/actionButtons/commentActionButtonsRenderer/creatorHeart/creatorHeartRenderer/isHearted")
-        .and_then(Value::as_bool)
+        .and_then(J::as_bool)
         .unwrap_or(false);
 
     let text = extract_multiline_text(r.get("contentText")).unwrap_or_default();
@@ -1072,10 +1086,9 @@ fn parse_legacy_comment_renderer(r: &Value) -> Option<VideoComment> {
 
     let reply_count = r
         .get("replyCount")
-        .map(|v| match v {
-            Value::Number(n) => n.as_u64().unwrap_or(0) as u32,
-            Value::String(s) => parse_compact_count_u32(s),
-            _ => 0,
+        .map(|v| match v.as_str() {
+            Some(s) => parse_compact_count_u32(s),
+            None => v.as_u64().unwrap_or(0) as u32,
         })
         .unwrap_or(0);
 
@@ -1100,20 +1113,20 @@ fn parse_legacy_comment_renderer(r: &Value) -> Option<VideoComment> {
 // Header, Sort Menu, Buttons, Continuation & Text Helpers
 // ---------------------------------------------------------------------------
 
-fn extract_numeric_count_text(hdr: &Value) -> Option<String> {
+fn extract_numeric_count_text<'a>(hdr: impl Json<'a>) -> Option<String> {
     extract_single_line_text(hdr.get("countText"))
         .or_else(|| extract_single_line_text(hdr.get("commentsCount")))
         .or_else(|| extract_single_line_text(hdr.get("titleText")))
         .filter(|s| s.chars().any(|c| c.is_ascii_digit()))
 }
 
-fn apply_comments_header_to_page(hdr: &Value, page: &mut PagedComments) {
+fn apply_comments_header_to_page<'a, J: Json<'a>>(hdr: J, page: &mut PagedComments) {
     if page.total_count_text.is_none() {
         page.total_count_text = extract_numeric_count_text(hdr);
     }
     if let Some(sub_items) = hdr
         .pointer("/sortMenu/sortFilterSubMenuRenderer/subMenuItems")
-        .and_then(Value::as_array)
+        .and_then(J::as_array)
     {
         let (top_tok, newest_tok) = extract_sort_menu_tokens(sub_items);
         if page.sort_top_continuation.is_none() {
@@ -1131,13 +1144,13 @@ fn apply_comments_header_to_page(hdr: &Value, page: &mut PagedComments) {
     }
 }
 
-fn apply_comments_header_to_details(hdr: &Value, details: &mut VideoDetails) {
+fn apply_comments_header_to_details<'a, J: Json<'a>>(hdr: J, details: &mut VideoDetails) {
     if details.comment_count_text.is_none() {
         details.comment_count_text = extract_numeric_count_text(hdr);
     }
     if let Some(sub_items) = hdr
         .pointer("/sortMenu/sortFilterSubMenuRenderer/subMenuItems")
-        .and_then(Value::as_array)
+        .and_then(J::as_array)
     {
         let (top_tok, newest_tok) = extract_sort_menu_tokens(sub_items);
         if details.top_comments_continuation.is_none() {
@@ -1155,7 +1168,9 @@ fn apply_comments_header_to_details(hdr: &Value, details: &mut VideoDetails) {
     }
 }
 
-fn extract_sort_menu_tokens(sub_items: &[Value]) -> (Option<String>, Option<String>) {
+fn extract_sort_menu_tokens<'a, J: Json<'a>>(
+    sub_items: impl Iterator<Item = J>,
+) -> (Option<String>, Option<String>) {
     let mut top = None;
     let mut newest = None;
     let mut positional: Vec<String> = Vec::new();
@@ -1164,7 +1179,7 @@ fn extract_sort_menu_tokens(sub_items: &[Value]) -> (Option<String>, Option<Stri
         let token = item
             .pointer("/serviceEndpoint/continuationCommand/token")
             .or_else(|| item.pointer("/continuation/reloadContinuationData/continuation"))
-            .and_then(Value::as_str)
+            .and_then(J::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
@@ -1199,7 +1214,9 @@ fn extract_sort_menu_tokens(sub_items: &[Value]) -> (Option<String>, Option<Stri
     (top, newest)
 }
 
-fn extract_like_count_from_buttons(buttons: &[Value]) -> Option<String> {
+fn extract_like_count_from_buttons<'a, J: Json<'a>>(
+    buttons: impl Iterator<Item = J>,
+) -> Option<String> {
     let accept_count = |raw: Option<String>| -> Option<String> {
         raw.filter(|s| !s.is_empty() && s.chars().any(|c| c.is_ascii_digit()))
     };
@@ -1238,7 +1255,7 @@ fn extract_like_count_from_buttons(buttons: &[Value]) -> Option<String> {
         if let Some(tbr) = btn.get("toggleButtonRenderer") {
             let is_like = tbr
                 .pointer("/defaultIcon/iconType")
-                .and_then(Value::as_str)
+                .and_then(J::as_str)
                 .is_some_and(|ic| ic.eq_ignore_ascii_case("LIKE"));
             if is_like {
                 if let Some(c) = accept_count(extract_single_line_text(tbr.get("defaultText")))
@@ -1253,179 +1270,100 @@ fn extract_like_count_from_buttons(buttons: &[Value]) -> Option<String> {
     None
 }
 
-fn extract_continuation_item_token(cir: &Value) -> Option<String> {
+fn extract_continuation_item_token<'a, J: Json<'a>>(cir: J) -> Option<String> {
     cir.pointer("/continuationEndpoint/continuationCommand/token")
         .or_else(|| cir.pointer("/button/buttonRenderer/command/continuationCommand/token"))
         .or_else(|| {
             cir.pointer("/button/buttonViewModel/onTap/innertubeCommand/continuationCommand/token")
         })
-        .and_then(Value::as_str)
+        .and_then(J::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string)
 }
 
-fn extract_first_continuation_token(val: &Value) -> Option<String> {
-    match val {
-        Value::Object(map) => {
-            if let Some(cir) = map.get("continuationItemRenderer") {
-                if let Some(tok) = extract_continuation_item_token(cir) {
-                    return Some(tok);
-                }
-            }
-            if let Some(tok) = val
-                .pointer("/nextContinuationData/continuation")
-                .and_then(Value::as_str)
+fn extract_first_continuation_token<'a, J: Json<'a>>(val: J) -> Option<String> {
+    let keys = const { &Keys::new(["continuationItemRenderer", "nextContinuationData"]) };
+    val.find(keys, |[item, next]| {
+        item.and_then(extract_continuation_item_token).or_else(|| {
+            next.and_then(|n| n.get("continuation"))
+                .and_then(J::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-            {
-                return Some(tok.to_string());
-            }
-            for child in map.values() {
-                if let Some(found) = extract_first_continuation_token(child) {
-                    return Some(found);
-                }
-            }
-            None
-        }
-        Value::Array(arr) => arr.iter().find_map(extract_first_continuation_token),
-        _ => None,
-    }
+                .map(ToString::to_string)
+        })
+    })
 }
 
-fn find_create_comment_params(val: &Value) -> Option<String> {
-    match val {
-        Value::Object(map) => {
-            if let Some(p) = val
-                .pointer("/createCommentEndpoint/createCommentParams")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                return Some(p.to_string());
-            }
-            if let Some(p) = map
-                .get("createCommentParams")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                return Some(p.to_string());
-            }
-            for child in map.values() {
-                if let Some(found) = find_create_comment_params(child) {
-                    return Some(found);
-                }
-            }
-            None
-        }
-        Value::Array(arr) => arr.iter().find_map(find_create_comment_params),
-        _ => None,
-    }
+fn find_create_comment_params<'a, J: Json<'a>>(val: J) -> Option<String> {
+    let keys = const { &Keys::new(["createCommentEndpoint", "createCommentParams"]) };
+    val.find(keys, |[endpoint, params]| {
+        [endpoint.and_then(|e| e.get("createCommentParams")), params]
+            .into_iter()
+            .filter_map(|p| p.and_then(J::as_str))
+            .map(str::trim)
+            .find(|s| !s.is_empty())
+            .map(ToString::to_string)
+    })
 }
 
-fn find_comments_engagement_panel(val: &Value) -> Option<&Value> {
-    match val {
-        Value::Object(map) => {
-            if let Some(panel) = map.get("engagementPanelSectionListRenderer") {
-                let is_comments = panel
-                    .get("panelIdentifier")
-                    .or_else(|| panel.get("targetId"))
-                    .and_then(Value::as_str)
-                    .is_some_and(|id| id == "engagement-panel-comments-section");
-                if is_comments {
-                    return Some(panel);
-                }
-            }
-            for child in map.values() {
-                if let Some(found) = find_comments_engagement_panel(child) {
-                    return Some(found);
-                }
-            }
-            None
-        }
-        Value::Array(arr) => arr.iter().find_map(find_comments_engagement_panel),
-        _ => None,
-    }
+fn find_comments_engagement_panel<'a, J: Json<'a>>(val: J) -> Option<J> {
+    let keys = const { &Keys::new(["engagementPanelSectionListRenderer"]) };
+    val.find(keys, |[panel]| {
+        panel.filter(|panel| {
+            panel
+                .get("panelIdentifier")
+                .or_else(|| panel.get("targetId"))
+                .and_then(J::as_str)
+                .is_some_and(|id| id == "engagement-panel-comments-section")
+        })
+    })
 }
 
-fn find_comments_item_section(val: &Value) -> Option<&Value> {
-    match val {
-        Value::Object(map) => {
-            if let Some(section) = map.get("itemSectionRenderer") {
-                let is_comments = section
-                    .get("sectionIdentifier")
-                    .or_else(|| section.get("targetId"))
-                    .and_then(Value::as_str)
-                    .is_some_and(|id| {
-                        id == "comment-item-section" || id == "comments-section"
-                    });
-                if is_comments {
-                    return Some(section);
-                }
-            }
-            for child in map.values() {
-                if let Some(found) = find_comments_item_section(child) {
-                    return Some(found);
-                }
-            }
-            None
-        }
-        Value::Array(arr) => arr.iter().find_map(find_comments_item_section),
-        _ => None,
-    }
+fn find_comments_item_section<'a, J: Json<'a>>(val: J) -> Option<J> {
+    val.find(const { &Keys::new(["itemSectionRenderer"]) }, |[section]| {
+        section.filter(|section| {
+            section
+                .get("sectionIdentifier")
+                .or_else(|| section.get("targetId"))
+                .and_then(J::as_str)
+                .is_some_and(|id| id == "comment-item-section" || id == "comments-section")
+        })
+    })
 }
 
-fn find_object_by_key<'a>(val: &'a Value, target_key: &str) -> Option<&'a Value> {
-    match val {
-        Value::Object(map) => {
-            if let Some(found) = map.get(target_key) {
-                return Some(found);
-            }
-            for child in map.values() {
-                if let Some(found) = find_object_by_key(child, target_key) {
-                    return Some(found);
-                }
-            }
-            None
-        }
-        Value::Array(arr) => arr
-            .iter()
-            .find_map(|child| find_object_by_key(child, target_key)),
-        _ => None,
-    }
+fn find_object_by_key<'a, J: Json<'a>>(val: J, target_key: &'static str) -> Option<J> {
+    val.find(&Keys::new([target_key]), |[found]| found)
 }
 
-fn extract_raw_text(node: Option<&Value>) -> Option<String> {
+fn extract_raw_text<'a, J: Json<'a>>(node: Option<J>) -> Option<Cow<'a, str>> {
     let val = node?;
     if let Some(s) = val.as_str() {
-        return Some(s.to_string());
+        return Some(Cow::Borrowed(s));
     }
-    if let Some(simple) = val.get("simpleText").and_then(Value::as_str) {
-        return Some(simple.to_string());
+    let [simple, content, runs] = val.pick(const { &Keys::new(["simpleText", "content", "runs"]) });
+    if let Some(text) = simple
+        .and_then(J::as_str)
+        .or_else(|| content.and_then(J::as_str))
+    {
+        return Some(Cow::Borrowed(text));
     }
-    if let Some(content) = val.get("content").and_then(Value::as_str) {
-        return Some(content.to_string());
-    }
-    if let Some(runs) = val.get("runs").and_then(Value::as_array) {
-        let joined: String = runs
-            .iter()
-            .filter_map(|r| r.get("text").and_then(Value::as_str))
-            .collect();
-        if !joined.is_empty() {
-            return Some(joined);
+    let mut joined = Cow::Borrowed("");
+    for run in runs?.as_array()? {
+        if let Some(text) = run.get("text").and_then(J::as_str) {
+            joined += text;
         }
     }
-    None
+    (!joined.is_empty()).then_some(joined)
 }
 
-fn extract_single_line_text(node: Option<&Value>) -> Option<String> {
+fn extract_single_line_text<'a>(node: Option<impl Json<'a>>) -> Option<String> {
     extract_raw_text(node)
         .map(|s| sanitize_display_text(&s))
         .filter(|s| !s.is_empty())
 }
 
-fn extract_multiline_text(node: Option<&Value>) -> Option<String> {
+fn extract_multiline_text<'a>(node: Option<impl Json<'a>>) -> Option<String> {
     extract_raw_text(node)
         .map(|s| sanitize_multiline_text(&s))
         .filter(|s| !s.is_empty())
@@ -1447,13 +1385,12 @@ fn normalize_url(raw: &str) -> Option<String> {
     }
 }
 
-fn extract_largest_thumbnail_url(node: Option<&Value>) -> Option<String> {
-    let arr = node?.as_array()?;
-    let best = arr
-        .iter()
+fn extract_largest_thumbnail_url<'a, J: Json<'a>>(node: Option<J>) -> Option<String> {
+    let best = node?
+        .as_array()?
         .filter_map(|t| {
-            let url = t.get("url").and_then(Value::as_str)?;
-            let w = t.get("width").and_then(Value::as_u64).unwrap_or(0);
+            let url = t.get("url").and_then(J::as_str)?;
+            let w = t.get("width").and_then(J::as_u64).unwrap_or(0);
             Some((w, url))
         })
         .max_by_key(|(w, _)| *w)

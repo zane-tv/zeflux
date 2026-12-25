@@ -1,8 +1,11 @@
 use crate::icons::{render_icon, IconKind};
 use crate::loading::{render_liquid_arc_spinner, render_track_list_skeleton};
+use crate::shared_list::Entry;
 use crate::state::{ContextMenuOrigin, LibraryTab, ScrollTarget, SortMenuTarget, ZefluxAppShell};
-use crate::text::clean_clamp;
+use crate::text::{clean_clamp, DEFAULT_LINE_HEIGHT};
 use crate::tooltip::zeflux_tooltip;
+use crate::views::lists::SortedList;
+use crate::views::row_window::{ListViewport, RowWindow};
 use crate::views::{
     downloads_sort_label, feed_sort_label, history_sort_label, inner_content_w,
     is_scrolled_past_top_threshold, local_library_sort_label, playlist_list_sort_label,
@@ -13,12 +16,12 @@ use gpui::{
     canvas, div, img, point, prelude::*, px, rgba, Context, ElementInputHandler, FontWeight,
     MouseButton, ObjectFit, SharedString,
 };
+use std::ops::Range;
 use zeflux_core::{
-    model::format_duration, sort_download_indices, sort_history_indices,
-    sort_media_indices_by_feed, sort_media_indices_by_local, sort_media_indices_by_playlist_track,
-    sort_playlist_indices, sort_subscription_indices, DownloadStatus, DownloadsSort, FeedSort,
-    HistorySort, LocalLibrarySort, MediaItem, MediaSource, PlaybackMode, PlaylistListSort,
-    PlaylistTrackSort, SubscriptionSort, ZefluxPalette,
+    model::format_duration, sort_playlist_indices, ChannelSubscription, DownloadRecord,
+    DownloadStatus, DownloadsSort, FeedSort, HistoryEntry, HistorySort, LocalLibrarySort,
+    MediaItem, MediaSource, PlaybackMode, PlaylistListSort, PlaylistTrackSort, SubscriptionSort,
+    ZefluxPalette,
 };
 
 /// Render the local SQLite Library View (History, Downloads, Playlists, Subscriptions, Local)
@@ -237,7 +240,6 @@ pub fn render_library_view(
                             }
                             LibraryTab::WatchLater => render_synced_media_tab(
                                 shell,
-                                &shell.watch_later_items,
                                 PlaybackMode::CinemaVideo,
                                 false,
                                 SortMenuTarget::LibraryWatchLater,
@@ -249,7 +251,6 @@ pub fn render_library_view(
                             .into_any_element(),
                             LibraryTab::LikedMusic => render_synced_media_tab(
                                 shell,
-                                &shell.liked_music_items,
                                 PlaybackMode::AudioStudio,
                                 true,
                                 SortMenuTarget::LibraryLikedMusic,
@@ -307,11 +308,7 @@ fn render_history_tab(
     let s = shell.strings();
     let pal = *palette;
     let active_sort = shell.library_sorts.history;
-    let sorted_history: Vec<zeflux_core::HistoryEntry> =
-        sort_history_indices(&shell.history, active_sort)
-            .into_iter()
-            .map(|idx| shell.history[idx].clone())
-            .collect();
+    let history = &shell.lists.history;
 
     div()
         .w_full()
@@ -361,25 +358,26 @@ fn render_history_tab(
                 ),
         )
         .child({
-            let hist_len = sorted_history.len();
+            let hist_len = history.len();
             let s = shell.strings();
             let pal_copy = *palette;
             let grid_mode = cols >= 2;
-            let rows: Vec<Vec<(usize, zeflux_core::HistoryEntry)>> = sorted_history
-                .into_iter()
-                .enumerate()
-                .collect::<Vec<_>>()
-                .chunks(cols.max(1))
-                .map(|c| c.to_vec())
-                .collect();
+            let cols = cols.max(1);
+            let gap = if grid_mode { 10.0 } else { 0.0 };
+            let rows = library_rows(shell, "history", cols, hist_len, gap, |_| 64.0);
+            for entry in rows.nearby().flat_map(|row| row_cells(row, cols, hist_len)).filter_map(|i| history.get(i)) {
+                let url = ZefluxAppShell::effective_thumbnail_url(&entry.item);
+                warm_row_art(shell, url.as_deref(), entry.item.is_music);
+            }
 
             let build_row = |idx: usize,
-                             entry: zeflux_core::HistoryEntry,
+                             entry: Entry<HistoryEntry>,
                              cx: &mut Context<ZefluxAppShell>| {
-                let item_play = entry.item.clone();
-                let item_ctx = entry.item.clone();
+                let entry_play = entry.clone();
+                let entry_ctx = entry.clone();
+                let entry_rm = entry.clone();
                 let resume_sec = entry.position_sec;
-                let item_id = entry.item.id.clone();
+                let item_id = &entry.item.id;
                 let is_audio = entry.item.is_music;
                 let default_mode = if is_audio {
                     PlaybackMode::AudioStudio
@@ -426,7 +424,7 @@ fn render_history_tab(
                         cx.listener(move |shell, ev: &gpui::MouseDownEvent, _, cx| {
                             cx.stop_propagation();
                             shell.open_context_menu(
-                                item_ctx.clone(),
+                                entry_ctx.item.clone(),
                                 ev.position,
                                 ContextMenuOrigin::History,
                                 (resume_sec >= 1.0).then_some(resume_sec),
@@ -436,7 +434,7 @@ fn render_history_tab(
                     )
                     .on_click(cx.listener(move |shell, _, _, cx| {
                         let mode = shell.mode_for_track_switch(default_mode);
-                        shell.play_item(item_play.clone(), mode, true, cx);
+                        shell.play_item(entry_play.item.clone(), mode, true, cx);
                         if resume_sec > 2.0 {
                             shell.seek_to(resume_sec, cx);
                         }
@@ -516,7 +514,7 @@ fn render_history_tab(
                                     .line_clamp(1)
                                     .text_size(px(11.5))
                                     .text_color(pal_copy.text_muted)
-                                    .child(entry.item.channel),
+                                    .child(entry.item.channel.clone()),
                             ),
                     )
                     .when(!grid_mode, |r| {
@@ -551,7 +549,7 @@ fn render_history_tab(
                             })
                             .on_click(cx.listener(move |shell, _, _, cx| {
                                 cx.stop_propagation();
-                                shell.delete_history_entry(&item_id, cx);
+                                shell.delete_history_entry(&entry_rm.item.id, cx);
                             }))
                             .child("×"),
                     )
@@ -564,20 +562,18 @@ fn render_history_tab(
                     .flex()
                     .flex_col()
                     .gap(px(10.0))
-                    .children(rows.into_iter().map(|row_items| {
-                        let missing = cols.saturating_sub(row_items.len());
+                    .children(rows.children(|row| {
+                        let cells = row_cells(row, cols, hist_len);
+                        let missing = cols - cells.len();
                         div()
                             .w_full()
                             .min_w_0()
                             .flex()
                             .flex_row()
                             .gap(px(12.0))
-                            .children(
-                                row_items
-                                    .into_iter()
-                                    .map(|(idx, entry)| build_row(idx, entry, cx))
-                                    .collect::<Vec<_>>(),
-                            )
+                            .children(cells.filter_map(|idx| {
+                                Some(build_row(idx, history.entry(idx)?, cx))
+                            }))
                             .children((0..missing).map(|_| div().flex_1().min_w_0()))
                     }))
                     .into_any_element()
@@ -590,16 +586,74 @@ fn render_history_tab(
                     .border_color(palette.border_hairline)
                     .flex()
                     .flex_col()
-                    .children(
-                        rows.into_iter()
-                            .flatten()
-                            .map(|(idx, entry)| build_row(idx, entry, cx))
-                            .collect::<Vec<_>>(),
-                    )
+                    .children(rows.children(|idx| match history.entry(idx) {
+                        Some(entry) => build_row(idx, entry, cx),
+                        None => div().id("hist-row-gone"),
+                    }))
                     .into_any_element()
             }
         })
         .into_any_element()
+}
+
+/// Rows of a library list: cells `row * cols..` in reading order.
+fn row_cells(row: usize, cols: usize, len: usize) -> Range<usize> {
+    row * cols..((row + 1) * cols).min(len)
+}
+
+/// Window over one of the lists in the shared Library scroll container. The controls above each of
+/// them have a fixed height, so the tab alone identifies their position.
+fn library_rows(
+    shell: &ZefluxAppShell,
+    tab: &'static str,
+    cols: usize,
+    len: usize,
+    gap: f32,
+    height: impl Fn(usize) -> f32,
+) -> RowWindow {
+    let view = ListViewport::new(&shell.library_scroll, shell.view_size, (tab, cols));
+    shell.lists.library_anchor.window(&view, len.div_ceil(cols), gap, height)
+}
+
+fn warm_row_art(shell: &ZefluxAppShell, url: Option<&str>, circle: bool) {
+    if circle {
+        shell.warm_circle(url);
+    } else {
+        shell.warm_thumbnail(url);
+    }
+}
+
+/// Exact height of a download row: 12px padding, the title over the status line, a hairline above
+/// every row but the first, and the progress bar while the job is active.
+fn download_row_h(idx: usize, active: bool) -> f32 {
+    let title = 13.5 * DEFAULT_LINE_HEIGHT;
+    let status = (11.5 * DEFAULT_LINE_HEIGHT).max(10.0 * DEFAULT_LINE_HEIGHT + 2.0);
+    24.0 + (title + 2.0 + status)
+        + if idx > 0 { 1.0 } else { 0.0 }
+        + if active { 8.0 + 3.0 } else { 0.0 }
+}
+
+fn download_media_item(job: &DownloadRecord) -> MediaItem {
+    MediaItem {
+        id: job.media_id.clone(),
+        source: match &job.output_path {
+            Some(path) => MediaSource::LocalFile(path.clone()),
+            None => MediaSource::YouTube(job.media_id.clone()),
+        },
+        title: job.title.clone(),
+        channel: job.channel.clone(),
+        channel_id: None,
+        channel_avatar_url: None,
+        duration_sec: 0.0,
+        thumbnail_url: job.thumbnail_url.clone(),
+        view_count: None,
+        published_text: None,
+        is_live: false,
+        is_music: job.kind.is_audio_only(),
+        audio_stream: None,
+        video_stream: None,
+        chapters: Vec::new(),
+    }
 }
 
 fn render_downloads_tab(
@@ -636,7 +690,14 @@ fn render_downloads_tab(
     let s = shell.strings();
     let pal_copy = *palette;
     let active_sort = shell.library_sorts.downloads;
-    let dl_indices = sort_download_indices(&shell.downloads, active_sort);
+    let downloads = &shell.lists.downloads;
+    let rows = library_rows(shell, "downloads", 1, downloads.len(), 0.0, |idx| {
+        let active = downloads.get(idx).is_some_and(|job| job.status.is_active());
+        download_row_h(idx, active)
+    });
+    for job in rows.nearby().filter_map(|idx| downloads.get(idx)) {
+        warm_row_art(shell, job.thumbnail_url.as_deref(), job.kind.is_audio_only());
+    }
 
     div()
         .w_full()
@@ -676,12 +737,15 @@ fn render_downloads_tab(
                 .border_color(palette.border_hairline)
                 .flex()
                 .flex_col()
-                .children(dl_indices.into_iter().enumerate().map(move |(idx, orig_idx)| {
-                    let job = &shell.downloads[orig_idx];
-            let job_id_cancel = job.id.clone();
-            let job_id_del = job.id.clone();
+                .children(rows.children(|idx| {
+            let Some(job) = downloads.entry(idx) else {
+                return div().id("dl-row-gone");
+            };
+            let job_cancel = job.clone();
+            let job_del = job.clone();
             let job_play = job.clone();
-            let path_finder = job.output_path.clone();
+            let job_finder = job.clone();
+            let job_ctx = job.clone();
             let is_active = job.status.is_active();
             let is_completed = job.status == DownloadStatus::Completed && job.output_path.is_some();
             let pct = job.progress_pct.clamp(0.0, 100.0);
@@ -691,28 +755,6 @@ fn render_downloads_tab(
             } else {
                 shell.thumbnail_image(job.thumbnail_url.as_deref())
             };
-            let ctx_item = MediaItem {
-                id: job.media_id.clone(),
-                source: if let Some(ref path) = job.output_path {
-                    MediaSource::LocalFile(path.clone())
-                } else {
-                    MediaSource::YouTube(job.media_id.clone())
-                },
-                title: job.title.clone(),
-                channel: job.channel.clone(),
-                channel_id: None,
-                channel_avatar_url: None,
-                duration_sec: 0.0,
-                thumbnail_url: job.thumbnail_url.clone(),
-                view_count: None,
-                published_text: None,
-                is_live: false,
-                is_music: is_audio,
-                audio_stream: None,
-                video_stream: None,
-                chapters: Vec::new(),
-            };
-
             let status_detail = match &job.status {
                 DownloadStatus::Downloading => {
                     let mut parts = vec![format!("{pct:.0}%")];
@@ -750,7 +792,7 @@ fn render_downloads_tab(
                     cx.listener(move |shell, ev: &gpui::MouseDownEvent, _, cx| {
                         cx.stop_propagation();
                         shell.open_context_menu(
-                            ctx_item.clone(),
+                            download_media_item(&job_ctx),
                             ev.position,
                             ContextMenuOrigin::General,
                             None,
@@ -887,7 +929,7 @@ fn render_downloads_tab(
                                             .child("Play"),
                                     )
                                 })
-                                .when_some(path_finder, |r, path| {
+                                .when(job.output_path.is_some(), |r| {
                                     r.child(
                                         div()
                                             .id(SharedString::from(format!("dl-finder-{}", job.id)))
@@ -906,7 +948,9 @@ fn render_downloads_tab(
                                                 zeflux_tooltip(s.tt_reveal_finder, None, pal_copy, cx)
                                             })
                                             .on_click(cx.listener(move |shell, _, _, _| {
-                                                shell.reveal_download(&path);
+                                                if let Some(path) = &job_finder.output_path {
+                                                    shell.reveal_download(path);
+                                                }
                                             }))
                                             .child("Finder"),
                                     )
@@ -930,7 +974,7 @@ fn render_downloads_tab(
                                                 zeflux_tooltip(s.cancel, None, pal_copy, cx)
                                             })
                                             .on_click(cx.listener(move |shell, _, _, cx| {
-                                                shell.cancel_download(&job_id_cancel, cx);
+                                                shell.cancel_download(&job_cancel.id, cx);
                                             }))
                                             .child("Cancel"),
                                     )
@@ -952,7 +996,7 @@ fn render_downloads_tab(
                                                 zeflux_tooltip(s.tt_delete, None, pal_copy, cx)
                                             })
                                             .on_click(cx.listener(move |shell, _, _, cx| {
-                                                shell.delete_download(&job_id_del, cx);
+                                                shell.delete_download(&job_del.id, cx);
                                             }))
                                             .child("×"),
                                     )
@@ -1950,6 +1994,7 @@ fn render_playlist_detail_panel(
     let pal_copy = *palette;
 
     // Resolve active view: Remote YouTube Playlist Preview OR Local Playlist
+    let no_tracks = SortedList::default();
     let (
         title,
         subtitle,
@@ -1985,7 +2030,7 @@ fn render_playlist_detail_panel(
                     s.youtube_badge
                 }),
                 cover,
-                cached.items.clone(),
+                &shell.lists.tracks,
                 true,
                 Some(cached.playlist_id.clone()),
                 None,
@@ -2005,7 +2050,7 @@ fn render_playlist_detail_panel(
                 s.loading_playlist.to_string(),
                 Some(s.youtube_badge),
                 cover,
-                Vec::new(),
+                &no_tracks,
                 true,
                 Some(rid.clone()),
                 None,
@@ -2034,7 +2079,7 @@ fn render_playlist_detail_panel(
                     None
                 },
                 cover,
-                shell.selected_playlist_items.clone(),
+                &shell.lists.tracks,
                 false,
                 None,
                 Some(pl.id.clone()),
@@ -2080,17 +2125,21 @@ fn render_playlist_detail_panel(
     let track_sort = shell.library_sorts.playlist_tracks;
     let loading_phase = shell.loading_anim_phase;
     let reduced_motion = shell.is_reduced_motion();
-    // Apply non-destructive track sort BEFORE cloning Play All / Shuffle / Queue / Download All
-    // so Play All (`Phát tất cả`) queues tracks in the exact active sorted order (#412)!
-    let tracks: Vec<MediaItem> = sort_media_indices_by_playlist_track(&tracks, track_sort)
-        .into_iter()
-        .map(|idx| tracks[idx].clone())
-        .collect();
+    // Play All, Shuffle, Queue and Download All act on the tracks in the order shown (#412)
     let has_tracks = !tracks.is_empty();
     let tracks_play = tracks.clone();
     let tracks_shuffle = tracks.clone();
     let tracks_queue = tracks.clone();
     let tracks_dl = tracks.clone();
+    let rows = shell.lists.tracks_anchor.window(
+        &ListViewport::new(&shell.playlist_tracks_scroll, shell.view_size, content_width.to_bits()),
+        tracks.len(),
+        0.0,
+        |_| 56.0,
+    );
+    for item in rows.nearby().filter_map(|idx| tracks.get(idx)) {
+        warm_row_art(shell, item.thumbnail_url.as_deref(), item.is_music);
+    }
     let right_pane_w = (content_width - 56.0 - 236.0 - 16.0 - 2.0).max(260.0);
     let show_tracks_back_to_top = is_scrolled_past_top_threshold(&shell.playlist_tracks_scroll);
 
@@ -2228,7 +2277,7 @@ fn render_playlist_detail_panel(
                                     .whitespace_nowrap()
                                     .cursor_pointer()
                                     .on_click(cx.listener(move |shell, _, _, cx| {
-                                        shell.play_playlist_tracks(tracks_play.clone(), false, cx);
+                                        shell.play_playlist_tracks(tracks_play.to_vec(), false, cx);
                                     }))
                                     .child(render_icon(IconKind::Play, px(11.5), palette.cta_text))
                                     .child(s.play_all),
@@ -2253,7 +2302,7 @@ fn render_playlist_detail_panel(
                                     .hover(|st| st.bg(palette.plate))
                                     .on_click(cx.listener(move |shell, _, _, cx| {
                                         shell.play_playlist_tracks(
-                                            tracks_shuffle.clone(),
+                                            tracks_shuffle.to_vec(),
                                             true,
                                             cx,
                                         );
@@ -2283,7 +2332,7 @@ fn render_playlist_detail_panel(
                                     .cursor_pointer()
                                     .hover(|st| st.bg(palette.plate))
                                     .on_click(cx.listener(move |shell, _, _, cx| {
-                                        shell.enqueue_playlist_tracks(&tracks_queue, cx);
+                                        shell.enqueue_playlist_tracks(&tracks_queue.to_vec(), cx);
                                     }))
                                     .child(render_icon(
                                         IconKind::QueueAdd,
@@ -2310,7 +2359,7 @@ fn render_playlist_detail_panel(
                                     .cursor_pointer()
                                     .hover(|st| st.bg(palette.plate))
                                     .on_click(cx.listener(move |shell, _, _, cx| {
-                                        shell.download_playlist_tracks(&tracks_dl, cx);
+                                        shell.download_playlist_tracks(&tracks_dl.to_vec(), cx);
                                     }))
                                     .child(render_icon(
                                         IconKind::Download,
@@ -2516,13 +2565,14 @@ fn render_playlist_detail_panel(
         // Track Rows
         .children({
             let pl_len = tracks.len();
-            tracks
-                .iter()
-                .enumerate()
-                .map(|(idx, item)| {
+            rows.children(|idx| {
+                    let Some(item) = tracks.entry(idx) else {
+                        return div().id("pl-item-gone");
+                    };
                     let play_item = item.clone();
                     let ctx_item = item.clone();
-                    let item_id = item.id.clone();
+                    let rm_item = item.clone();
+                    let item_id = &item.id;
                     let local_id_for_row = local_id_opt.clone();
                     let is_audio = item.is_music;
                     let default_mode = if is_audio {
@@ -2563,7 +2613,7 @@ fn render_playlist_detail_panel(
                                         None => ContextMenuOrigin::General,
                                     };
                                     shell.open_context_menu(
-                                        ctx_item.clone(),
+                                        MediaItem::clone(&ctx_item),
                                         ev.position,
                                         origin,
                                         None,
@@ -2574,7 +2624,7 @@ fn render_playlist_detail_panel(
                         )
                         .on_click(cx.listener(move |shell, _, _, cx| {
                             let mode = shell.mode_for_track_switch(default_mode);
-                            shell.play_item(play_item.clone(), mode, true, cx);
+                            shell.play_item(MediaItem::clone(&play_item), mode, true, cx);
                         }))
                         .child(if is_audio {
                             div()
@@ -2660,7 +2710,7 @@ fn render_playlist_detail_panel(
                                     })
                                     .on_click(cx.listener(move |shell, _, _, cx| {
                                         cx.stop_propagation();
-                                        shell.remove_item_from_playlist(&pid, &item_id, cx);
+                                        shell.remove_item_from_playlist(&pid, &rm_item.id, cx);
                                     }))
                                     .child("×"),
                             )
@@ -2756,15 +2806,13 @@ fn render_subscriptions_tab(
 
     let grid_mode = cols >= 2;
     let active_sort = shell.library_sorts.subscriptions;
-    let sorted_subs: Vec<zeflux_core::ChannelSubscription> =
-        sort_subscription_indices(&shell.subscriptions, active_sort)
-            .into_iter()
-            .map(|idx| shell.subscriptions[idx].clone())
-            .collect();
-    let rows: Vec<Vec<zeflux_core::ChannelSubscription>> = sorted_subs
-        .chunks(cols.max(1))
-        .map(|c| c.to_vec())
-        .collect();
+    let subs = &shell.lists.subscriptions;
+    let cols = cols.max(1);
+    let rows = library_rows(shell, "subscriptions", cols, subs.len(), 10.0, |_| 62.0);
+    for sub in rows.nearby().flat_map(|row| row_cells(row, cols, subs.len())).filter_map(|i| subs.get(i)) {
+        let url = ZefluxAppShell::normalize_https_url(sub.avatar_url.as_deref());
+        shell.warm_avatar(url.as_deref());
+    }
     let pal = *palette;
 
     div()
@@ -2797,17 +2845,19 @@ fn render_subscriptions_tab(
                     }),
                 )),
         )
-        .children(rows.into_iter().map(|row_subs| {
-            let missing = cols.saturating_sub(row_subs.len());
+        .children(rows.children(|row| {
+            let cells = row_cells(row, cols, subs.len());
+            let missing = cols - cells.len();
             div()
                 .w_full()
                 .min_w_0()
                 .flex()
                 .flex_row()
                 .gap(px(12.0))
-                .children(row_subs.into_iter().map(|sub| {
-                    let cid = sub.channel_id.clone();
+                .children(cells.filter_map(|idx| subs.entry(idx)).map(|sub| {
+                    let cid = &sub.channel_id;
                     let sub_open = sub.clone();
+                    let sub_remove = sub.clone();
                     let avatar_url =
                         ZefluxAppShell::normalize_https_url(sub.avatar_url.as_deref());
                     let avatar_img = shell.thumbnail_avatar(avatar_url.as_deref());
@@ -2838,7 +2888,7 @@ fn render_subscriptions_tab(
                         .cursor_pointer()
                         .hover(|st| st.border_color(pal.border_strong).bg(pal.plate))
                         .on_click(cx.listener(move |shell, _, _, cx| {
-                            shell.open_channel(sub_open.clone(), cx);
+                            shell.open_channel(ChannelSubscription::clone(&sub_open), cx);
                         }))
                         .child(
                             div()
@@ -2915,7 +2965,7 @@ fn render_subscriptions_tab(
                                 .items_center()
                                 .on_click(cx.listener(move |shell, _, _, cx| {
                                     cx.stop_propagation();
-                                    shell.remove_subscription(&cid, cx);
+                                    shell.remove_subscription(&sub_remove.channel_id, cx);
                                 }))
                                 .child(s.unsubscribe),
                         )
@@ -2928,7 +2978,6 @@ fn render_subscriptions_tab(
 #[allow(clippy::too_many_arguments)]
 fn render_synced_media_tab(
     shell: &ZefluxAppShell,
-    items: &[MediaItem],
     default_mode: PlaybackMode,
     square_art: bool,
     sort_target: SortMenuTarget,
@@ -2985,6 +3034,7 @@ fn render_synced_media_tab(
             .into_any_element();
     }
 
+    let items = &shell.lists.synced;
     if items.is_empty() {
         return div()
             .w_full()
@@ -3025,14 +3075,13 @@ fn render_synced_media_tab(
     }
 
     let grid_mode = cols >= 2;
-    let sorted_items: Vec<MediaItem> = sort_media_indices_by_feed(items, active_sort)
-        .into_iter()
-        .map(|idx| items[idx].clone())
-        .collect();
-    let rows: Vec<Vec<MediaItem>> = sorted_items
-        .chunks(cols.max(1))
-        .map(|c| c.to_vec())
-        .collect();
+    let cols = cols.max(1);
+    let tab = if square_art { "liked" } else { "watch-later" };
+    let rows = library_rows(shell, tab, cols, items.len(), 10.0, |_| 64.0);
+    for item in rows.nearby().flat_map(|row| row_cells(row, cols, items.len())).filter_map(|i| items.get(i)) {
+        let url = ZefluxAppShell::effective_thumbnail_url(item);
+        warm_row_art(shell, url.as_deref(), square_art);
+    }
     let pal = *palette;
     let sort_pill_id = if square_art {
         "lib-liked-music-sort-pill"
@@ -3106,15 +3155,16 @@ fn render_synced_media_tab(
                         }),
                 ),
         )
-        .children(rows.into_iter().map(|row_items| {
-            let missing = cols.saturating_sub(row_items.len());
+        .children(rows.children(|row| {
+            let cells = row_cells(row, cols, items.len());
+            let missing = cols - cells.len();
             div()
                 .w_full()
                 .min_w_0()
                 .flex()
                 .flex_row()
                 .gap(px(12.0))
-                .children(row_items.into_iter().map(|item| {
+                .children(cells.filter_map(|idx| items.entry(idx)).map(|item| {
                     let eff_url = ZefluxAppShell::effective_thumbnail_url(&item);
                     let thumb = if square_art {
                         shell.thumbnail_circle(eff_url.as_deref())
@@ -3124,7 +3174,7 @@ fn render_synced_media_tab(
                     let play_item = item.clone();
                     let radio_item = item.clone();
                     let ctx_item = item.clone();
-                    let id = item.id.clone();
+                    let id = &item.id;
 
                     div()
                         .id(SharedString::from(format!("lib-sync-{id}")))
@@ -3148,7 +3198,7 @@ fn render_synced_media_tab(
                             cx.listener(move |shell, ev: &gpui::MouseDownEvent, _, cx| {
                                 cx.stop_propagation();
                                 shell.open_context_menu(
-                                    ctx_item.clone(),
+                                    MediaItem::clone(&ctx_item),
                                     ev.position,
                                     ContextMenuOrigin::General,
                                     None,
@@ -3158,7 +3208,7 @@ fn render_synced_media_tab(
                         )
                         .on_click(cx.listener(move |shell, _, _, cx| {
                             let mode = shell.mode_for_track_switch(default_mode);
-                            shell.play_item(play_item.clone(), mode, true, cx);
+                            shell.play_item(MediaItem::clone(&play_item), mode, true, cx);
                         }))
                         .child(if square_art {
                             div()
@@ -3359,15 +3409,9 @@ fn render_local_tab(
         .when(!shell.local_items.is_empty(), |col| {
             let s = shell.strings();
             let active_sort = shell.library_sorts.local;
-            let sorted_local: Vec<MediaItem> =
-                sort_media_indices_by_local(&shell.local_items, active_sort)
-                    .into_iter()
-                    .map(|idx| shell.local_items[idx].clone())
-                    .collect();
-            let rows: Vec<Vec<MediaItem>> = sorted_local
-                .chunks(cols.max(1))
-                .map(|c| c.to_vec())
-                .collect();
+            let items = &shell.lists.local;
+            let cols = cols.max(1);
+            let rows = library_rows(shell, "local", cols, items.len(), 10.0, |_| 60.0);
             let pal = *palette;
             col.child(
                 div()
@@ -3400,15 +3444,16 @@ fn render_local_tab(
                     .flex()
                     .flex_col()
                     .gap(px(10.0))
-                    .children(rows.into_iter().map(|row_items| {
-                        let missing = cols.saturating_sub(row_items.len());
+                    .children(rows.children(|row| {
+                        let cells = row_cells(row, cols, items.len());
+                        let missing = cols - cells.len();
                         div()
                             .w_full()
                             .min_w_0()
                             .flex()
                             .flex_row()
                             .gap(px(12.0))
-                            .children(row_items.into_iter().map(|item| {
+                            .children(cells.filter_map(|idx| items.entry(idx)).map(|item| {
                                 let play_item = item.clone();
                                 let ctx_item = item.clone();
                                 let is_video_file = item.video_stream.is_some();
@@ -3417,7 +3462,7 @@ fn render_local_tab(
                                 } else {
                                     PlaybackMode::AudioStudio
                                 };
-                                let id = item.id.clone();
+                                let id = &item.id;
 
                                 div()
                                     .id(SharedString::from(format!("local-row-{id}")))
@@ -3442,7 +3487,7 @@ fn render_local_tab(
                                             move |shell, ev: &gpui::MouseDownEvent, _, cx| {
                                                 cx.stop_propagation();
                                                 shell.open_context_menu(
-                                                    ctx_item.clone(),
+                                                    MediaItem::clone(&ctx_item),
                                                     ev.position,
                                                     ContextMenuOrigin::General,
                                                     None,
@@ -3453,7 +3498,7 @@ fn render_local_tab(
                                     )
                                     .on_click(cx.listener(move |shell, _, _, cx| {
                                         let mode = shell.mode_for_track_switch(default_mode);
-                                        shell.play_item(play_item.clone(), mode, true, cx);
+                                        shell.play_item(MediaItem::clone(&play_item), mode, true, cx);
                                     }))
                                     .child(if is_video_file {
                                         div()
@@ -3503,7 +3548,7 @@ fn render_local_tab(
                                                     .text_size(px(13.0))
                                                     .font_weight(FontWeight::MEDIUM)
                                                     .text_color(pal.text_primary)
-                                                    .child(item.title),
+                                                    .child(item.title.clone()),
                                             )
                                             .child(
                                                 div()
@@ -3512,7 +3557,7 @@ fn render_local_tab(
                                                     .line_clamp(1)
                                                     .text_size(px(11.5))
                                                     .text_color(pal.text_muted)
-                                                    .child(item.channel),
+                                                    .child(item.channel.clone()),
                                             ),
                                     )
                                     .child(

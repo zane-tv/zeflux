@@ -2,7 +2,7 @@
  * Zeflux — WebGL2 GLSL Fragment Shader Visualizers & High-DPI Canvas Renderers
  * Exposes classic browser global: window.ZefluxVisuals (no ES module syntax)
  *
- * Modes: 'orb' | 'silk' | 'contour' | 'cinema' | 'lyrics'
+ * Modes: 'orb' | 'contour' | 'cinema' | 'lyrics'
  * Helpers: renderWaveformScrubber, renderMiniOrb, renderMiniBars, getAmbientGlowColor
  */
 (function (global) {
@@ -403,113 +403,7 @@
   ].join('\n');
 
   // -------------------------------------------------------------------------
-  // SHADER 2: Silk Harmonic Ribbon (7 Layered Optical Silk Strands)
-  // -------------------------------------------------------------------------
-  var FRAG_SILK = FRAG_COMMON + '\n' + [
-    'void main() {',
-    '  vec2 uv = gl_FragCoord.xy / uResolution;',
-    '  float aspect = uResolution.x / max(uResolution.y, 1.0);',
-    '  float x = uv.x * 2.0 - 1.0;',
-    '  float y = (uv.y * 2.0 - 1.0) * 0.92;',
-    '',
-    '  vec3 cA = mix(VIOLET_SPARK, uColorA, 0.45);',
-    '  vec3 cB = mix(EMBER_ORANGE, uColorB, 0.45);',
-    '  vec3 cC = mix(ROSE_HARM, uColorC, 0.48);',
-    '',
-    '  // Horizontal gallery margin envelope',
-    '  float envX = pow(smoothstep(1.06, 0.14, abs(x)), 1.2);',
-    '  float vocalLift = 1.0 + uVocal * 0.72 + uBeatPulse * 0.26;',
-    '  float shimmerVel = 1.0 + uTreble * 1.45 + uFlux * 0.9;',
-    '',
-    '  // Base Dual-Atmosphere canvas',
-    '  float centerGlow = exp(-(y * y * 4.5 + x * x * 1.2));',
-    '  vec3 bgLight = mix(EGGSHELL, mix(EGGSHELL, cA, 0.04), centerGlow);',
-    '  vec3 bgDark = OBSIDIAN + mix(cA, cC, 0.45) * centerGlow * (0.14 + uRms * 0.14);',
-    '',
-    '  vec3 lightAccum = bgLight;',
-    '  vec3 darkAccum = bgDark;',
-    '',
-    '  // 7 Bark-mapped translucent harmonic silk strands',
-    '  float strandEnergy[7];',
-    '  strandEnergy[0] = max(uSubBass, uBands[1]);',
-    '  strandEnergy[1] = max(uBass,    uBands[3]);',
-    '  strandEnergy[2] = max(uLowMid,  uBands[5]);',
-    '  strandEnergy[3] = max(uMid,     uBands[8]);',
-    '  strandEnergy[4] = max(uVocal,   uBands[10]);',
-    '  strandEnergy[5] = max(uTreble,  uBands[12]);',
-    '  strandEnergy[6] = max(uFlux * 0.75 + uRms * 0.45, uBands[14]);',
-    '',
-    '  for (int i = 0; i < 7; i++) {',
-    '    float fi = float(i);',
-    '    float normI = fi / 6.0;',
-    '    float energy = 0.16 + strandEnergy[i] * 0.95;',
-    '',
-    '    float freq1 = 1.45 + fi * 0.34;',
-    '    float freq2 = 2.85 + fi * 0.52;',
-    '    float phase = uTime * (0.58 + fi * 0.11) * (0.85 + 0.15 * shimmerVel) + fi * 1.18 + uSceneSeed;',
-    '',
-    '    float baseOffset = (normI - 0.5) * 0.34;',
-    '    float amp = (0.085 + energy * 0.24) * envX * vocalLift;',
-    '',
-    '    // Primary spline curve + twisted ribbon trailing edge',
-    '    float w1 = sin(x * freq1 * 2.1 + phase) * 0.62',
-    '             + sin(x * freq2 * 1.9 - phase * 0.74 + fi) * 0.28',
-    '             + cos(x * 6.2 + uTime * 2.1 * shimmerVel + fi * 2.0) * (0.04 + uTreble * 0.09);',
-    '    float y1 = baseOffset + w1 * amp;',
-    '',
-    '    float twistWidth = (0.032 + energy * 0.068 + uVocal * 0.032) * envX;',
-    '    float y2 = y1 + sin(x * (freq1 * 1.4 + 0.9) - phase * 0.62 + fi * 1.7) * twistWidth;',
-    '',
-    '    float yMin = min(y1, y2);',
-    '    float yMax = max(y1, y2);',
-    '    float span = max(yMax - yMin, 0.008);',
-    '',
-    '    // Silk satin body fill between twisted edges',
-    '    float inside = smoothstep(yMin - 0.008, yMin + 0.004, y) * (1.0 - smoothstep(yMax - 0.004, yMax + 0.008, y));',
-    '    float edgePos = clamp((y - yMin) / span, 0.0, 1.0);',
-    '    float silkFold = pow(abs(edgePos - 0.5) * 2.0, 1.35);',
-    '    float weave = 0.88 + 0.12 * sin(x * 46.0 + y * 24.0 - uTime * 3.5 + fi * 3.0);',
-    '    float veilAlpha = inside * (0.12 + 0.26 * silkFold) * weave * (0.6 + energy * 0.55) * envX;',
-    '',
-    '    // Razor-sharp optical core filaments along both silk hems',
-    '    float d1 = abs(y - y1);',
-    '    float d2 = abs(y - y2);',
-    '    float core1 = exp(-d1 * (165.0 - uBeatPulse * 35.0)) * (0.85 + energy * 0.75);',
-    '    float core2 = exp(-d2 * 210.0) * (0.42 + energy * 0.35);',
-    '    float bloom = exp(-d1 * 22.0) * (0.14 + energy * 0.22 + uBeatPulse * 0.14) * envX;',
-    '',
-    '    // Chromatic progression across strands & horizontal sweep',
-    '    float gradT = clamp(normI * 0.68 + (x * 0.5 + 0.5) * 0.38, 0.0, 1.0);',
-    '    vec3 strandCol = gradT < 0.5',
-    '      ? mix(cA, cC, gradT * 2.0)',
-    '      : mix(cC, cB, (gradT - 0.5) * 2.0);',
-    '',
-    '    // Editorial Light: rich translucent calligraphy ink-silk on Eggshell paper',
-    '    vec3 inkCol = mix(strandCol * 0.84, vec3(0.08, 0.09, 0.15), 0.16 * (1.0 - abs(normI - 0.5) * 2.0));',
-    '    float lightOpacity = clamp(veilAlpha * 0.85 + core1 * 0.72 + core2 * 0.35 + bloom * 0.18, 0.0, 0.88);',
-    '    lightAccum = mix(lightAccum, inkCol, lightOpacity);',
-    '    // Crisp ink-gloss highlight on core spine',
-    '    lightAccum = mix(lightAccum, strandCol, clamp(core1 * 0.45, 0.0, 0.5));',
-    '',
-    '    // Obsidian Cinema: luminous additive fiber-optic silk ribbons',
-    '    darkAccum += strandCol * (veilAlpha * 0.78 + bloom * 0.92);',
-    '    darkAccum += mix(strandCol, CHALK, 0.58) * (core1 * 0.78 + core2 * 0.35);',
-    '  }',
-    '',
-    '  darkAccum = filmicTone(darkAccum);',
-    '  vec3 col = mix(lightAccum, darkAccum, uAtmosphere);',
-    '',
-    '  // Subtle vignette & film grain',
-    '  float vig = smoothstep(1.32, 0.28, length((uv - 0.5) * vec2(1.0, 1.05)));',
-    '  col *= mix(1.0, 0.78 + 0.22 * vig, uAtmosphere);',
-    '  col += filmGrain(gl_FragCoord.xy, uTime) * mix(0.007, 0.028, uAtmosphere);',
-    '',
-    '  fragColor = vec4(clamp(col, 0.0, 1.0), 1.0);',
-    '}'
-  ].join('\n');
-
-  // -------------------------------------------------------------------------
-  // SHADER 3: Bauhaus Contour Field (Screen-Space fwidth Topographic Rings)
+  // SHADER 2: Bauhaus Contour Field (Screen-Space fwidth Topographic Rings)
   // -------------------------------------------------------------------------
   var FRAG_CONTOUR = FRAG_COMMON + '\n' + [
     'float fbmContour(vec2 p, float t) {',
@@ -616,7 +510,7 @@
   ].join('\n');
 
   // -------------------------------------------------------------------------
-  // SHADER 4: Anamorphic Cinema Motion-Art Stage (A24 / Cercle Film Optics)
+  // SHADER 3: Anamorphic Cinema Motion-Art Stage (A24 / Cercle Film Optics)
   // -------------------------------------------------------------------------
   var FRAG_CINEMA = FRAG_COMMON + '\n' + [
     'float hash21(vec2 p) {',
@@ -755,7 +649,7 @@
   ].join('\n');
 
   // -------------------------------------------------------------------------
-  // SHADER 5: Kinetic Lyrics Atmospheric Optical Backdrop (High-Contrast Refined)
+  // SHADER 4: Kinetic Lyrics Atmospheric Optical Backdrop (High-Contrast Refined)
   // -------------------------------------------------------------------------
   var FRAG_LYRICS = FRAG_COMMON + '\n' + [
     'void main() {',
@@ -902,7 +796,6 @@
 
     var sources = {
       orb: FRAG_ORB,
-      silk: FRAG_SILK,
       contour: FRAG_CONTOUR,
       cinema: FRAG_CINEMA,
       lyrics: FRAG_LYRICS
@@ -1066,31 +959,6 @@
     ctx.fillStyle = rgb01ToCss(bg);
     ctx.fillRect(0, 0, w, h);
 
-    if (stageState.mode === 'silk') {
-      ctx.save();
-      ctx.globalCompositeOperation = atm > 0.5 ? 'lighter' : 'source-over';
-      var energies = [metrics.subBass, metrics.bass, metrics.lowMid, metrics.mid, metrics.vocal, metrics.treble, metrics.rms];
-      for (var s = 0; s < 7; s++) {
-        var frac = s / 6;
-        var col = frac < 0.5 ? lerpRgb01(pA, pC, frac * 2) : lerpRgb01(pC, pB, (frac - 0.5) * 2);
-        var amp = (0.06 + (energies[s] || 0.1) * 0.18) * h;
-        var yBase = h * (0.5 + (frac - 0.5) * 0.24);
-        ctx.beginPath();
-        for (var x = 0; x <= w; x += Math.max(6, Math.floor(w / 90))) {
-          var nx = (x / w) * 2 - 1;
-          var env = Math.max(0, 1 - nx * nx);
-          var y = yBase + Math.sin(nx * (2.6 + s * 0.6) + t * (0.8 + s * 0.14) + s) * amp * env;
-          if (x === 0) ctx.moveTo(x, y);
-          else ctx.lineTo(x, y);
-        }
-        ctx.strokeStyle = rgb01ToCss(col, atm > 0.5 ? 0.65 : 0.72);
-        ctx.lineWidth = Math.max(2, h * 0.0045);
-        ctx.stroke();
-      }
-      ctx.restore();
-      return;
-    }
-
     if (stageState.mode === 'contour') {
       ctx.save();
       var cx = w * 0.5;
@@ -1244,7 +1112,7 @@
   // =========================================================================
   function setMode(mode) {
     var m = String(mode || 'orb').toLowerCase();
-    if (m === 'orb' || m === 'silk' || m === 'contour' || m === 'cinema' || m === 'lyrics') {
+    if (m === 'orb' || m === 'contour' || m === 'cinema' || m === 'lyrics') {
       stageState.mode = m;
     }
     return stageState.mode;

@@ -1,22 +1,23 @@
 use crate::account_ui::render_rail_account_row;
+use crate::chrome_pane::recorded;
 use crate::icons::{render_icon, IconKind};
 use crate::state::{ActiveRoute, LibraryTab, ZefluxAppShell};
 use crate::tooltip::zeflux_tooltip;
 use gpui::{
-    canvas, div, img, prelude::*, px, rgba, Context, FontWeight, Hsla, ObjectFit, Rgba,
-    SharedString,
+    canvas, div, img, prelude::*, px, rgba, AnyElement, Context, FontWeight, Hsla, ObjectFit, Rgba,
+    SharedString, StyleRefinement,
 };
-use zeflux_core::{lerp_palette, theme::lerp_hsla_via_rgba, ZefluxPalette};
+use zeflux_core::{lerp_palette, theme::lerp_hsla_via_rgba, ChannelSubscription, ZefluxPalette};
 use zeflux_gpu::{paint_brand_mark, paint_glass_panel_rim, paint_mini_bars};
 
-/// Render the Collapsible Editorial Rail (`224px` expanded / `64px` collapsed).
-pub fn render_rail(
-    shell: &ZefluxAppShell,
-    palette: &ZefluxPalette,
-    cx: &mut Context<ZefluxAppShell>,
-) -> impl IntoElement {
+/// The rail shows only icons while it is narrower than this.
+const COLLAPSED_BELOW_W: f32 = 130.0;
+
+/// Render the Collapsible Editorial Rail (`224px` expanded / `64px` collapsed): the glass rim, brand
+/// beam and live bars follow the sound every frame, everything else is a recorded pane.
+pub fn render_rail(shell: &ZefluxAppShell, palette: &ZefluxPalette) -> impl IntoElement {
     let anim_w = shell.rail_width_spring.value.clamp(64.0, 224.0);
-    let collapsed = anim_w < 130.0;
+    let collapsed = anim_w < COLLAPSED_BELOW_W;
     let width = px(anim_w);
     let brand_color = palette.text_primary;
     let is_playing = shell.snapshot.is_playing || shell.snapshot.mic_active;
@@ -26,20 +27,17 @@ pub fn render_rail(
         0.0
     };
     let metrics = shell.metrics;
-    let active_downloads = shell.active_downloads_count();
-    let mic_active = shell.snapshot.mic_active;
-
-    let s = shell.strings();
-    let pal = *palette;
     let glass_t = shell.glass_t;
     let lighting_aura = shell.active_lighting_aura_rgb();
     let beat_pulse = shell.metrics.beat_pulse;
-    let nav_items: [(ActiveRoute, &str, &str, Option<&'static str>); 4] = [
-        (ActiveRoute::Watch, s.watch, "▷", Some("1")),
-        (ActiveRoute::Listen, s.listen, "◎", Some("2")),
-        (ActiveRoute::Stage, s.stage, "◈", Some("3")),
-        (ActiveRoute::Library, s.library, "▤", Some("4")),
-    ];
+    let brand_slot = shell.live.rail_brand.clone();
+    let bars_slot = shell.live.rail_bars.clone();
+    let show_live_bars = is_playing && !collapsed;
+    let bars_color = if shell.route == ActiveRoute::Stage {
+        palette.cta_text
+    } else {
+        palette.text_secondary
+    };
 
     // Translucent smoked glass Editorial Rail (`alpha 0.46`) in Dark Glass so the Upper-Left
     // Cobalt Spotlight & macOS vibrancy glow seamlessly right through the Sidebar (#181).
@@ -67,9 +65,6 @@ pub fn render_rail(
         .bg(rail_bg)
         .border_r_1()
         .border_color(palette.border_hairline)
-        .flex()
-        .flex_col()
-        .justify_between()
         .when(glass_t > 0.01, |rail| {
             rail.child(
                 div().absolute().inset_0().child(
@@ -90,6 +85,51 @@ pub fn render_rail(
                 ),
             )
         })
+        .child(recorded(&shell.chrome.rail, StyleRefinement::default().size_full()))
+        .child(
+            canvas(
+                |_, _, _| {},
+                move |_, _, window, _| {
+                    brand_slot.paint(window, |bounds, window| {
+                        paint_brand_mark(window, bounds, brand_color, !collapsed, beam_energy);
+                    });
+                    if show_live_bars {
+                        bars_slot.paint(window, |bounds, window| {
+                            paint_mini_bars(window, bounds, &metrics, bars_color);
+                        });
+                    }
+                },
+            )
+            .absolute()
+            .size_full(),
+        )
+}
+
+/// Everything in the rail that only changes with the shell state.
+pub fn render_rail_content(
+    shell: &ZefluxAppShell,
+    palette: &ZefluxPalette,
+    cx: &mut Context<ZefluxAppShell>,
+) -> AnyElement {
+    let collapsed = shell.rail_width_spring.value.clamp(64.0, 224.0) < COLLAPSED_BELOW_W;
+    let is_playing = shell.snapshot.is_playing || shell.snapshot.mic_active;
+    let active_downloads = shell.active_downloads_count();
+    let mic_active = shell.snapshot.mic_active;
+
+    let s = shell.strings();
+    let pal = *palette;
+    let nav_items: [(ActiveRoute, &str, &str, Option<&'static str>); 4] = [
+        (ActiveRoute::Watch, s.watch, "▷", Some("1")),
+        (ActiveRoute::Listen, s.listen, "◎", Some("2")),
+        (ActiveRoute::Stage, s.stage, "◈", Some("3")),
+        (ActiveRoute::Library, s.library, "▤", Some("4")),
+    ];
+
+    div()
+        .size_full()
+        .flex()
+        .flex_col()
+        .justify_between()
         // Top Brand Wordmark Header (click opens minimal About modal)
         .child(
             div()
@@ -119,22 +159,7 @@ pub fn render_rail(
                                 shell.open_about_modal(cx);
                             }
                         }))
-                        .child(
-                            canvas(
-                                |_, _, _| {},
-                                move |bounds, _, window, _| {
-                                    paint_brand_mark(
-                                        window,
-                                        bounds,
-                                        brand_color,
-                                        !collapsed,
-                                        beam_energy,
-                                    );
-                                },
-                            )
-                            .w(px(22.0))
-                            .h(px(22.0)),
-                        )
+                        .child(shell.live.rail_brand.placeholder().w(px(22.0)).h(px(22.0)))
                         .when(!collapsed, |d| {
                             d.child(
                                 div()
@@ -157,11 +182,6 @@ pub fn render_rail(
                             let active = shell.route == route;
                             let show_live_bars = route == ActiveRoute::Stage && is_playing;
                             let show_dl_badge = route == ActiveRoute::Library && active_downloads > 0;
-                            let bar_color = if active {
-                                palette.cta_text
-                            } else {
-                                palette.text_secondary
-                            };
                             let nav_route = route.clone();
                             div()
                                 .id(SharedString::from(format!("rail-nav-{label}")))
@@ -210,14 +230,7 @@ pub fn render_rail(
                                 )
                                 .when(!collapsed && show_live_bars, |d| {
                                     d.child(
-                                        canvas(
-                                            |_, _, _| {},
-                                            move |bounds, _, window, _| {
-                                                paint_mini_bars(window, bounds, &metrics, bar_color);
-                                            },
-                                        )
-                                        .w(px(14.0))
-                                        .h(px(11.0)),
+                                        shell.live.rail_bars.placeholder().w(px(14.0)).h(px(11.0)),
                                     )
                                 })
                                 .when(!collapsed && show_dl_badge, |d| {
@@ -355,10 +368,8 @@ pub fn render_rail(
                                                 }
                                                 _ => None,
                                             };
-                                            shell
-                                                .subscriptions
-                                                .iter()
-                                                .take(visible_limit)
+                                            (0..visible_limit)
+                                                .map_while(|idx| shell.subscriptions.entry(idx))
                                                 .map(|sub| {
                                                     let initial = sub
                                                         .name
@@ -378,11 +389,11 @@ pub fn render_rail(
                                                         .is_some_and(|id| {
                                                             !id.is_empty() && id == sub.channel_id
                                                         });
-                                                    let full_name = sub.name.clone();
                                                     let display_name =
                                                         crate::text::clean_clamp(&sub.name, 20);
                                                     let unread = sub.unread;
                                                     let sub_target = sub.clone();
+                                                    let sub_tip = sub.clone();
                                                     div()
                                                         .id(SharedString::from(format!(
                                                             "rail-sub-{}",
@@ -404,7 +415,7 @@ pub fn render_rail(
                                                         .hover(|st| st.bg(palette.plate))
                                                         .tooltip(move |_, cx| {
                                                             zeflux_tooltip(
-                                                                full_name.clone(),
+                                                                sub_tip.name.clone(),
                                                                 None,
                                                                 pal,
                                                                 cx,
@@ -413,7 +424,9 @@ pub fn render_rail(
                                                         .on_click(cx.listener(
                                                             move |shell, _, _, cx| {
                                                                 shell.open_channel(
-                                                                    sub_target.clone(),
+                                                                    ChannelSubscription::clone(
+                                                                        &sub_target,
+                                                                    ),
                                                                     cx,
                                                                 );
                                                             },
@@ -740,4 +753,5 @@ pub fn render_rail(
                 )
                 .child(render_rail_account_row(shell, collapsed, palette, cx)),
         )
+        .into_any_element()
 }

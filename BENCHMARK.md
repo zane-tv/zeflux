@@ -1,11 +1,72 @@
-# Zeflux — Release Benchmark Report (`--release`, v0.1 → v0.6.1 Zero-Python Native Rust)
+# Zeflux — Release Benchmark Report (`--release`, v0.1 → Unreleased)
 
 > **100% Measured Data — Zero Fabricated Numbers.**  
 > All measurements below were collected directly from the optimized Rust `--release` binary and ad-hoc signed All-in-One macOS bundle (`dist/Zeflux.app/Contents/MacOS/Zeflux`) on local Apple Silicon hardware under a strict zero-Homebrew Finder environment (`env -i PATH=/usr/bin:/bin`) with `ZEFLUX_MUTE=1` (full DSP, FFT, Metal GPU, SQLite WAL, SSD thumbnail cache, and live YouTube/InnerTube pipelines active; speaker output silently muted).
 
 ---
 
-## 1. `v0.6.1` 5-Crate RAM & CPU Optimization + Zero-Skip Proof (`v0.6.0 → v0.6.1`)
+## 1. Speed Pass (`v0.7.3 → Unreleased`)
+
+Apple M1 (`macOS 26.5`, `arm64`), `--release` code, audio muted. Interface numbers come from a `1440×900` test window filled with offline sample data (300 videos, 200 queued tracks, a 200-track playlist), drawn off screen for A and on the display for B; both versions ran the same script on the same machine.
+
+### A. Main-Thread Time per Frame
+
+"Full" redraws everything after a change. "Playback" is a frame while music plays, where only the moving parts are redrawn. "Scroll" is one wheel step.
+
+| Screen | Full | Playback | Scroll |
+|---|---|---|---|
+| **Watch, top** | `34.9 → 2.1 ms` (**`17×`**) | `33.7 → 0.6 ms` (**`59×`**) | — |
+| **Watch, scrolled** | `35.6 → 2.9 ms` (**`12×`**) | `34.3 → 0.7 ms` (**`53×`**) | `34.9 → 2.1 ms` (**`16×`**) |
+| **Channel, scrolled** | `35.2 → 2.9 ms` (**`12×`**) | `33.9 → 0.7 ms` (**`50×`**) | `34.3 → 1.7 ms` (**`20×`**) |
+| **Inspector Queue, scrolled** | `73.4 → 4.2 ms` (**`18×`**) | `71.7 → 0.9 ms` (**`77×`**) | `72.1 → 2.7 ms` (**`27×`**) |
+| **Inspector Lyrics** | `38.8 → 3.6 ms` (**`11×`**) | `37.6 → 0.8 ms` (**`50×`**) | — |
+| **Command Palette** | `38.6 → 3.8 ms` (**`10×`**) | `37.4 → 2.1 ms` (**`18×`**) | — |
+| **Listen** (redesigned) | `18.2 → 2.2 ms` (**`8×`**) | `17.0 → 1.2 ms` (**`14×`**) | — |
+| **Library Playlist** | `14.1 → 2.6 ms` (**`5×`**) | `13.3 → 0.7 ms` (**`20×`**) | `13.6 → 1.9 ms` (**`7×`**) |
+| **Library History, 50 rows** | `3.8 → 2.5 ms` (**`1.5×`**) | `3.4 → 0.7 ms` (**`5×`**) | — |
+| **Stage, `Orb`** | `1.6 → 1.6 ms` (`1×`) | `1.5 → 0.5 ms` (**`3×`**) | — |
+
+The background tick went from `77 µs` and `2,339` allocations to `3 µs` and `1`.
+
+### B. Whole Process
+
+CPU power is the energy macOS charges to the process per second (`ri_energy_nj`), read with the window on the built-in `60 Hz` Retina display; each value is the median of 3 or 4 runs. CPU percent would mislead here: the new build asks for so little that macOS moves it to the efficiency cores, where the same work takes longer but costs a fraction of the power.
+
+| State | `v0.7.3` | **Unreleased** | Less power |
+|---|---|---|---|
+| **Music playing on the Watch page** | `800 mW` | **`9 mW`** | **`85×`** |
+| **The same with the PiP window open** | `3,270 mW` | **`28 mW`** | **`117×`** |
+| **Scrolling the Watch page** | `3,130 mW` at `23` frames/s | **`710 mW`** at **`60`** frames/s | **`4.4×`** (`11×` per frame) |
+| **`Orb` on the Stage** | `460 mW` | **`200 mW`** | **`2.3×`** |
+| **`Aurora` on the Stage** | `470 mW` | **`105 mW`** | **`4.4×`** |
+| **`Pulse` on the Stage** (redrawn) | `290 mW` | **`75 mW`** | **`3.9×`** |
+| **`Lyrics` on the Stage** (redesigned) | `360 mW` at `12` frames/s | **`105 mW`** at **`58`** frames/s | **`3.5×`** |
+| **`Lyrics` while another app has focus** | `400 mW` at `8` frames/s | **`54 mW`** at **`33`** frames/s | **`7.4×`** |
+| **1080p video on the Stage**, without the decoder process | `230 mW` | **`110 mW`** | **`2.1×`** |
+
+| Also measured | `v0.7.3` | **Unreleased** |
+|---|---|---|
+| **Interface thread waiting for the GPU**, `Orb` on a `100 Hz` display | `50%` of the time | **`< 1%`** |
+| **Idle Dynamic Island** | `21` redraws/s | **`0`** redraws/s |
+| **Memory with 300 videos on Watch** (RSS) | `292 MB` | **`91 MB`** |
+| **First frame after launch** | `105 ms` | `105 ms` |
+
+### C. Audio, Feeds & Store
+
+| Work | `v0.7.3` | **Unreleased** | Faster |
+|---|---|---|---|
+| **Audio callback**, 512 frames, default settings | `40.4 µs` | **`2.9 µs`** | **`14×`** |
+| **Audio callback**, `Cinema` preset + 3 ambient layers | `110.5 µs` | **`8.6 µs`** | **`13×`** |
+| **Waveform scan**, 1 million stereo frames | `2,128 µs` | **`188 µs`** | **`11×`** |
+| **Reading a Watch / Search / Channel / Listen response** | `23.8 / 17.8 / 14.7 / 15.0 ms` | **`1.9 / 1.6 / 1.3 / 1.3 ms`** | **`11× – 12×`** |
+| **Reading Up Next / details / comments** | `2.9 / 2.2 / 0.31 ms` | **`0.46 / 0.38 / 0.08 ms`** | **`4× – 6×`** |
+| **Library screen reads** | `589 µs` | **`98 µs`** | **`6×`** |
+
+SQLite writes, the first read after launch, the `Orb` and `Aurora` shaders and the time to the first frame did not get faster: they wait for the disk, the GPU or the system.
+
+---
+
+## 2. `v0.6.1` 5-Crate RAM & CPU Optimization + Zero-Skip Proof (`v0.6.0 → v0.6.1`)
 
 Measured live on Apple M1 (`macOS 26.5`, `arm64`, bare `PATH=/usr/bin:/bin`, `ZEFLUX_MUTE=1`, zero Python / zero `yt-dlp` inside `dist/Zeflux.app`) using identical 4-state `ps` + `vmmap -summary` + `footprint` + `sample` methodology before and after the 5-crate optimization pass:
 
@@ -33,7 +94,7 @@ Measured live on Apple M1 (`macOS 26.5`, `arm64`, bare `PATH=/usr/bin:/bin`, `ZE
 
 ---
 
-## 2. `v0.6.0` Zero-Python Slim Bundle & Metal VRAM Optimization (`v0.5.1 → v0.6.0`)
+## 3. `v0.6.0` Zero-Python Slim Bundle & Metal VRAM Optimization (`v0.5.1 → v0.6.0`)
 
 Measured live on Apple M1 (`macOS 26.5`, `arm64`, bare `PATH=/usr/bin:/bin`, zero Python / zero `yt-dlp` inside `dist/Zeflux.app`):
 
@@ -52,7 +113,7 @@ Measured live on Apple M1 (`macOS 26.5`, `arm64`, bare `PATH=/usr/bin:/bin`, zer
 
 ---
 
-## 3. Instant Playback & Subsystem Speedup (`v0.4.0 → v0.5.1 → v0.6.1`)
+## 4. Instant Playback & Subsystem Speedup (`v0.4.0 → v0.5.1 → v0.6.1`)
 
 | Workload | `v0.4.0` Baseline | **`v0.5.1 – v0.6.1` Measured** | Speedup / Engineering Change |
 |---|---|---|---|
@@ -66,7 +127,7 @@ Measured live on Apple M1 (`macOS 26.5`, `arm64`, bare `PATH=/usr/bin:/bin`, zer
 
 ---
 
-## 4. Test Environment & Packaging Evolution (`v0.1 → v0.6.1`)
+## 5. Test Environment & Packaging Evolution (`v0.1 → v0.6.1`)
 
 | Property | v0.1 Baseline | v0.5.1 Onedir All-in-One | **v0.6.1 Zero-Python All-in-One (`dist/Zeflux.app`)** |
 |---|---|---|---|
@@ -79,34 +140,33 @@ Measured live on Apple M1 (`macOS 26.5`, `arm64`, bare `PATH=/usr/bin:/bin`, zer
 
 ---
 
-## 5. Production `--bench` Microbenchmarks (Bare `PATH`, `ZEFLUX_MUTE=1`)
+## 6. Production `--bench` Microbenchmarks (Bare `PATH`, `ZEFLUX_MUTE=1`)
 
-Measured directly from `env -i PATH=/usr/bin:/bin ZEFLUX_MUTE=1 dist/Zeflux.app/Contents/MacOS/Zeflux --bench`:
+Unreleased code, median of 8 runs of `env -i PATH=/usr/bin:/bin ZEFLUX_MUTE=1 target/release/zeflux --bench`:
 
 ### A. Real-Time Audio DSP, FFT & Memory-Mapped SQLite WAL (`2,000` / `500` iterations)
 
 | Subsystem | Workload | Measured Avg | Budget / Target | Headroom |
 |---|---|---|---|---|
-| **10-Band Parametric EQ** (`zeflux-media`) | 512 stereo frames (`f64` DF-II Transposed + Pre-Amp + `-0.5 dBFS` Limiter + `NaN`/denormal guard) | **`81.06 µs`** | `10,666.67 µs` @ 48 kHz | **`131.6×`** real-time |
-| **2048-pt Hann `rustfft`** (`zeflux-media`) | 2048-pt FFT + 64 Bark bands + Spectral Flux Beat Onset (double-buffered lock-free publish) | **`14.79 µs`** | `< 8,000 µs` (`< 8 ms`) | **`541×`** under budget |
-| **Procedural Ambient Synth** (`zeflux-media`) | Vinyl Crackle + Warm Rain + Brown Noise (512 stereo frames) | **`37.42 µs`** | `10,666.67 µs` @ 48 kHz | **`285×`** real-time |
-| **SQLite WAL Write** (`zeflux-core`) | Upsert record (`WAL`, `NORMAL`, `64 MiB mmap`, `prepare_cached`) | **`3.76 µs`** | `< 1,000 µs` | **`266×`** faster than 1 ms |
-| **SQLite WAL Read** (`zeflux-core`) | Query history / preferences (`64 MiB mmap`, `prepare_cached`) | **`44.36 µs`** | `< 5,000 µs` (`⌘K` target) | **`112×`** faster than 5 ms |
-| **Waveform Peak Blob Roundtrip** (`zeflux-core`) | Write + read 140-bar binary `f32` peak envelope | **`3.58 µs`** | `< 100 µs` | **`27.9×`** faster than 0.1 ms |
+| **10-Band Parametric EQ** (`zeflux-media`) | 512 stereo frames (`f64` DF-II Transposed + Pre-Amp + `-0.5 dBFS` Limiter + `NaN`/denormal guard) | **`5.17 µs`** | `10,666.67 µs` @ 48 kHz | **`2,063×`** real-time |
+| **2048-pt Hann `rustfft`** (`zeflux-media`) | 2048-pt FFT + 64 Bark bands + Spectral Flux Beat Onset (double-buffered lock-free publish) | **`2.81 µs`** | `< 8,000 µs` (`< 8 ms`) | **`2,847×`** under budget |
+| **Procedural Ambient Synth** (`zeflux-media`) | Vinyl Crackle + Warm Rain + Brown Noise (512 stereo frames) | **`2.84 µs`** | `10,666.67 µs` @ 48 kHz | **`3,756×`** real-time |
+| **SQLite WAL Write** (`zeflux-core`) | Upsert record (`WAL`, `NORMAL`, `64 MiB mmap`, `prepare_cached`) | **`3.15 µs`** | `< 1,000 µs` | **`317×`** faster than 1 ms |
+| **SQLite WAL Read** (`zeflux-core`) | Query history / preferences (decoded rows kept in memory) | **`6.08 µs`** | `< 5,000 µs` (`⌘K` target) | **`822×`** faster than 5 ms |
+| **Waveform Peak Blob Roundtrip** (`zeflux-core`) | Write + read 140-bar binary `f32` peak envelope | **`3.24 µs`** | `< 100 µs` | **`30.9×`** faster than 0.1 ms |
 
 ### B. Native Apple M1 Metal (`wgpu` 24) WGSL Shaders (Zero-Alloc `render_into` incl. Full BGRA Readback)
 
-| Visualizer Mode | Full 120Hz (`1600 × 900` Retina) | Eco 30Hz (`1536 × 864`) |
+| Visualizer Mode | Full 120Hz (`1280 × 720`) | Eco 30Hz (`996 × 560`) |
 |---|---|---|
-| **`Orb`** (Blown liquid-crystal glass SDF + analytical AA + ridged curl caustics + Fresnel dispersion) | **`7.80 ms`** (**`128.2 FPS`**) | **`8.14 ms`** (**`122.9 FPS`**) |
-| **`Silk`** (Harmonic translucent ribbons) | **`4.25 ms`** (**`235.4 FPS`**) | **`4.34 ms`** (**`230.6 FPS`**) |
-| **`Aurora`** (True 3D Volumetric Polar Aurora + Micro-Starfield + Calm Horizon Mirror Lake) | **`6.87 ms`** (**`145.5 FPS`**) | **`6.24 ms`** (**`160.3 FPS`**) |
-| **`Pulse`** (Zero-Shader Pure-Vector 64-Band Radial Crown + Orbital Rings — LUT + 16-sector batched) | **`0 MB` `wgpu` VRAM** *(pure native GPUI Retina vector canvas)* | **`0 MB` `wgpu` VRAM** *(pure native GPUI Retina vector canvas)* |
-| **`Lyrics`** (Vocal-reactive optical bokeh backdrop) | **`2.08 ms`** (**`479.6 FPS`**) | **`2.28 ms`** (**`438.8 FPS`**) |
+| **`Orb`** (Blown liquid-crystal glass SDF + analytical AA + ridged curl caustics + Fresnel dispersion) | **`6.09 ms`** (**`164 FPS`**) | **`4.02 ms`** (**`249 FPS`**) |
+| **`Aurora`** (True 3D Volumetric Polar Aurora + Micro-Starfield + Calm Horizon Mirror Lake) | **`5.57 ms`** (**`180 FPS`**) | **`3.36 ms`** (**`298 FPS`**) |
+
+`Pulse`, `Ridge`, `Grille` and `Lyrics` draw without a shader (`0 MB` `wgpu` VRAM). CPU time to paint one `1216 × 600` frame: `Pulse` `0.12 – 0.18 ms`, `Ridge` `0.24 – 0.36 ms`, `Grille` `0.16 – 0.20 ms`; the `Lyrics` column takes `0.13 – 0.21 ms`.
 
 ---
 
-## 6. Architecture Comparison: Zeflux v0.6.1 Zero-Python Native Rust vs Browser / Electron
+## 7. Architecture Comparison: Zeflux v0.6.1 Zero-Python Native Rust vs Browser / Electron
 
 | Dimension | Chrome / YouTube Tab *(Typical Baseline)* | Electron Music/Video App *(Typical Baseline)* | **Zeflux v0.6.1 Zero-Python Rust (`dist/Zeflux.app`, Measured M1)** |
 |---|---|---|---|

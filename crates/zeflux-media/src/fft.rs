@@ -6,12 +6,14 @@
 //! 6 macro envelopes, adaptive spectral-flux `beat_pulse`, `flux`, `centroid`, `rms`)
 //! plus graceful subtle organic breathing when paused.
 
+use crate::dsp::madd_f32 as madd;
 use parking_lot::{Condvar, Mutex, RwLock};
 use ringbuf::traits::Consumer;
 use ringbuf::HeapCons;
 use rustfft::num_complex::Complex;
 use rustfft::{Fft, FftPlanner};
 use std::f32::consts::{PI, TAU};
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
@@ -27,11 +29,116 @@ pub const FFT_HOP_SIZE: usize = 256;
 const NUM_BINS: usize = FFT_SIZE / 2 + 1; // 1025 bins
 const FLUX_HISTORY_LEN: usize = 43; // ~230 ms at 187.5 Hz
 
+/// Points of the complex transform that carries the real window as `x[2n] + i * x[2n + 1]`.
+const HALF_SIZE: usize = FFT_SIZE / 2;
+
 #[derive(Clone, Copy, Debug)]
 struct BarkBandSpec {
     bin_start: usize,
     bin_end: usize,
     tilt_gain: f32,
+}
+
+/// Macro envelope edges: sub-bass, bass, low-mid, mid, vocal, treble.
+const MACRO_BANDS_HZ: [(f32, f32); 6] = [
+    (20.0, 80.0),
+    (80.0, 250.0),
+    (250.0, 500.0),
+    (500.0, 1200.0),
+    (1200.0, 4000.0),
+    (4000.0, 18_000.0),
+];
+
+/// `20 * log10(x)` within `1e-4 dB` for positive normal `x`, branch-free so band loops vectorize: the
+/// exponent comes from the bits, a minimax polynomial covers the mantissa.
+#[inline(always)]
+fn decibels(x: f32) -> f32 {
+    let exponent = (x.to_bits() as i32 - std::f32::consts::FRAC_1_SQRT_2.to_bits() as i32) >> 23;
+    let t = f32::from_bits((x.to_bits() as i32 - (exponent << 23)) as u32) - 1.0;
+    let p = madd(t, 0.170_658_5, -0.272_686_6);
+    let p = madd(t, p, 0.297_250_45);
+    let p = madd(t, p, -0.358_963_2);
+    let p = madd(t, p, 0.480_466_25);
+    let p = madd(t, p, -0.721_375_8);
+    let p = madd(t, p, 1.442_699_7);
+    6.020_6 * madd(t, p, exponent as f32)
+}
+
+/// Sum of a power-of-two number of accumulator lanes.
+///
+/// Float reductions keep their written order, so loops accumulate into explicit lanes. This and
+/// [`lane_max`] stay out of line because storing the lanes for the call is what makes the compiler
+/// hold them in vector registers inside the loop.
+#[inline(never)]
+fn lane_sum<const N: usize>(lanes: &[f32; N]) -> f32 {
+    let mut lanes = *lanes;
+    let mut half = N / 2;
+    while half > 0 {
+        for i in 0..half {
+            lanes[i] += lanes[i + half];
+        }
+        half /= 2;
+    }
+    lanes[0]
+}
+
+/// Largest of non-negative accumulator lanes.
+#[inline(never)]
+fn lane_max<const N: usize>(lanes: &[f32; N]) -> f32 {
+    lanes.iter().copied().fold(0.0, f32::max)
+}
+
+/// Largest magnitude and mean square of a non-empty bin range, accumulated in `N` lanes.
+fn peak_and_mean_square<const N: usize>(mags: &[f32]) -> (f32, f32) {
+    let mut peak = [0.0f32; N];
+    let mut energy = [0.0f32; N];
+    let (chunks, rest) = mags.as_chunks::<N>();
+    for chunk in chunks {
+        for i in 0..N {
+            peak[i] = peak[i].max(chunk[i]);
+            energy[i] = madd(chunk[i], chunk[i], energy[i]);
+        }
+    }
+    let (mut rest_peak, mut rest_energy) = (0.0f32, 0.0f32);
+    for &mag in rest {
+        rest_peak = rest_peak.max(mag);
+        rest_energy = madd(mag, mag, rest_energy);
+    }
+    if !chunks.is_empty() {
+        rest_peak = rest_peak.max(lane_max(&peak));
+        rest_energy += lane_sum(&energy);
+    }
+    (rest_peak, rest_energy / mags.len() as f32)
+}
+
+/// Bins strictly between DC and the middle of the half-size transform, each paired with its mirror.
+const PAIRED_BINS: usize = HALF_SIZE / 2 - 1;
+
+/// Turn the packed half-size spectrum `z` into the magnitudes of the real window's bins
+/// `1..=PAIRED_BINS` (`low`) and `HALF_SIZE - PAIRED_BINS..HALF_SIZE` (`high`).
+///
+/// Bin `k` and its mirror `HALF_SIZE - k` are the sum and difference of the same two terms: the
+/// spectrum of the even samples and the twiddled spectrum of the odd samples.
+fn unpack_magnitudes(
+    z: &[Complex<f32>; HALF_SIZE],
+    twiddles: &[Complex<f32>; PAIRED_BINS],
+    low: &mut [f32; PAIRED_BINS],
+    high: &mut [f32; PAIRED_BINS],
+    scale: f32,
+) {
+    let half = 0.5 * scale;
+    for i in 0..PAIRED_BINS {
+        let mirror = PAIRED_BINS - 1 - i;
+        let (a, b, w) = (z[1 + i], z[HALF_SIZE - PAIRED_BINS + mirror], twiddles[i]);
+        let (even_re, even_im) = (a.re + b.re, a.im - b.im);
+        let (odd_re, odd_im) = (a.im + b.im, b.re - a.re);
+        let turned_re = madd(odd_re, w.re, -(odd_im * w.im));
+        let turned_im = madd(odd_re, w.im, odd_im * w.re);
+        let (sum_re, sum_im) = (even_re + turned_re, even_im + turned_im);
+        let (diff_re, diff_im) = (even_re - turned_re, even_im - turned_im);
+        low[i] = madd(sum_re, sum_re, sum_im * sum_im).sqrt() * half;
+        high[mirror] = madd(diff_re, diff_re, diff_im * diff_im).sqrt() * half;
+    }
 }
 
 #[inline]
@@ -87,15 +194,26 @@ fn build_bark_filterbank(sample_rate: f32) -> [BarkBandSpec; 64] {
 /// Pure, pre-allocated 2048-pt Hann `rustfft` analyzer (zero allocations per frame).
 pub struct FftAnalyzer {
     sample_rate: f32,
-    ring: [f32; FFT_SIZE],
+    /// Sliding window written twice, `FFT_SIZE` apart, so the newest samples are always contiguous
+    /// from `ring_pos`.
+    ring: [f32; FFT_SIZE * 2],
     ring_pos: usize,
     hop_accum: usize,
     hann: [f32; FFT_SIZE],
     bark_bands: [BarkBandSpec; 64],
+    macro_bands: [Range<usize>; 6],
+    /// Bins of the rhythmic impact band (30 - 400 Hz) that dominates spectral flux.
+    rhythm_bins: Range<usize>,
+    bin_hz: Box<[f32; NUM_BINS]>,
+    /// Half-size transform of the packed real window, with `e^(-2 * pi * i * k / FFT_SIZE)` for
+    /// `k = 1, 2, ..` to unpack its spectrum.
     fft: Arc<dyn Fft<f32>>,
-    fft_buf: Vec<Complex<f32>>,
+    unpack_twiddles: Box<[Complex<f32>; PAIRED_BINS]>,
+    packed: Vec<Complex<f32>>,
+    spectrum: Box<[Complex<f32>; HALF_SIZE]>,
     scratch: Vec<Complex<f32>>,
-    prev_mags: Vec<f32>,
+    mags: Box<[f32; NUM_BINS]>,
+    prev_mags: Box<[f32; NUM_BINS]>,
     flux_history: [f32; FLUX_HISTORY_LEN],
     flux_hist_pos: usize,
     flux_hist_count: usize,
@@ -103,31 +221,55 @@ pub struct FftAnalyzer {
     refractory_sec: f32,
     idle_phase: f32,
     peak_freq_hz: f32,
+    /// Per-hop smoothing factors: 12ms attack, 140ms release, 180ms beat decay.
+    attack_alpha: f32,
+    release_alpha: f32,
+    beat_decay: f32,
     metrics: AudioMetrics,
 }
 
 impl FftAnalyzer {
     pub fn new(sample_rate: f32) -> Self {
         let sr = sample_rate.max(8000.0);
-        let mut planner = FftPlanner::<f32>::new();
-        let fft = planner.plan_fft_forward(FFT_SIZE);
-        let scratch_len = fft.get_inplace_scratch_len();
+        let fft = FftPlanner::<f32>::new().plan_fft_forward(HALF_SIZE);
+        let scratch_len = fft.get_immutable_scratch_len();
+        let zero = Complex::new(0.0, 0.0);
 
         let hann = std::array::from_fn(|n| {
             0.5 * (1.0 - (2.0 * PI * n as f32 / (FFT_SIZE - 1) as f32).cos())
         });
 
+        let df = sr / FFT_SIZE as f32;
+        let hop_sec = FFT_HOP_SIZE as f32 / sr;
+        let bin_hz: Box<[f32; NUM_BINS]> = Box::new(std::array::from_fn(|k| k as f32 * df));
+        let rhythm_start = bin_hz.iter().take_while(|&&hz| hz < 30.0).count();
+        let rhythm_end = bin_hz.iter().take_while(|&&hz| hz <= 400.0).count();
+
         Self {
             sample_rate: sr,
-            ring: [0.0; FFT_SIZE],
+            ring: [0.0; FFT_SIZE * 2],
             ring_pos: 0,
             hop_accum: 0,
             hann,
             bark_bands: build_bark_filterbank(sr),
+            macro_bands: MACRO_BANDS_HZ.map(|(f_lo, f_hi)| {
+                let k0 = ((f_lo / df).floor() as usize).clamp(1, NUM_BINS - 1);
+                let k1 = ((f_hi / df).ceil() as usize).clamp(k0 + 1, NUM_BINS);
+                k0..k1
+            }),
+            rhythm_bins: rhythm_start.max(1)..rhythm_end.max(rhythm_start.max(1)),
+            bin_hz,
             fft,
-            fft_buf: vec![Complex::new(0.0, 0.0); FFT_SIZE],
-            scratch: vec![Complex::new(0.0, 0.0); scratch_len],
-            prev_mags: vec![0.0; NUM_BINS],
+            unpack_twiddles: Box::new(std::array::from_fn(|i| {
+                let turns = (i + 1) as f64 / FFT_SIZE as f64;
+                let (sin, cos) = (-std::f64::consts::TAU * turns).sin_cos();
+                Complex::new(cos as f32, sin as f32)
+            })),
+            packed: vec![zero; HALF_SIZE],
+            spectrum: Box::new([zero; HALF_SIZE]),
+            scratch: vec![zero; scratch_len],
+            mags: Box::new([0.0; NUM_BINS]),
+            prev_mags: Box::new([0.0; NUM_BINS]),
             flux_history: [0.0; FLUX_HISTORY_LEN],
             flux_hist_pos: 0,
             flux_hist_count: 0,
@@ -135,6 +277,9 @@ impl FftAnalyzer {
             refractory_sec: 0.0,
             idle_phase: 0.0,
             peak_freq_hz: 0.0,
+            attack_alpha: 1.0 - (-hop_sec / 0.012).exp(),
+            release_alpha: 1.0 - (-hop_sec / 0.140).exp(),
+            beat_decay: (-hop_sec / 0.18).exp(),
             metrics: AudioMetrics::default(),
         }
     }
@@ -157,20 +302,32 @@ impl FftAnalyzer {
     /// Push incoming mono samples; runs a 2048-pt FFT analysis every `FFT_HOP_SIZE` (256) samples.
     /// Sanitizes non-finite (`NaN`/`Inf`) samples so spectrum state can never be poisoned.
     /// Returns `true` if at least one new FFT frame was computed.
-    pub fn push_samples(&mut self, samples: &[f32]) -> bool {
+    pub fn push_samples(&mut self, mut samples: &[f32]) -> bool {
         let mut ran = false;
-        for &raw in samples {
-            let s = if raw.is_finite() {
-                raw.clamp(-4.0, 4.0)
-            } else {
-                0.0
-            };
-            self.ring[self.ring_pos] = s;
-            self.ring_pos = (self.ring_pos + 1) & (FFT_SIZE - 1);
-            self.hop_accum += 1;
+        while !samples.is_empty() {
+            let run = samples
+                .len()
+                .min(FFT_HOP_SIZE - self.hop_accum)
+                .min(FFT_SIZE - self.ring_pos);
+            let (chunk, rest) = samples.split_at(run);
+            let (first, second) = self.ring.split_at_mut(FFT_SIZE);
+            let first = first[self.ring_pos..].iter_mut();
+            let second = second[self.ring_pos..].iter_mut();
+            for ((a, b), &raw) in first.zip(second).zip(chunk) {
+                let s = if raw.is_finite() {
+                    raw.clamp(-4.0, 4.0)
+                } else {
+                    0.0
+                };
+                *a = s;
+                *b = s;
+            }
+            samples = rest;
+            self.ring_pos = (self.ring_pos + run) & (FFT_SIZE - 1);
+            self.hop_accum += run;
             if self.hop_accum >= FFT_HOP_SIZE {
                 self.hop_accum = 0;
-                self.run_fft_frame(FFT_HOP_SIZE as f32 / self.sample_rate);
+                self.run_fft_frame();
                 ran = true;
             }
         }
@@ -179,7 +336,7 @@ impl FftAnalyzer {
 
     /// Immediately execute a 2048-pt FFT pass on the current sliding window (useful for tests & benchmarks).
     pub fn analyze_window_now(&mut self) -> AudioMetrics {
-        self.run_fft_frame(FFT_HOP_SIZE as f32 / self.sample_rate);
+        self.run_fft_frame();
         self.metrics
     }
 
@@ -228,106 +385,96 @@ impl FftAnalyzer {
         self.metrics
     }
 
-    fn run_fft_frame(&mut self, dt_sec: f32) {
-        // 1. Copy ring buffer chronologically, compute RMS & apply Hann window
-        let mut sum_sq = 0.0f32;
-        for i in 0..FFT_SIZE {
-            let idx = (self.ring_pos + i) & (FFT_SIZE - 1);
-            let sample = self.ring[idx];
-            sum_sq += sample * sample;
-            self.fft_buf[i] = Complex::new(sample * self.hann[i], 0.0);
+    fn run_fft_frame(&mut self) {
+        // 1. Compute RMS, apply Hann window & pack sample pairs into the half-size transform
+        let window = &self.ring[self.ring_pos..self.ring_pos + FFT_SIZE];
+        let mut energy = [0.0f32; 32];
+        for x in window.as_chunks::<32>().0 {
+            for i in 0..32 {
+                energy[i] = madd(x[i], x[i], energy[i]);
+            }
         }
-        let raw_rms = (sum_sq / FFT_SIZE as f32).sqrt().clamp(0.0, 1.0);
+        let raw_rms = (lane_sum(&energy) / FFT_SIZE as f32).sqrt().clamp(0.0, 1.0);
 
-        // 2. In-place 2048-pt FFT (zero heap allocations)
-        self.fft
-            .process_with_scratch(&mut self.fft_buf, &mut self.scratch);
+        let window = window.as_chunks::<2>().0;
+        let hann = self.hann.as_chunks::<2>().0;
+        for ((packed, x), hann) in self.packed.iter_mut().zip(window).zip(hann) {
+            *packed = Complex::new(x[0] * hann[0], x[1] * hann[1]);
+        }
+
+        // 2. 2048-pt real FFT (zero heap allocations)
+        self.fft.process_immutable_with_scratch(
+            &self.packed,
+            self.spectrum.as_mut_slice(),
+            &mut self.scratch,
+        );
 
         // Coherent Hann amplitude normalization for real one-sided spectrum:
         // A pure sine of amplitude A yields |X[k]| = A * N / 4.
-        let norm_scale = 4.0 / FFT_SIZE as f32;
-        let df = self.sample_rate / FFT_SIZE as f32;
-
-        // 3. Extract bin magnitudes, dominant frequency, centroid & weighted spectral flux
-        let mut mags = [0.0f32; NUM_BINS];
-        let mut peak_bin = 0usize;
-        let mut peak_mag = 0.0f32;
-        let mut centroid_num = 0.0f32;
-        let mut centroid_den = 1e-7f32;
-        let mut flux_sum = 0.0f32;
-
-        for (k, mag_slot) in mags.iter_mut().enumerate().take(NUM_BINS).skip(1) {
-            let mag = self.fft_buf[k].norm() * norm_scale;
-            *mag_slot = mag;
-
-            if mag > peak_mag {
-                peak_mag = mag;
-                peak_bin = k;
-            }
-
-            let freq = k as f32 * df;
-            centroid_num += freq * mag;
-            centroid_den += mag;
-
-            // Half-wave rectified spectral flux weighted toward rhythmic impact band (30 - 400 Hz)
-            let diff = (mag - self.prev_mags[k]).max(0.0);
-            let weight = if (30.0..=400.0).contains(&freq) {
-                1.5
-            } else {
-                0.5
-            };
-            flux_sum += diff * weight;
-            self.prev_mags[k] = mag;
+        let scale = 4.0 / FFT_SIZE as f32;
+        let z = &self.spectrum;
+        let (low, high) = self.mags.split_at_mut(HALF_SIZE / 2);
+        if let (Some(low), Some(high)) = (low[1..].first_chunk_mut(), high[1..].first_chunk_mut()) {
+            unpack_magnitudes(z, &self.unpack_twiddles, low, high, scale);
         }
-        self.peak_freq_hz = peak_bin as f32 * df;
+        high[0] = z[HALF_SIZE / 2].norm() * scale;
+        high[HALF_SIZE / 2] = (z[0].re - z[0].im).abs() * scale;
+
+        // 3. Extract dominant frequency, centroid & weighted spectral flux
+        let mags = self.mags[1..].as_chunks::<16>().0;
+        let prev = self.prev_mags[1..].as_chunks::<16>().0;
+        let hz = self.bin_hz[1..].as_chunks::<16>().0;
+        let mut peak = [0.0f32; 16];
+        let mut centroid_num = [0.0f32; 16];
+        let mut centroid_den = [0.0f32; 16];
+        let mut rise = [0.0f32; 16];
+        for ((mag, prev), hz) in mags.iter().zip(prev).zip(hz) {
+            for i in 0..16 {
+                peak[i] = peak[i].max(mag[i]);
+                centroid_num[i] = madd(hz[i], mag[i], centroid_num[i]);
+                centroid_den[i] += mag[i];
+                rise[i] += (mag[i] - prev[i]).max(0.0);
+            }
+        }
+        let peak_mag = lane_max(&peak);
+        self.peak_freq_hz = if peak_mag > 0.0 {
+            let peak_bin = self.mags.iter().skip(1).position(|&mag| mag == peak_mag);
+            peak_bin.map_or(0.0, |k| self.bin_hz[k + 1])
+        } else {
+            0.0
+        };
+        let centroid_num = lane_sum(&centroid_num);
+        let centroid_den = 1e-7 + lane_sum(&centroid_den);
+
+        // Half-wave rectified spectral flux weighted 3:1 toward the rhythmic impact band (30 - 400 Hz)
+        let rhythm = self.rhythm_bins.clone();
+        let rhythm_rise: f32 = self.mags[rhythm.clone()]
+            .iter()
+            .zip(&self.prev_mags[rhythm])
+            .map(|(mag, prev)| (mag - prev).max(0.0))
+            .sum();
+        let flux_sum = 0.5 * lane_sum(&rise) + rhythm_rise;
 
         // 4. 64 Zwicker Bark perceptual bands mapped [-72 dB, -3 dB] -> [0.0, 1.0]
-        let mut next_bands = [0.0f32; 64];
-        for (i, spec) in self.bark_bands.iter().enumerate() {
-            let mut energy = 0.0f32;
-            let mut count = 0usize;
-            let mut max_m = 0.0f32;
-            for &m in mags.iter().take(spec.bin_end).skip(spec.bin_start) {
-                energy += m * m;
-                if m > max_m {
-                    max_m = m;
-                }
-                count += 1;
-            }
-            let rms_bin = (energy / count.max(1) as f32).sqrt();
-            // Blend RMS + peak inside band so pure tones & rich broadband signals both register crisply
-            let band_mag = (0.55 * max_m + 0.45 * rms_bin) * spec.tilt_gain;
-            let db = 20.0 * (band_mag + 1e-7).log10();
-            next_bands[i] = ((db + 72.0) / 69.0).clamp(0.0, 1.0);
+        // Blend RMS + peak inside band so pure tones & rich broadband signals both register crisply
+        let mut next_bands = self.bark_bands.map(|spec| {
+            let bins = &self.mags[spec.bin_start..spec.bin_end];
+            let (peak, mean_square) = peak_and_mean_square::<8>(bins);
+            (0.55 * peak + 0.45 * mean_square.sqrt()) * spec.tilt_gain
+        });
+        for band in &mut next_bands {
+            *band = ((decibels(*band + 1e-7) + 72.0) / 69.0).clamp(0.0, 1.0);
         }
 
         // 5. Macro frequency envelopes with fast attack (12ms) / natural release (140ms)
-        let band_energy = |f_lo: f32, f_hi: f32| -> f32 {
-            let k0 = ((f_lo / df).floor() as usize).clamp(1, NUM_BINS - 1);
-            let k1 = ((f_hi / df).ceil() as usize).clamp(k0 + 1, NUM_BINS);
-            let mut sum_sq = 0.0f32;
-            let mut max_m = 0.0f32;
-            for &m in &mags[k0..k1] {
-                sum_sq += m * m;
-                if m > max_m {
-                    max_m = m;
-                }
-            }
-            let rms_band = (sum_sq / (k1 - k0).max(1) as f32).sqrt();
-            let combined = 0.65 * max_m + 0.35 * rms_band;
-            let db = 20.0 * (combined + 1e-7).log10();
-            ((db + 66.0) / 63.0).clamp(0.0, 1.0)
-        };
+        let raw_macro = self.macro_bands.each_ref().map(|bins| {
+            let (peak, mean_square) = peak_and_mean_square::<16>(&self.mags[bins.clone()]);
+            let combined = 0.65 * peak + 0.35 * mean_square.sqrt();
+            ((decibels(combined + 1e-7) + 66.0) / 63.0).clamp(0.0, 1.0)
+        });
+        std::mem::swap(&mut self.mags, &mut self.prev_mags);
 
-        let raw_sub = band_energy(20.0, 80.0);
-        let raw_bass = band_energy(80.0, 250.0);
-        let raw_low_mid = band_energy(250.0, 500.0);
-        let raw_mid = band_energy(500.0, 1200.0);
-        let raw_vocal = band_energy(1200.0, 4000.0);
-        let raw_treble = band_energy(4000.0, 18_000.0);
-
-        let attack_alpha = 1.0 - (-dt_sec / 0.012).exp();
-        let release_alpha = 1.0 - (-dt_sec / 0.140).exp();
+        let (attack_alpha, release_alpha) = (self.attack_alpha, self.release_alpha);
         let smooth_ar = |cur: f32, target: f32| -> f32 {
             let a = if target > cur {
                 attack_alpha
@@ -337,6 +484,7 @@ impl FftAnalyzer {
             cur + a * (target - cur)
         };
 
+        let [raw_sub, raw_bass, raw_low_mid, raw_mid, raw_vocal, raw_treble] = raw_macro;
         self.metrics.sub_bass = smooth_ar(self.metrics.sub_bass, raw_sub);
         self.metrics.bass = smooth_ar(self.metrics.bass, raw_bass);
         self.metrics.low_mid = smooth_ar(self.metrics.low_mid, raw_low_mid);
@@ -370,12 +518,13 @@ impl FftAnalyzer {
         let sigma = var.sqrt();
         let threshold = mean + 1.65 * sigma + 0.015;
 
-        self.refractory_sec = (self.refractory_sec - dt_sec).max(0.0);
+        let hop_sec = FFT_HOP_SIZE as f32 / self.sample_rate;
+        self.refractory_sec = (self.refractory_sec - hop_sec).max(0.0);
         if norm_flux > threshold && raw_rms > 0.015 && self.refractory_sec <= 0.0 {
             self.beat_pulse = 1.0;
             self.refractory_sec = 0.140; // 140 ms minimum inter-beat refractory period
         } else {
-            self.beat_pulse *= (-dt_sec / 0.18).exp();
+            self.beat_pulse *= self.beat_decay;
         }
 
         self.metrics.beat_pulse = self.beat_pulse.clamp(0.0, 1.0);
@@ -694,6 +843,24 @@ mod tests {
             "expected strong beat_pulse on percussive kick onset, got {}",
             analyzer.metrics().beat_pulse
         );
+    }
+
+    #[test]
+    fn hop_analysis_is_independent_of_how_samples_are_split() {
+        let sr = 48_000.0;
+        let mut samples = generate_sine(220.0, sr, 6_000, 0.4);
+        for (n, s) in samples.iter_mut().enumerate() {
+            *s += 0.3 * (TAU * 3_100.0 * n as f32 / sr).sin() * (n / 1_500) as f32;
+        }
+        let mut whole = FftAnalyzer::new(sr);
+        assert!(whole.push_samples(&samples));
+        for chunk in [1, 7, 255, 1_024] {
+            let mut split = FftAnalyzer::new(sr);
+            for part in samples.chunks(chunk) {
+                split.push_samples(part);
+            }
+            assert_eq!(split.metrics(), whole.metrics(), "chunks of {chunk}");
+        }
     }
 
     #[test]

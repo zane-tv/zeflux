@@ -1,16 +1,20 @@
+mod action_pill;
 pub mod channel;
 pub mod library;
 pub mod listen;
+pub mod lists;
+pub(crate) mod lyrics_stage;
+pub mod row_window;
 pub mod stage;
 pub mod watch;
 
 use crate::i18n::UiStrings;
 use crate::icons::{render_icon, IconKind};
-use crate::state::{SortMenuTarget, ZefluxAppShell};
+use crate::state::{ActiveRoute, SortMenuTarget, ZefluxAppShell};
 use crate::tooltip::zeflux_tooltip;
 use gpui::{
-    canvas, div, point, prelude::*, px, rgba, App, BoxShadow, ClickEvent, Context, FontWeight,
-    Hsla, MouseButton, MouseDownEvent, Rgba, ScrollHandle, SharedString, Window,
+    canvas, div, point, prelude::*, px, rgba, AnyElement, App, BoxShadow, ClickEvent, Context,
+    FontWeight, Hsla, MouseButton, MouseDownEvent, Rgba, ScrollHandle, SharedString, Window,
 };
 use zeflux_core::{
     theme::lerp_hsla_via_rgba, ChannelVideoSort, DownloadsSort, FeedSort, HistorySort,
@@ -211,19 +215,21 @@ pub fn responsive_continue_cols(content_w: f32) -> usize {
     }
 }
 
-/// Listen `Audio Spheres` Quick Picks columns (`#137`):
-/// `< 680px` -> `2`, `680..980px` -> `3`, `980..1440px` -> `4`, `>= 1440px` -> `5`.
+/// Listen quick picks in the spotlight band, the spotlight itself included:
+/// `< 1440px` -> `4`, `>= 1440px` -> `5`.
 #[inline]
-pub fn responsive_sphere_cols(content_w: f32) -> usize {
-    if content_w < 680.0 {
-        2
-    } else if content_w < 980.0 {
-        3
-    } else if content_w < 1440.0 {
+pub fn responsive_pick_count(content_w: f32) -> usize {
+    if content_w < 1440.0 {
         4
     } else {
         5
     }
+}
+
+/// Listen cover-shelf columns: as many `>= 168px` covers with `20px` gaps as fit, from `2` to `9`.
+#[inline]
+pub fn responsive_shelf_cols(content_w: f32) -> usize {
+    (((content_w + 20.0) / 188.0) as usize).clamp(2, 9)
 }
 
 /// Listen `Releases` & Library multi-column grids (`#137`):
@@ -245,6 +251,30 @@ pub fn grid_16_9_thumb_height(content_w: f32, cols: usize, gap: f32) -> f32 {
     let cols_f = cols.max(1) as f32;
     let card_w = ((content_w - gap * (cols_f - 1.0)) / cols_f).max(160.0);
     (card_w * 9.0 / 16.0).round()
+}
+
+/// The page of the current route. The Stage is not one: the shell draws it anew every frame.
+pub fn render_page(
+    shell: &ZefluxAppShell,
+    palette: &ZefluxPalette,
+    cx: &mut Context<ZefluxAppShell>,
+) -> AnyElement {
+    let content_w = shell.content_width();
+    match &shell.route {
+        ActiveRoute::Watch => {
+            watch::render_watch_view(shell, content_w, palette, cx).into_any_element()
+        }
+        ActiveRoute::Listen => {
+            listen::render_listen_view(shell, content_w, palette, cx).into_any_element()
+        }
+        ActiveRoute::Library => {
+            library::render_library_view(shell, content_w, palette, cx).into_any_element()
+        }
+        ActiveRoute::Channel(channel) => {
+            channel::render_channel_view(shell, channel, content_w, palette, cx).into_any_element()
+        }
+        ActiveRoute::Stage => div().into_any_element(),
+    }
 }
 
 // =============================================================================
@@ -713,15 +743,16 @@ mod tests {
     }
 
     #[test]
-    fn responsive_continue_sphere_and_list_breakpoints_match_spec() {
+    fn responsive_continue_shelf_and_list_breakpoints_match_spec() {
         assert_eq!(responsive_continue_cols(600.0), 1);
         assert_eq!(responsive_continue_cols(900.0), 2);
         assert_eq!(responsive_continue_cols(1440.0), 3);
 
-        assert_eq!(responsive_sphere_cols(560.0), 2);
-        assert_eq!(responsive_sphere_cols(820.0), 3);
-        assert_eq!(responsive_sphere_cols(1150.0), 4);
-        assert_eq!(responsive_sphere_cols(1600.0), 5);
+        assert_eq!(responsive_shelf_cols(320.0), 2);
+        assert_eq!(responsive_shelf_cols(736.0), 4);
+        assert_eq!(responsive_shelf_cols(1152.0), 6);
+        assert_eq!(responsive_shelf_cols(1632.0), 8);
+        assert_eq!(responsive_shelf_cols(f32::NAN), 2);
 
         assert_eq!(responsive_list_cols(640.0), 1);
         assert_eq!(responsive_list_cols(1024.0), 2);

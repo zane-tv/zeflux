@@ -1,10 +1,16 @@
 use crate::icons::{render_icon, IconKind};
 use crate::motion::ease_out_cubic;
-use crate::views::grid_16_9_thumb_height;
+use crate::views::{
+    grid_16_9_thumb_height,
+    listen::{
+        listen_sections, Area, ListenLayout, BAND_BG, BAND_RADIUS, COVER_RADIUS, ROW_COVER,
+        ROW_GAP, ROW_RADIUS, TILE_RADIUS,
+    },
+};
 use gpui::{
-    canvas, div, fill, img, linear_color_stop, linear_gradient, point, prelude::*, px, rgba, size,
-    BoxShadow, Bounds, ContentMask, Corners, FontWeight, Hsla, ObjectFit, PathBuilder, Pixels,
-    RenderImage, Rgba, Window,
+    canvas, div, fill, img, linear_color_stop, linear_gradient, point, prelude::*, px, rgb, rgba,
+    size, BoxShadow, Bounds, ContentMask, Corners, FontWeight, Hsla, ObjectFit, PathBuilder,
+    Pixels, RenderImage, Rgba, Window,
 };
 use std::f32::consts::{PI, TAU};
 use std::sync::Arc;
@@ -468,39 +474,30 @@ fn paint_shimmer_surface(
         ..style.peak
     };
 
-    let left_bounds = Bounds {
-        origin: point(px(center_x - half_band), bounds.origin.y),
-        size: size(px(half_band), bounds.size.height),
-    };
-    let right_bounds = Bounds {
-        origin: point(px(center_x), bounds.origin.y),
-        size: size(px(half_band), bounds.size.height),
-    };
-
-    window.with_content_mask(Some(ContentMask { bounds }), |window| {
-        window.paint_quad(
-            fill(
-                left_bounds,
-                linear_gradient(
-                    90.0,
-                    linear_color_stop(clear, 0.0),
-                    linear_color_stop(style.peak, 1.0),
-                ),
-            )
-            .corner_radii(Corners::all(radius)),
-        );
-        window.paint_quad(
-            fill(
-                right_bounds,
-                linear_gradient(
-                    90.0,
-                    linear_color_stop(style.peak, 0.0),
-                    linear_color_stop(clear, 1.0),
-                ),
-            )
-            .corner_radii(Corners::all(radius)),
-        );
-    });
+    // Each side of the glint is the whole rounded block seen through a mask that ends at the sweep
+    // centre, so it follows the block's corners at every position and radius.
+    let (left, right) = (f32::from(bounds.left()), f32::from(bounds.right()));
+    let stop = |color: Hsla, x: f32| linear_color_stop(color, (x - left) / w);
+    let split = center_x.clamp(left, right);
+    let rising = linear_gradient(
+        90.0,
+        stop(clear, center_x - half_band),
+        stop(style.peak, center_x),
+    );
+    let falling = linear_gradient(
+        90.0,
+        stop(style.peak, center_x),
+        stop(clear, center_x + half_band),
+    );
+    for (from, to, ramp) in [(left, split, rising), (split, right, falling)] {
+        let side = Bounds {
+            origin: point(px(from), bounds.origin.y),
+            size: size(px(to - from), bounds.size.height),
+        };
+        window.with_content_mask(Some(ContentMask { bounds: side }), |window| {
+            window.paint_quad(fill(bounds, ramp).corner_radii(Corners::all(radius)));
+        });
+    }
 }
 
 #[inline]
@@ -687,99 +684,144 @@ pub fn render_card_grid_skeleton(
         }))
 }
 
-/// Animated layout-accurate Shimmer Skeleton for `Listen` (Audio Spheres + Releases rows) (#414).
-pub fn render_listen_skeleton(
-    sphere_cols: usize,
+/// Animated Shimmer Skeleton for `Listen`, placed by the same [`ListenLayout`] as the loaded page
+/// so nothing moves when the feed arrives (#414).
+pub(crate) fn render_listen_skeleton(
+    layout: &ListenLayout,
     phase: f32,
     reduced_motion: bool,
     palette: &ZefluxPalette,
     atmosphere_t: f32,
 ) -> impl IntoElement {
-    let cols = sphere_cols.max(2);
-    let (base, peak) = shimmer_colors(palette, atmosphere_t);
-
-    div()
-        .w_full()
-        .min_w_0()
-        .flex()
-        .flex_col()
-        .gap(px(24.0))
-        .child(
-            div()
-                .w_full()
-                .min_w_0()
-                .flex()
-                .flex_row()
-                .gap(px(14.0))
-                .children((0..cols).map(move |idx| {
-                    let offset = idx as f32 * 0.07;
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .p(px(16.0))
-                        .rounded(px(20.0))
-                        .bg(palette.panel)
-                        .border_1()
-                        .border_color(palette.border_hairline)
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .gap(px(12.0))
-                        .child(
-                            div()
-                                .w(px(112.0))
-                                .h(px(112.0))
-                                .rounded_full()
-                                .overflow_hidden()
-                                .child(shimmer_block(
-                                    56.0,
-                                    phase,
-                                    offset,
-                                    reduced_motion,
-                                    base,
-                                    peak,
-                                )),
-                        )
-                        .child(
-                            div()
-                                .w(gpui::relative(0.76))
-                                .h(px(12.0))
-                                .rounded_full()
-                                .overflow_hidden()
-                                .child(shimmer_block(
-                                    6.0,
-                                    phase,
-                                    offset + 0.04,
-                                    reduced_motion,
-                                    base,
-                                    peak,
-                                )),
-                        )
-                        .child(
-                            div()
-                                .w(gpui::relative(0.48))
-                                .h(px(10.0))
-                                .rounded_full()
-                                .overflow_hidden()
-                                .child(shimmer_block(
-                                    5.0,
-                                    phase,
-                                    offset + 0.07,
-                                    reduced_motion,
-                                    base,
-                                    peak,
-                                )),
-                        )
-                })),
-        )
-        .child(render_track_list_skeleton(
-            5,
-            false,
+    const TRACK_ROWS: usize = 8;
+    let block = move |(base, peak): (Hsla, Hsla), area: Area, radius: f32, offset: f32| {
+        area.div().child(shimmer_block(
+            radius,
             phase,
+            offset,
             reduced_motion,
-            palette,
-            atmosphere_t,
+            base,
+            peak,
         ))
+    };
+    // Cover, title and artist of one item, its cover centred in a row or on top of a tile.
+    let item = move |tone, cover: Area, radius, text: Area, offset| {
+        let title = Area {
+            w: text.w * 0.7,
+            h: 12.0,
+            ..text
+        };
+        let artist = Area {
+            y: text.y + 20.0,
+            w: text.w * 0.42,
+            h: 10.0,
+            ..text
+        };
+        [
+            block(tone, cover, radius, offset),
+            block(tone, title, 6.0, offset),
+            block(tone, artist, 5.0, offset),
+        ]
+    };
+    let row = move |tone, cell: Area, side: f32, offset| {
+        let mid = cell.y + cell.h * 0.5;
+        let text_x = cell.x + side + ROW_GAP;
+        item(
+            tone,
+            Area::new(cell.x, mid - side * 0.5, side, side),
+            ROW_RADIUS,
+            Area::new(text_x, mid - 15.0, cell.w - side - ROW_GAP, 0.0),
+            offset,
+        )
+    };
+
+    // The band is a dark artwork wash in every atmosphere, so its placeholders are too.
+    let on_band: (Hsla, Hsla) = (rgba(0xfdfcfc1a).into(), rgba(0xfdfcfc14).into());
+    let spot = layout.spotlight;
+    let copy = spot.copy;
+    let copy_end = copy.y + copy.h;
+    let line = move |up: f32, w: f32, h: f32| Area::new(copy.x, copy_end - up, copy.w * w, h);
+    let action = move |x: f32, w: f32| Area::new(spot.actions.x + x, spot.actions.y, w, 40.0);
+    let heading = Area {
+        y: spot.heading.y + 4.0,
+        w: 84.0,
+        h: 12.0,
+        ..spot.heading
+    };
+    let band = div()
+        .relative()
+        .flex_none()
+        .w_full()
+        .h(px(spot.h))
+        .rounded(px(BAND_RADIUS))
+        .bg(rgb(BAND_BG))
+        .child(block(on_band, spot.cover, COVER_RADIUS, 0.0))
+        .child(block(on_band, line(90.0, 0.82, 28.0), 8.0, 0.05))
+        .child(block(on_band, line(46.0, 0.46, 16.0), 8.0, 0.08))
+        .child(block(on_band, line(18.0, 0.28, 12.0), 6.0, 0.10))
+        .children(
+            [
+                action(0.0, 90.0),
+                action(98.0, 98.0),
+                action(204.0, 40.0),
+                action(252.0, 40.0),
+            ]
+            .map(|area| block(on_band, area, 20.0, 0.12)),
+        )
+        .child(spot.rule.div().bg(rgba(0xfdfcfc26)))
+        .child(block(on_band, heading, 6.0, 0.14))
+        .children((1..layout.picks).flat_map(|pick| {
+            let cell = spot.picks_grid.area(pick - 1);
+            let cell = Area {
+                x: spot.picks.x + cell.x,
+                y: spot.picks.y + cell.y,
+                ..cell
+            };
+            row(on_band, cell, spot.pick_cover, 0.12 + pick as f32 * 0.05)
+        }));
+
+    let on_page = shimmer_colors(palette, atmosphere_t);
+    let hairline = palette.border_hairline;
+    let (shelf, tracks) = (layout.shelf, layout.tracks);
+    let rows = TRACK_ROWS * tracks.cols;
+    listen_sections(
+        band,
+        Some((
+            block(on_page, Area::new(0.0, 5.0, 132.0, 16.0), 8.0, 0.2).into_any_element(),
+            div()
+                .relative()
+                .flex_none()
+                .w_full()
+                .h(px(shelf.height(shelf.cols)))
+                .children((0..shelf.cols).flat_map(|ix| {
+                    let cell = shelf.area(ix);
+                    let cover = Area { h: cell.w, ..cell };
+                    let text = Area {
+                        y: cell.w + 14.0,
+                        ..cell
+                    };
+                    item(on_page, cover, TILE_RADIUS, text, 0.2 + ix as f32 * 0.05)
+                }))
+                .into_any_element(),
+        )),
+        Some(
+            div()
+                .relative()
+                .w_full()
+                .h(px(tracks.height(rows)))
+                .children((tracks.cols..rows).map(|ix| {
+                    let cell = tracks.area(ix);
+                    let inset = ROW_COVER + ROW_GAP;
+                    Area::new(cell.x + inset, cell.y, cell.w - inset, 1.0)
+                        .div()
+                        .bg(hairline)
+                }))
+                .children((0..rows).flat_map(|ix| {
+                    row(on_page, tracks.area(ix), ROW_COVER, 0.3 + ix as f32 * 0.03)
+                }))
+                .into_any_element(),
+        ),
+    )
 }
 
 /// Animated layout-accurate Shimmer Skeleton for `Library -> Playlists` track list,
