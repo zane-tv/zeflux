@@ -27,7 +27,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tracing::{error, info, warn};
 
 #[inline]
@@ -562,22 +562,30 @@ fn run_software_clock_driver(
 
     let mut kernel = RtRenderKernel::new(SAMPLE_RATE, pcm_cons, tap_prod, Arc::clone(&shared));
     let mut buf = [0.0f32; 512]; // 256 stereo frames (~5.33 ms @ 48 kHz)
+    let block = Duration::from_secs_f64(256.0 / f64::from(SAMPLE_RATE));
+    // Waits take longer than asked for, by milliseconds when another app is in front. So each block
+    // has its own time instead of following the previous one, and late blocks catch up.
+    let mut due = Instant::now();
     let (lock, cvar) = &*stop_signal;
     loop {
-        let wait_dur = if !shared.is_playing.load(Ordering::Relaxed) && kernel.is_idle_settled() {
+        due += if !shared.is_playing.load(Ordering::Relaxed) && kernel.is_idle_settled() {
             Duration::from_millis(25)
         } else {
-            Duration::from_micros(5_333)
+            block
         };
         {
             let mut stopped = lock.lock();
             if *stopped {
                 break;
             }
-            cvar.wait_for(&mut stopped, wait_dur);
+            cvar.wait_until(&mut stopped, due);
             if *stopped {
                 break;
             }
+        }
+        // Whatever the computer slept through stays unplayed.
+        if due.elapsed() > Duration::from_millis(250) {
+            due = Instant::now();
         }
         kernel.process_output_buffer(&mut buf, 2);
     }
@@ -738,6 +746,33 @@ mod tests {
             tap_energy > 5.0,
             "FFT tap should receive full live audio while speaker is muted (energy={tap_energy})"
         );
+    }
+
+    #[test]
+    fn the_software_clock_plays_in_real_time() {
+        let shared = Arc::new(AudioSharedState::new(true));
+        let stop_signal = Arc::new((Mutex::new(false), Condvar::new()));
+        let (init_tx, init_rx) = mpsc::sync_channel(1);
+        let driver = {
+            let (shared, stop_signal) = (Arc::clone(&shared), Arc::clone(&stop_signal));
+            thread::spawn(move || run_software_clock_driver(shared, stop_signal, init_tx))
+        };
+        let (_, mut pcm_prod, _tap_cons) = init_rx.recv().unwrap();
+        let epoch = shared.active_epoch.load(Ordering::Acquire);
+        while pcm_prod.try_push(TaggedStereoFrame { l: 0.1, r: 0.1, epoch }).is_ok() {}
+
+        shared.is_playing.store(true, Ordering::Release);
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(900) {
+            while pcm_prod.try_push(TaggedStereoFrame { l: 0.1, r: 0.1, epoch }).is_ok() {}
+            thread::sleep(Duration::from_millis(4));
+        }
+        let pace = shared.position_sec() / start.elapsed().as_secs_f64();
+        assert!((0.93..=1.07).contains(&pace), "played at {pace:.2}x");
+
+        *stop_signal.0.lock() = true;
+        stop_signal.1.notify_all();
+        driver.join().unwrap();
     }
 
     #[test]

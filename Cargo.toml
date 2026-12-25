@@ -46,6 +46,8 @@ chrono = { version = "0.4", features = ["serde"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 
 # Native macOS & Desktop Integration
+core-foundation = "0.10"
+core-video = "0.4.3"
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", features = [
     "NSApplication",

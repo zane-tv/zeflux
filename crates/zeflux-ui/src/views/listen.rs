@@ -29,8 +29,10 @@ use std::rc::Rc;
 use std::sync::{Arc, LazyLock};
 use std::time::Instant;
 use zeflux_core::{
-    model::format_duration, sort_media_indices_by_feed, theme::lerp_hsla_via_rgba, FeedSort,
-    MediaItem, PlaybackMode, ZefluxPalette,
+    model::format_duration,
+    sort_media_indices_by_feed,
+    theme::{lerp_hsla_via_rgba, relative_luminance},
+    FeedSort, MediaItem, PlaybackMode, ZefluxPalette,
 };
 
 /// Hover group shared by every cell; GPUI resolves it to the innermost cell being painted.
@@ -1095,18 +1097,6 @@ fn cover(
         .child(art)
         .children(overlays)
         .into_any_element()
-}
-
-/// Relative luminance (WCAG) of an sRGB colour.
-fn relative_luminance([r, g, b]: [f32; 3]) -> f32 {
-    let linear = |c: f32| {
-        if c <= 0.040_45 {
-            c / 12.92
-        } else {
-            ((c + 0.055) / 1.055).powf(2.4)
-        }
-    };
-    0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
 }
 
 /// Black needed over a surface of this luminance for quiet wash text to keep 4.5:1 on it, even

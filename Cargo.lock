@@ -8470,6 +8470,8 @@ name = "zeflux-media"
 version = "0.8.1"
 dependencies = [
  "anyhow",
+ "core-foundation 0.10.0",
+ "core-video",
  "cpal",
  "gpui",
  "image",

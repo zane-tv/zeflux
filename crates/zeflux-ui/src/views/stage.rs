@@ -27,7 +27,11 @@ use zeflux_gpu::{
 
 /// Compute exact uncropped natural aspect-ratio bounds (`contain` / Fit) centered inside `container`
 /// so Cinema Video displays 100% of its `16:9` (or portrait) picture with zero edge cropping.
-fn fit_aspect_bounds(container: Bounds<Pixels>, img_w: f32, img_h: f32) -> Bounds<Pixels> {
+pub(crate) fn fit_aspect_bounds(
+    container: Bounds<Pixels>,
+    img_w: f32,
+    img_h: f32,
+) -> Bounds<Pixels> {
     let cw = f32::from(container.size.width).max(1.0);
     let ch = f32::from(container.size.height).max(1.0);
     if img_w <= 0.0 || img_h <= 0.0 {
@@ -862,10 +866,8 @@ fn render_cinema_video_stage(
                 )
                 // 2a. Live Video Frame Surface (`Fit` uncropped 16:9 OR `Fill` edge-to-edge cover)
                 //     OR Softly Dimmed Thumbnail Backdrop + Centered 36px Liquid Arc Ring (#414)
-                .child(if let Some(frame_img) = video_img {
-                    let img_sz = frame_img.size(0);
-                    let iw = img_sz.width.0 as f32;
-                    let ih = img_sz.height.0 as f32;
+                .child(if let Some(frame) = video_img {
+                    let (iw, ih) = frame.size();
                     div()
                         .size_full()
                         .relative()
@@ -893,14 +895,7 @@ fn render_cinema_video_stage(
                                         let cover = fill_aspect_bounds(bounds, iw, ih);
                                         window.with_content_mask(
                                             Some(ContentMask { bounds }),
-                                            |window| {
-                                                paint_shader_image(
-                                                    window,
-                                                    cover,
-                                                    px(0.0),
-                                                    &frame_img,
-                                                );
-                                            },
+                                            |window| frame.paint(window, cover, px(0.0)),
                                         );
                                         if !is_video_fs && !window.is_fullscreen() {
                                             window.paint_quad(quad(
@@ -919,7 +914,7 @@ fn render_cinema_video_stage(
                                                 window, fitted, radius, aura_rgb, atmo_t,
                                             );
                                         }
-                                        paint_shader_image(window, fitted, radius, &frame_img);
+                                        frame.paint(window, fitted, radius);
                                     }
                                 },
                             )

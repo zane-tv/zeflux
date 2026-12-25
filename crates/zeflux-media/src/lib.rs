@@ -8,13 +8,16 @@
 //!   click-free 1-click Bypass, M/S Spatial Width, LUFS Normalizer & `-0.5 dBFS` Anti-Clipping Limiter
 //! - Procedural Ambient Soundscape Synthesizer (*Vinyl Crackle*, *Warm Rain*, *Brown Noise*) + Sleep Timer cosine fade
 //! - Real-time 2048-pt Hann `rustfft` + 64 Bark bands + Spectral-Flux Beat Onset detector (`<8ms` latency)
-//! - Pure-Rust `symphonia` local audio fast-path + managed `ffmpeg` YouTube stream & VideoToolbox Cinema Video
-//!   with strictly bounded triple-buffered `Arc<VideoFrame>`, 16x9 Ambient Cinema Aura EMA, and 5s grace-window hard teardown
+//! - Pure-Rust `symphonia` local audio fast-path + managed `ffmpeg` for YouTube streams
+//! - Cinema Video decoded on the media engine of a Mac inside the app, or by `ffmpeg`, with a strictly
+//!   bounded queue of frames, 16x9 Ambient Cinema Aura EMA, and 5s grace-window hard teardown
 
 pub mod ambient;
 pub mod audio;
 pub mod dsp;
 pub mod fft;
+#[cfg(target_os = "macos")]
+pub mod media_engine;
 pub mod mic;
 pub mod player;
 pub mod video;
@@ -42,7 +45,7 @@ use std::time::{Duration, Instant};
 use tracing::debug;
 
 pub use crate::player::{PlaybackState, PlayerSnapshot};
-pub use crate::video::{select_smooth_video_fps, VideoFrame};
+pub use crate::video::{select_smooth_video_fps, VideoFrame, VideoPicture};
 pub use crate::waveform::{is_ffmpeg_available, resolve_ffmpeg_bin, resolve_ffprobe_bin};
 pub use zeflux_core::{AmbientSettings, AudioMetrics, DspSettings, EqPreset, PlaybackMode};
 
@@ -595,6 +598,11 @@ impl MediaEngine {
         self.video.set_surface_visible(visible, current_sec);
     }
 
+    /// Asks `redirect` for the address of every video stream from now on.
+    pub fn set_video_redirect(&self, redirect: video::Redirect) {
+        self.video.set_redirect(redirect);
+    }
+
     /// Returns whether the video display surface is currently marked visible.
     pub fn is_video_surface_visible(&self) -> bool {
         self.video.is_surface_visible()
@@ -652,7 +660,7 @@ impl MediaEngine {
         self.fft.latest_metrics()
     }
 
-    /// Latest triple-buffered hardware-decoded BGRA `VideoFrame` (if in `CinemaVideo` mode).
+    /// The `VideoFrame` that belongs to this moment of the sound (if in `CinemaVideo` mode).
     pub fn latest_video_frame(&self) -> Option<Arc<VideoFrame>> {
         self.video.latest_frame()
     }
@@ -818,7 +826,7 @@ mod tests {
             fps: 30.0,
             exact_scale_filter: false,
             force_fps_filter: true,
-            use_videotoolbox: true,
+            route: crate::video::DecodeRoute::FfmpegHardware,
         };
         let vf_1x = crate::video::build_video_vf_filter(&remote_meta, 1.0);
         assert!(!vf_1x.contains("setpts="));
@@ -836,7 +844,7 @@ mod tests {
             fps: 24.0,
             exact_scale_filter: true,
             force_fps_filter: false,
-            use_videotoolbox: true,
+            route: crate::video::DecodeRoute::FfmpegHardware,
         };
         let vf_local_2x = crate::video::build_video_vf_filter(&local_meta, 2.0);
         assert_eq!(vf_local_2x, "setpts=PTS/2.0000,fps=24,scale=640:360");
@@ -962,31 +970,24 @@ mod tests {
             fps: 30.0,
             exact_scale_filter: false,
             force_fps_filter: true,
-            use_videotoolbox: true,
+            route: crate::video::DecodeRoute::MediaEngine(crate::video::Codec::H264),
         };
         let http_video = crate::video::build_video_ffmpeg_args(
             "https://rr1.googlevideo.com/videoplayback?itag=137",
             0.0,
             &remote_meta,
             1.0,
-            true,
         );
         assert!(http_video.windows(2).any(|w| w == ["-reconnect", "1"]));
         assert!(http_video.windows(2).any(|w| w == ["-reconnect_streamed", "1"]));
         assert!(http_video.windows(2).any(|w| w == ["-reconnect_delay_max", "5"]));
         assert!(http_video.windows(2).any(|w| w == ["-rw_timeout", "15000000"]));
-        assert_eq!(
-            http_video.windows(2).any(|w| w == ["-hwaccel", "videotoolbox"]),
-            cfg!(target_os = "macos"),
-            "VideoToolbox hwaccel flag must ONLY be emitted on macOS"
-        );
 
         let local_video = crate::video::build_video_ffmpeg_args(
             "/Users/demo/movie.mp4",
             0.0,
             &remote_meta,
             1.0,
-            true,
         );
         assert!(!local_video.iter().any(|a| a == "-reconnect"));
         assert!(!local_video.iter().any(|a| a == "-rw_timeout"));
@@ -1109,7 +1110,7 @@ mod tests {
     }
 
     #[test]
-    fn videotoolbox_local_mp4_decodes_bgra_frame_and_computes_aura() {
+    fn local_mp4_plays_its_frames_in_their_colour_and_computes_aura() {
         let ffmpeg = resolve_ffmpeg_bin();
         if Command::new(&ffmpeg)
             .arg("-version")
@@ -1167,19 +1168,12 @@ mod tests {
             thread::sleep(Duration::from_millis(20));
         }
 
-        let frame = frame.expect("expected hardware-decoded BGRA VideoFrame from ffmpeg");
-        assert_eq!(frame.width, 320);
-        assert_eq!(frame.height, 180);
-        let bgra = frame.bgra_bytes();
-        assert_eq!(bgra.len(), 320 * 180 * 4);
-        // Verify non-black pixels & full opacity alpha == 255
-        let center_idx = ((90 * 320) + 160) * 4;
-        assert_eq!(bgra[center_idx + 3], 255, "video frame alpha must be 255");
-        assert!(
-            bgra[center_idx + 2] > 180,
-            "expected bright orange R channel (>180), got {}",
-            bgra[center_idx + 2]
-        );
+        let frame = frame.expect("a decoded frame");
+        assert_eq!((frame.width, frame.height), (320, 180));
+        let centre = frame.rgb_at(0.5, 0.5);
+        for (got, wanted) in centre.iter().zip([1.0, 80.0 / 255.0, 16.0 / 255.0]) {
+            assert!((got - wanted).abs() < 0.05, "expected orange, got {centre:?}");
+        }
 
         // Verify generation advances across multiple rendered frames (not frozen on frame 0!)
         let first_gen = frame.generation;
@@ -1277,16 +1271,12 @@ mod tests {
 
         let deadline = Instant::now() + Duration::from_secs(4);
         let mut got_gen = 0u64;
-        let mut saw_blue_opaque = false;
+        let mut saw_blue = false;
         while Instant::now() < deadline {
             if let Some(f) = engine.latest_video_frame() {
-                let bytes = f.bgra_bytes();
-                let center = ((f.height as usize / 2) * f.width as usize + f.width as usize / 2) * 4;
-                if bytes.len() > center + 3 && bytes[center] > 180 && bytes[center + 3] == 255 {
-                    saw_blue_opaque = true;
-                }
+                saw_blue |= f.rgb_at(0.5, 0.5)[2] > 0.7;
                 got_gen = f.generation;
-                if got_gen >= 3 && saw_blue_opaque {
+                if got_gen >= 3 && saw_blue {
                     break;
                 }
             }
@@ -1294,8 +1284,8 @@ mod tests {
         }
 
         assert!(
-            saw_blue_opaque && got_gen >= 3,
-            "VP9 WebM stream must emit opaque non-black BGRA frames with advancing generation (got_gen={got_gen}, blue={saw_blue_opaque})"
+            saw_blue && got_gen >= 3,
+            "VP9 WebM must show blue frames that advance (got_gen={got_gen}, blue={saw_blue})"
         );
 
         engine.prepare_switch();
@@ -1344,20 +1334,11 @@ mod tests {
                     first_ms = Some(t0.elapsed().as_millis());
                 }
                 max_gen = max_gen.max(f.generation);
-                let bytes = f.bgra_bytes();
-                if bytes.len() == (f.width * f.height * 4) as usize {
-                    // Check sampled pixels for alpha == 255 and non-black content
-                    let mut bright = 0usize;
-                    for px in bytes.as_chunks::<4>().0.iter().step_by(2048) {
-                        assert_eq!(px[3], 255, "video pixel alpha must be 255");
-                        if px[0] > 10 || px[1] > 10 || px[2] > 10 {
-                            bright += 1;
-                        }
-                    }
-                    if bright > 20 {
-                        saw_non_black = true;
-                    }
-                }
+                let bright = (0..400)
+                    .map(|i| f.rgb_at((i % 20) as f32 / 20.0, (i / 20) as f32 / 20.0))
+                    .filter(|rgb| rgb.iter().any(|v| *v > 0.04))
+                    .count();
+                saw_non_black |= bright > 20;
                 if max_gen >= 10 && saw_non_black {
                     break;
                 }
@@ -1370,7 +1351,7 @@ mod tests {
         );
         assert!(
             max_gen >= 10 && saw_non_black,
-            "expected >=10 advancing non-black YouTube BGRA frames (max_gen={max_gen}, non_black={saw_non_black})"
+            "expected >=10 advancing non-black YouTube frames (max_gen={max_gen}, non_black={saw_non_black})"
         );
 
         engine.prepare_switch();

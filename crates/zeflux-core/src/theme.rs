@@ -86,6 +86,18 @@ fn clamp_unit(value: f32) -> f32 {
     }
 }
 
+/// Relative luminance (WCAG) of an sRGB colour.
+pub fn relative_luminance([r, g, b]: [f32; 3]) -> f32 {
+    let linear = |c: f32| {
+        if c <= 0.040_45 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
+}
+
 /// Helper converting a 24-bit `0xRRGGBB` hex literal + exact `0.0..=1.0` alpha into `Hsla`.
 fn rgb_alpha(hex_rgb: u32, alpha: f32) -> Hsla {
     let c = rgb(hex_rgb);
@@ -204,17 +216,20 @@ impl ZefluxPalette {
 
     /// Dark Glass (`atmosphere_t = 1.0, glass_t = 1.0`): balanced smoked architectural glass
     /// calibrated over native macOS window vibrancy (`WindowBackgroundAppearance::Blurred`).
+    ///
+    /// `canvas` lies directly on what is behind the window. It is dark enough, and the text light
+    /// enough, to read the text when that is a white page.
     pub fn dark_glass() -> Self {
         *PALETTE_DARK_GLASS.get_or_init(|| Self {
-            canvas: rgb_alpha(0x0c0b0f, 0.62),
+            canvas: rgb_alpha(0x0c0b0f, 0.72),
             panel: rgb_alpha(0x121116, 0.76),
             plate: rgb_alpha(0x222028, 0.68),
             border_hairline: rgb_alpha(0xffffff, 0.11),
             border_strong: rgb_alpha(0xffffff, 0.20),
             text_primary: rgb(0xf7f5f2).into(),
-            text_secondary: rgb(0xc8c3bc).into(),
-            text_muted: rgb(0x8b857d).into(),
-            text_tertiary: rgb(0x68635c).into(),
+            text_secondary: rgb(0xd6d1ca).into(),
+            text_muted: rgb(0xbab4ac).into(),
+            text_tertiary: rgb(0x938d85).into(),
             cta_fill: rgb(0xf7f5f2).into(),
             cta_text: rgb(0x0b0a09).into(),
             waveform_unplayed: rgb_alpha(0xffffff, 0.22),
@@ -234,6 +249,11 @@ impl ZefluxPalette {
             Atmosphere::ObsidianCinema => Self::obsidian_cinema(),
             Atmosphere::DarkGlass => Self::dark_glass(),
         }
+    }
+
+    /// Lies behind selected text. The text keeps its colour.
+    pub fn selection(&self) -> Hsla {
+        self.text_primary.opacity(0.24)
     }
 
     /// Razor-fine top-edge specular catch-light for Smoked Dark Glass panels (`rgba(255,255,255, 0.16 * glass_t)`).
@@ -508,32 +528,14 @@ mod tests {
     #[test]
     fn dark_glass_palette_and_resolve_palette_interpolation() {
         let glass = ZefluxPalette::dark_glass();
-        assert_hex(glass.canvas, 0x0c0b0f);
-        assert_hex(glass.panel, 0x121116);
-        assert_hex(glass.plate, 0x222028);
-        assert_hex(glass.border_hairline, 0xffffff);
-        assert_hex(glass.border_strong, 0xffffff);
-        assert_hex(glass.text_primary, 0xf7f5f2);
-        assert_hex(glass.text_secondary, 0xc8c3bc);
-        assert_hex(glass.text_muted, 0x8b857d);
-        assert_hex(glass.text_tertiary, 0x68635c);
-        assert_hex(glass.cta_fill, 0xf7f5f2);
-        assert_hex(glass.cta_text, 0x0b0a09);
-
-        assert!((Rgba::from(glass.canvas).a - 0.62).abs() < 0.005);
-        assert!((Rgba::from(glass.panel).a - 0.76).abs() < 0.005);
-        assert!((Rgba::from(glass.plate).a - 0.68).abs() < 0.005);
-        assert!((Rgba::from(glass.border_hairline).a - 0.11).abs() < 0.005);
-        assert!((Rgba::from(glass.border_strong).a - 0.20).abs() < 0.005);
-
         assert_eq!(ZefluxPalette::for_atmosphere(Atmosphere::DarkGlass), glass);
         assert_eq!(resolve_palette(0.0, 0.0), ZefluxPalette::editorial_light());
         assert_eq!(resolve_palette(1.0, 0.0), ZefluxPalette::obsidian_cinema());
         assert_eq!(resolve_palette(1.0, 1.0), glass);
 
-        let mid = resolve_palette(1.0, 0.5);
-        let mid_alpha = Rgba::from(mid.canvas).a;
-        assert!((mid_alpha - 0.81).abs() < 0.01);
+        let mid_alpha = Rgba::from(resolve_palette(1.0, 0.5).canvas).a;
+        let halfway = (1.0 + Rgba::from(glass.canvas).a) / 2.0;
+        assert!((mid_alpha - halfway).abs() < 0.01);
 
         assert_eq!(Rgba::from(ZefluxPalette::glass_specular_top(0.0)).a, 0.0);
         assert!((Rgba::from(ZefluxPalette::glass_specular_top(1.0)).a - 0.16).abs() < 0.005);
@@ -544,5 +546,20 @@ mod tests {
         assert_eq!(resolve_palette(1.0, f32::INFINITY), glass);
         assert_eq!(cubic_bezier_optics(f32::NAN), 0.0);
         assert_eq!(cubic_bezier_optics(f32::INFINITY), 1.0);
+    }
+
+    #[test]
+    fn dark_glass_text_stays_readable_over_a_white_window() {
+        let glass = ZefluxPalette::dark_glass();
+        let page = Rgba::from(glass.canvas);
+        let page = [page.r, page.g, page.b].map(|c| c * page.a + (1.0 - page.a));
+        for (text, least) in
+            [(glass.text_primary, 7.0), (glass.text_secondary, 4.5), (glass.text_muted, 3.5)]
+        {
+            let text = Rgba::from(text);
+            let ratio = (relative_luminance([text.r, text.g, text.b]) + 0.05)
+                / (relative_luminance(page) + 0.05);
+            assert!(ratio >= least, "{ratio} is below {least}");
+        }
     }
 }

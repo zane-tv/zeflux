@@ -22,6 +22,7 @@ pub mod state;
 pub mod text;
 pub mod tooltip;
 pub mod update_modal;
+pub mod video_picture;
 pub mod views;
 
 pub use actions::{register_keybindings, SEARCH_KEY_CONTEXT, SHELL_KEY_CONTEXT};
@@ -41,12 +42,10 @@ use crate::actions::{
 };
 use crate::chrome_pane::recorded;
 use gpui::{
-    canvas, div, prelude::*, px, rgb, AnyView, Context, Hsla, MouseButton, Render, Rgba,
-    StyleRefinement, Window,
+    canvas, div, prelude::*, px, rgb, AnyView, Context, MouseButton, Render, StyleRefinement,
+    Window,
 };
-use zeflux_core::{
-    lerp_palette, theme::lerp_hsla_via_rgba, EcoRenderPolicy, PlaybackMode, VisualizerMode,
-};
+use zeflux_core::{EcoRenderPolicy, PlaybackMode, VisualizerMode};
 use zeflux_gpu::paint_cinematic_lighting;
 
 impl Render for ZefluxAppShell {
@@ -77,24 +76,9 @@ impl Render for ZefluxAppShell {
 
         let palette = self.palette();
         let is_video_fs = self.is_video_fullscreen_active();
-        // Edge-to-edge full-window smoked glass canvas (`alpha 0.38`) in Dark Glass so macOS
-        // vibrancy & 4-Layer Cinematic Lighting flood seamlessly across App Bar, Rail & Workspace (#181).
+        // One layer behind the whole window, which Dark Glass lets macOS vibrancy through (#181).
         // True Video Fullscreen uses pure `#000000` with zero app chrome (#217).
-        let root_bg = if is_video_fs {
-            rgb(0x000000).into()
-        } else if self.glass_t > 0.001 {
-            let base = lerp_palette(self.atmosphere_t).canvas;
-            let smoked_canvas: Hsla = Rgba {
-                r: 12.0 / 255.0,
-                g: 11.0 / 255.0,
-                b: 15.0 / 255.0,
-                a: 0.38,
-            }
-            .into();
-            lerp_hsla_via_rgba(base, smoked_canvas, self.glass_t)
-        } else {
-            palette.canvas
-        };
+        let root_bg = if is_video_fs { rgb(0x000000).into() } else { palette.canvas };
         let text_input_active = self.is_any_text_focused(window);
         let route_enter = self.route_enter_progress();
         let show_inspector = self.is_inspector_shown();

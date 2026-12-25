@@ -6,6 +6,7 @@ use crate::text::{
     clean_display_text, contains_any, contains_any_ignore_case, ends_with_ignore_case,
     leading_count, parse_count, sanitize_display_text,
 };
+use crate::video_choice::codec_worth;
 use crate::ytdlp::{prune_caption_tracks, CaptionTrack, ResolvedMedia, YtDlpResolver};
 use anyhow::{anyhow, Context, Result};
 use parking_lot::RwLock as SyncRwLock;
@@ -5504,7 +5505,7 @@ fn select_best_innertube_video(
     let cap_height = max_height.unwrap_or(2160).clamp(144, 2160);
 
     for c in candidates {
-        let Some(vcodec_raw) = c.vcodec.as_deref() else {
+        let Some(vcodec) = c.vcodec.as_deref() else {
             continue;
         };
         let height = c.height.unwrap_or(0);
@@ -5512,67 +5513,16 @@ fn select_best_innertube_video(
             continue;
         }
 
-        let vcodec = vcodec_raw.to_ascii_lowercase();
         let fps = c.fps.unwrap_or(30.0);
         let kbps = (c.bitrate_kbps.unwrap_or(0) as i64).min(50_000);
 
-        let is_h264 = vcodec.starts_with("avc1") || vcodec.contains("h264");
-        let is_hevc = vcodec.starts_with("hvc1")
-            || vcodec.starts_with("hev1")
-            || vcodec.contains("hevc");
-        let is_vp9 = vcodec.starts_with("vp9") || vcodec.starts_with("vp09");
-        let is_av1 = vcodec.starts_with("av01") || vcodec.contains("av1");
-
-        let mut score: i64 = 500_000;
-        if allow_explicit_4k {
-            score += (height as i64) * 30;
-            if is_h264 {
-                score += 6_000;
-            } else if is_hevc {
-                score += 5_500;
-            } else if is_vp9 {
-                score += 3_500;
-            } else if is_av1 {
-                score += 2_500;
-            }
-        } else if (720..=1080).contains(&height) {
-            if is_h264 {
-                score += 120_000;
-            } else if is_hevc {
-                score += 110_000;
-            } else if is_vp9 {
-                score += 60_000;
-            } else if is_av1 {
-                score += 35_000;
-            } else {
-                score += 20_000;
-            }
-            score += (height as i64) * 10;
-        } else if height > 1080 {
-            if is_h264 {
-                score += 115_000;
-            } else if is_hevc {
-                score += 112_000;
-            } else if is_vp9 {
-                score += 25_000;
-            } else if is_av1 {
-                score += 15_000;
-            } else {
-                score += 10_000;
-            }
-            score += (height as i64) * 4;
-        } else {
-            if is_h264 {
-                score += 30_000;
-            } else if is_hevc {
-                score += 28_000;
-            } else if is_vp9 {
-                score += 20_000;
-            } else {
-                score += 15_000;
-            }
-            score += (height as i64) * 10;
-        }
+        let mut score = 500_000 + codec_worth(vcodec, height, allow_explicit_4k);
+        score += i64::from(height)
+            * match height {
+                _ if allow_explicit_4k => 30,
+                0..=1080 => 10,
+                _ => 4,
+            };
 
         if c.container == "mp4" {
             score += 2_000;
@@ -6878,6 +6828,24 @@ mod tests {
             "streamingData": {
                 "adaptiveFormats": [
                     {
+                        "itag": 337,
+                        "url": "https://rr1.googlevideo.com/videoplayback?expire=1900000000&c=ANDROID_VR&id=337",
+                        "mimeType": "video/webm; codecs=\"vp9.2\"",
+                        "bitrate": 29076636,
+                        "width": 3840,
+                        "height": 2160,
+                        "fps": 60
+                    },
+                    {
+                        "itag": 401,
+                        "url": "https://rr1.googlevideo.com/videoplayback?expire=1900000000&c=ANDROID_VR&id=401",
+                        "mimeType": "video/mp4; codecs=\"av01.0.12M.08\"",
+                        "bitrate": 12076636,
+                        "width": 3840,
+                        "height": 2160,
+                        "fps": 25
+                    },
+                    {
                         "itag": 313,
                         "url": "https://rr1.googlevideo.com/videoplayback?expire=1900000000&c=ANDROID_VR&id=313",
                         "mimeType": "video/webm; codecs=\"vp9\"",
@@ -7010,7 +6978,7 @@ mod tests {
         assert_eq!(hd720.video_stream.as_ref().unwrap().itag, Some(136));
         assert_eq!(hd720.video_stream.as_ref().unwrap().height, Some(720));
 
-        // Explicit 4K (2160p) selects 4K itag 313
+        // Explicit 4K (2160p) selects 4K itag 313, VP9 without HDR, over AV1 and HDR
         let uhd4k = parse_innertube_player_json(&sample, "dQw4w9WgXcQ", Some(2160)).unwrap();
         assert_eq!(uhd4k.video_stream.as_ref().unwrap().itag, Some(313));
         assert_eq!(uhd4k.video_stream.as_ref().unwrap().height, Some(2160));

@@ -224,7 +224,7 @@ pub fn render_command_palette(
                                                 })
                                                 .rounded(px(4.0))
                                                 .bg(if shell.input_select_all {
-                                                    palette.plate
+                                                    palette.selection()
                                                 } else {
                                                     rgba(0x00000000).into()
                                                 })

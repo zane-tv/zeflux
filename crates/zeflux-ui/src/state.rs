@@ -16,6 +16,7 @@ use crate::motion::{ease_out_cubic, SpringRgb, SpringValue, SPRING_INERTIA, SPRI
 use crate::pip::PipWindow;
 use crate::views::lyrics_stage::LyricsStageState;
 use crate::shared_list::SharedList;
+use crate::video_picture::{replace_shown_frame, ShownFrame};
 use crate::views::lists::ViewLists;
 use gpui::{
     AnyWindowHandle, AppContext, Bounds, ClipboardItem, Context, Entity, EntityInputHandler,
@@ -53,9 +54,10 @@ use zeflux_gpu::{
 };
 use zeflux_media::{MediaEngine, PlaybackState, PlayerSnapshot};
 use zeflux_yt::{
-    extract_playlist_id, parse_youtube_url, reveal_in_finder, AuthManager, DeviceCodePollStatus,
-    DeviceCodeSession, DownloadManager, InboxItem, OAuthClientConfig, RemotePlaylist,
-    ResolvedPlaylistPage, UpNextPage, UpdateApplyOutcome, ZefluxYt,
+    extract_playlist_id, parse_youtube_url, reveal_in_finder, stream_relay::StreamRelay,
+    AuthManager, DeviceCodePollStatus, DeviceCodeSession, DownloadManager, InboxItem,
+    OAuthClientConfig, RemotePlaylist, ResolvedPlaylistPage, UpNextPage, UpdateApplyOutcome,
+    ZefluxYt,
 };
 
 const LOADING_FEED_SENTINEL: FeedState = FeedState::Loading;
@@ -609,6 +611,10 @@ impl ZefluxServices {
         let auth = AuthManager::new(Arc::clone(&store), KeychainStore::new());
         let yt = ZefluxYt::with_auth(auth.clone());
         let media = MediaEngine::new();
+        match StreamRelay::start(runtime.handle()) {
+            Ok(relay) => media.set_video_redirect(Box::new(move |url| relay.address_of(url))),
+            Err(error) => tracing::warn!(%error, "video streams come straight from YouTube"),
+        }
         let downloads = Arc::new(DownloadManager::with_runtime(
             Arc::clone(&store),
             runtime.handle().clone(),
@@ -792,7 +798,7 @@ pub struct ZefluxAppShell {
     pub loading_anim_phase: f32,
 
     // Zero-leak GPUI RenderImage slots
-    pub video_frame_slot: Option<Arc<RenderImage>>,
+    pub video_frame_slot: Option<Rc<ShownFrame>>,
     pub video_frame_gen: u64,
     pub clear_video_slot_pending: bool,
     pub shader_frame_slot: Option<Arc<RenderImage>>,
@@ -8260,7 +8266,9 @@ impl ZefluxAppShell {
 
         self.sync_shared_bridge();
         let services = Arc::clone(&self.services);
-        let bounds = Bounds::centered(None, size(px(360.0), px(216.0)), cx);
+        // Room for a 16:9 picture between the title and the controls, or for these alone.
+        let height = if self.playback_mode == PlaybackMode::CinemaVideo { 280.0 } else { 216.0 };
+        let bounds = Bounds::centered(None, size(px(360.0), px(height)), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: None,
@@ -8817,7 +8825,8 @@ impl ZefluxAppShell {
         self.playlist_import_input_active = false;
         self.comment_input_active = false;
         self.input_marked_range = None;
-        self.input_select_all = false;
+        // What was typed or pasted last is there to look at, and the next input replaces it.
+        self.input_select_all = prefill.is_none() && !self.cmd_query.is_empty();
         self.cmd_selected = 0;
         self.cmd_palette_spring.snap(0.0);
         self.cmd_palette_spring.set_target(1.0);
@@ -10323,7 +10332,7 @@ impl ZefluxAppShell {
 
         if self.clear_video_slot_pending {
             self.clear_video_slot_pending = false;
-            replace_render_image_slot(window, &mut self.video_frame_slot, None);
+            replace_shown_frame(window, &mut self.video_frame_slot, None);
         }
 
         if self.route != ActiveRoute::Stage {
@@ -10349,11 +10358,7 @@ impl ZefluxAppShell {
             if let Some(frame) = self.services.media.latest_video_frame() {
                 if frame.generation != self.video_frame_gen || self.video_frame_slot.is_none() {
                     self.video_frame_gen = frame.generation;
-                    replace_render_image_slot(
-                        window,
-                        &mut self.video_frame_slot,
-                        Some(Arc::clone(&frame.render_image)),
-                    );
+                    replace_shown_frame(window, &mut self.video_frame_slot, Some(frame));
                 }
             }
             return;

@@ -1,24 +1,18 @@
-//! Hardware-Accelerated Cinema Video Engine (macOS VideoToolbox + NEON software fallback
-//! via managed `ffmpeg` pipe).
+//! Decodes the video of `PlaybackMode::CinemaVideo` and hands out its frames in step with the sound.
 //!
-//! Designed strictly for low-RAM, instant-start, zero-stale Cinema Video & Video <-> Audio Morph:
-//! - Spawns `/opt/homebrew/bin/ffmpeg` ONLY when `PlaybackMode::CinemaVideo` is active.
-//! - Uses `-hwaccel videotoolbox` for VideoToolbox-supported codecs (H.264/HEVC/ProRes) and
-//!   automatically bypasses/falls back to NEON software decode (`libdav1d`/`libvpx`) for AV1/VP9
-//!   so Apple M1 NEVER stalls on unsupported hardware AV1 decode!
-//! - Captures `ffmpeg` stderr and runs a first-frame watchdog (`hwaccel` auto-fallback + warning logs).
-//! - Skips blocking network `ffprobe` on remote HTTP/HTTPS URLs by normalizing output to exact
-//!   `1280x720` @ `30fps` BGRA (`force_original_aspect_ratio=decrease` + obsidian pad), saving ~1.4s
-//!   of startup latency and eliminating frame-size mismatches across aspect ratios.
-//! - Stores decoded frames in a strictly bounded **triple-buffered** `Arc<VideoFrame>` slot
-//!   (max 3 frames ever in memory; ready-to-paint BGRA `Arc<gpui::RenderImage>`).
-//! - Samples a 16x9 perimeter grid on every frame with 220ms temporal EMA smoothing
-//!   to drive the **Ambient Cinema Aura** (`ambient_aura_rgb() -> [f32; 3]`).
-//! - **Hard Memory Teardown on Video -> Audio Morph (`M`):** keeps the video decoder warm
-//!   for a `5s` grace window, then terminates `ffmpeg` and clears all triple-buffer frame
-//!   slots immediately while audio plays continuously without a single glitch!
+//! - On macOS, H.264 and VP9 are decoded inside the app ([`crate::media_engine`]): frames stay on the
+//!   GPU, are not scaled down to 720p and carry the timestamps of the stream.
+//! - Everything else is decoded by `ffmpeg`, which pipes BGRA pixels of at most 1280x720 over.
+//!   [`DecodeRoute`] tells the routes apart and which one takes over when another fails.
+//! - A reader thread keeps up to [`VIDEO_PREFETCH_FRAMES`] frames ahead. The supervisor thread
+//!   publishes each at its time on the audio clock, into a slot that holds a single frame.
+//! - A 16x9 grid along the edge of every frame drives the **Ambient Cinema Aura**, smoothed over 220ms.
+//! - Leaving video mode or hiding the picture keeps the decoder warm for a few seconds, then stops
+//!   `ffmpeg` and frees all frames while the sound plays on.
 
 use crate::audio::AudioSharedState;
+#[cfg(target_os = "macos")]
+use crate::media_engine::{self, VideoSurface};
 use crate::waveform::{
     configure_background_command, resolve_ffmpeg_bin, resolve_ffprobe_bin,
     run_command_with_timeout,
@@ -29,9 +23,9 @@ use parking_lot::{Condvar, Mutex, RwLock};
 use smallvec::smallvec;
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use tracing::{debug, error, info, warn};
@@ -68,18 +62,29 @@ pub const AURA_EMA_TAU_SEC: f32 = 0.220;
 /// First-frame timeout for `-hwaccel videotoolbox` before falling back to NEON software decode.
 const HWACCEL_FIRST_FRAME_TIMEOUT: Duration = Duration::from_millis(3500);
 
+/// Starts closer to the beginning than this play from the beginning.
+const MIN_SEEK_SEC: f64 = 0.05;
+
 /// Browser-like HTTP User-Agent for YouTube CDN stream resilience.
 pub(crate) const HTTP_USER_AGENT: &str =
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
-/// A single hardware- or NEON-decoded BGRA video frame ready for direct `gpui::RenderImage` display.
+/// One decoded picture, and the moment of the stream it belongs to.
 pub struct VideoFrame {
     pub width: u32,
     pub height: u32,
     pub pts_sec: f64,
     pub generation: u64,
-    /// Pre-built GPUI `RenderImage` (BGRA pixel buffer owned once — zero duplicate pixel copies!).
-    pub render_image: Arc<RenderImage>,
+    pub picture: VideoPicture,
+}
+
+/// Where the pixels of a [`VideoFrame`] are.
+pub enum VideoPicture {
+    /// In memory, as BGRA: drawing them uploads them to the GPU.
+    Pixels(Arc<RenderImage>),
+    /// On the GPU, where the media engine decoded them.
+    #[cfg(target_os = "macos")]
+    Surface(VideoSurface),
 }
 
 impl VideoFrame {
@@ -93,19 +98,28 @@ impl VideoFrame {
     ) -> Option<Self> {
         let rgba_img = RgbaImage::from_raw(width, height, bgra)?;
         let frame = Frame::new(rgba_img);
-        let render_image = Arc::new(RenderImage::new(smallvec![frame]));
         Some(Self {
             width,
             height,
             pts_sec,
             generation,
-            render_image,
+            picture: VideoPicture::Pixels(Arc::new(RenderImage::new(smallvec![frame]))),
         })
     }
 
-    /// Borrow the underlying BGRA pixel bytes without copying.
-    pub fn bgra_bytes(&self) -> &[u8] {
-        self.render_image.as_bytes(0).unwrap_or(&[])
+    /// The colour at `(x, y)`, both from 0 to 1.
+    #[cfg(test)]
+    pub(crate) fn rgb_at(&self, x: f32, y: f32) -> [f32; 3] {
+        match &self.picture {
+            VideoPicture::Pixels(image) => {
+                let bgra = image.as_bytes(0).expect("one frame");
+                bgra_at(bgra, self.width, self.height, x, y)
+            }
+            #[cfg(target_os = "macos")]
+            VideoPicture::Surface(surface) => {
+                surface.read(|bytes| bytes.rgb(x, y)).expect("a readable picture")
+            }
+        }
     }
 }
 
@@ -252,6 +266,12 @@ impl VideoPrefetchQueue {
         }
     }
 
+    /// Whether nobody waits for frames any more.
+    #[cfg(target_os = "macos")]
+    fn is_closed(&self) -> bool {
+        self.inner.lock().closed
+    }
+
     #[cfg(test)]
     fn len(&self) -> usize {
         self.inner.lock().buf.len()
@@ -355,17 +375,27 @@ impl AtomicAuraRgb {
     }
 }
 
+/// The colour of the BGRA pixel at `(x, y)`, both from 0 to 1.
+fn bgra_at(bgra: &[u8], width: u32, height: u32, x: f32, y: f32) -> [f32; 3] {
+    let column = ((x * width as f32) as u32).min(width - 1) as usize;
+    let row = ((y * height as f32) as u32).min(height - 1) as usize;
+    let pixel = &bgra[(row * width as usize + column) * 4..];
+    [pixel[2], pixel[1], pixel[0]].map(|v| f32::from(v) / 255.0)
+}
+
 /// Sample a 16x9 perimeter grid from raw BGRA frame pixels for the Ambient Cinema Aura.
+pub fn sample_perimeter_aura_bgra(bgra: &[u8], width: u32, height: u32) -> [f32; 3] {
+    if width == 0 || height == 0 || bgra.len() < width as usize * height as usize * 4 {
+        return [0.06, 0.06, 0.06];
+    }
+    perimeter_aura(|x, y| bgra_at(bgra, width, height, x, y))
+}
+
+/// Averages the colours a picture has along its edge, on a 16x9 grid, for the Ambient Cinema Aura.
 ///
 /// Ignores near-black letterbox bars (`luma < 0.04`), boosts subtle chroma (`1.22x`),
 /// and caps peak luminance (`0.62`) so the cinema aura stays rich yet never overwhelms foreground chrome.
-pub fn sample_perimeter_aura_bgra(bgra: &[u8], width: u32, height: u32) -> [f32; 3] {
-    let w = width as usize;
-    let h = height as usize;
-    if w == 0 || h == 0 || bgra.len() < w * h * 4 {
-        return [0.06, 0.06, 0.06];
-    }
-
+fn perimeter_aura(colour_at: impl Fn(f32, f32) -> [f32; 3]) -> [f32; 3] {
     let mut sum_r = 0.0f32;
     let mut sum_g = 0.0f32;
     let mut sum_b = 0.0f32;
@@ -380,13 +410,8 @@ pub fn sample_perimeter_aura_bgra(bgra: &[u8], width: u32, height: u32) -> [f32;
             if gy != 0 && gy != ROWS - 1 && gx != 0 && gx != COLS - 1 {
                 continue;
             }
-            let px = ((gx * 2 + 1) * w / (COLS * 2)).min(w - 1);
-            let py = ((gy * 2 + 1) * h / (ROWS * 2)).min(h - 1);
-            let idx = (py * w + px) * 4;
-            let b = bgra[idx] as f32 / 255.0;
-            let g = bgra[idx + 1] as f32 / 255.0;
-            let r = bgra[idx + 2] as f32 / 255.0;
-
+            let [r, g, b] =
+                colour_at((gx as f32 + 0.5) / COLS as f32, (gy as f32 + 0.5) / ROWS as f32);
             let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
             if luma < 0.04 {
                 continue; // ignore letterbox / fade-to-black perimeter pixels
@@ -436,8 +461,51 @@ pub fn ema_smooth_aura(prev: [f32; 3], raw: [f32; 3], dt_sec: f32) -> [f32; 3] {
     ]
 }
 
+/// The codecs the app drives the media engine of a Mac for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Codec {
+    H264,
+    /// With 8 bits per channel, that is, without HDR.
+    Vp9,
+}
+
+impl Codec {
+    /// Makes `ffmpeg` pass the stream on as it came, in the simplest container that keeps its times.
+    /// Pictures before the start that was asked for, back to the key frame that decoding needs, get
+    /// times below zero.
+    pub(crate) fn output_args(self) -> Vec<&'static str> {
+        let container: &[&str] = match self {
+            Self::H264 => &["-flvflags", "no_duration_filesize", "-f", "flv"],
+            Self::Vp9 => &["-f", "ivf"],
+        };
+        let copy = ["-an", "-sn", "-dn", "-c:v", "copy", "-avoid_negative_ts", "disabled"];
+        [&copy, container, &["pipe:1"]].concat()
+    }
+}
+
+/// Who decodes a stream, from the least work for the CPU to the most.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DecodeRoute {
+    /// The media engine of a Mac, driven by the app. `ffmpeg` only fetches the stream.
+    MediaEngine(Codec),
+    /// The media engine, driven by `ffmpeg`, which converts every picture and pipes the pixels over.
+    FfmpegHardware,
+    /// `ffmpeg` on the CPU.
+    FfmpegSoftware,
+}
+
+impl DecodeRoute {
+    /// The route to take when this one shows nothing or breaks off.
+    fn fallback(self) -> Option<Self> {
+        match self {
+            Self::MediaEngine(Codec::H264) => Some(Self::FfmpegHardware),
+            Self::MediaEngine(Codec::Vp9) | Self::FfmpegHardware => Some(Self::FfmpegSoftware),
+            Self::FfmpegSoftware => None,
+        }
+    }
+}
+
 /// Extract YouTube numeric `itag=` query parameter if present in a googlevideo URL.
-#[cfg(target_os = "macos")]
 fn extract_youtube_itag(url: &str) -> Option<u32> {
     let (_, query) = url.split_once('?')?;
     for pair in query.split('&') {
@@ -450,64 +518,47 @@ fn extract_youtube_itag(url: &str) -> Option<u32> {
     None
 }
 
-/// Determine whether macOS VideoToolbox safely accelerates this stream.
+/// The route that costs the CPU the least for this stream.
 ///
-/// - On macOS (`#[cfg(target_os = "macos")]`): returns `true` for H.264/HEVC/ProRes and `false`
-///   for AV1/VP9 (Apple M1/M2 lack hardware AV1/VP9 decode, and FFmpeg 9.0.2 stalls stdout on
-///   `videotoolbox_vld` setup failure for AV1).
-/// - On Linux & Windows (`#[cfg(not(target_os = "macos"))]`) always returns `false` so FFmpeg
-///   uses safe cross-platform decode without macOS-only `-hwaccel videotoolbox`.
-pub fn url_supports_videotoolbox(url: &str, probed_codec: Option<&str>) -> bool {
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = (url, probed_codec);
-        false
+/// `codec` is the name `ffprobe` gave it, for local files. A YouTube stream shows its codec by its
+/// `itag`. Only Macs have a media engine this app can use, and AV1 stays with the CPU: `ffmpeg`
+/// stalls when it sets up the media engine for it on a Mac that lacks it.
+fn decode_route(url: &str, codec: Option<&str>) -> DecodeRoute {
+    if !cfg!(target_os = "macos") {
+        return DecodeRoute::FfmpegSoftware;
     }
-
-    #[cfg(target_os = "macos")]
-    {
-        if let Some(codec) = probed_codec {
-            let lower = codec.trim().to_ascii_lowercase();
-            if lower.contains("av1")
-                || lower.contains("av01")
-                || lower.contains("vp9")
-                || lower.contains("vp09")
-                || lower.contains("vp8")
-                || lower.contains("theora")
-            {
-                return false;
+    if let Some(codec) = codec {
+        let codec = codec.trim().to_ascii_lowercase();
+        return match codec.as_str() {
+            "h264" => DecodeRoute::MediaEngine(Codec::H264),
+            "vp9" => DecodeRoute::MediaEngine(Codec::Vp9),
+            _ if ["hevc", "prores", "mpeg"].iter().any(|name| codec.contains(name)) => {
+                DecodeRoute::FfmpegHardware
             }
-            return lower.contains("h264")
-                || lower.contains("avc")
-                || lower.contains("hevc")
-                || lower.contains("h265")
-                || lower.contains("prores")
-                || lower.contains("mpeg");
+            _ => DecodeRoute::FfmpegSoftware,
+        };
+    }
+    match extract_youtube_itag(url) {
+        // H.264
+        Some(
+            18 | 22 | 133..=138 | 160 | 229..=232 | 264 | 266 | 270 | 298 | 299 | 311 | 312,
+        ) => return DecodeRoute::MediaEngine(Codec::H264),
+        // VP9
+        Some(242..=248 | 271 | 278 | 302 | 303 | 308 | 313 | 315) => {
+            return DecodeRoute::MediaEngine(Codec::Vp9);
         }
-
-        if let Some(itag) = extract_youtube_itag(url) {
-            // Known YouTube AV1 itags (394-402, 571, 694-701) & VP9 itags (242-248, 271, 278, 302-315, 330-337, 602-628)
-            let is_av1 = matches!(itag, 394..=402 | 571 | 694..=701);
-            let is_vp9 = matches!(
-                itag,
-                242..=248 | 271 | 278 | 302 | 303 | 308 | 313 | 315 | 330..=337 | 602..=628
-            );
-            if is_av1 || is_vp9 {
-                return false;
-            }
-            // Known YouTube H.264 / AVC1 itags
-            let is_h264 = matches!(
-                itag,
-                18 | 22 | 133..=138 | 160 | 229..=232 | 264 | 266 | 270 | 298 | 299 | 311 | 312
-            );
-            if is_h264 {
-                return true;
-            }
+        // VP9 with HDR or in segments, then AV1
+        Some(330..=337 | 602..=628 | 394..=402 | 571 | 694..=701) => {
+            return DecodeRoute::FfmpegSoftware;
         }
-
-        // Also skip VideoToolbox for `.webm` URLs/paths (almost always VP8/VP9/AV1)
-        let lower_url = url.to_ascii_lowercase();
-        !(lower_url.contains("mime=video%2fwebm") || lower_url.ends_with(".webm"))
+        _ => {}
+    }
+    // WebM holds VP8, VP9 or AV1.
+    let url = url.to_ascii_lowercase();
+    if url.contains("mime=video%2fwebm") || url.ends_with(".webm") {
+        DecodeRoute::FfmpegSoftware
+    } else {
+        DecodeRoute::FfmpegHardware
     }
 }
 
@@ -529,7 +580,7 @@ pub(crate) struct ProbedVideoMeta {
     pub fps: f64,
     pub exact_scale_filter: bool,
     pub force_fps_filter: bool,
-    pub use_videotoolbox: bool,
+    pub route: DecodeRoute,
 }
 
 /// Fit source dimensions inside `VIDEO_MAX_WIDTH x VIDEO_MAX_HEIGHT` without upscaling,
@@ -558,7 +609,7 @@ fn resolve_video_meta(url: &str, fps_hint: Option<f32>) -> ProbedVideoMeta {
             fps: select_smooth_video_fps(fps_hint),
             exact_scale_filter: false,
             force_fps_filter: true,
-            use_videotoolbox: url_supports_videotoolbox(url, None),
+            route: decode_route(url, None),
         };
     }
 
@@ -569,7 +620,7 @@ fn resolve_video_meta(url: &str, fps_hint: Option<f32>) -> ProbedVideoMeta {
         fps: select_smooth_video_fps(fps_hint),
         exact_scale_filter: false,
         force_fps_filter: false,
-        use_videotoolbox: url_supports_videotoolbox(url, None),
+        route: decode_route(url, None),
     };
 
     let mut cmd = Command::new(resolve_ffprobe_bin());
@@ -579,7 +630,7 @@ fn resolve_video_meta(url: &str, fps_hint: Option<f32>) -> ProbedVideoMeta {
         "-select_streams",
         "v:0",
         "-show_entries",
-        "stream=codec_name,width,height,avg_frame_rate,r_frame_rate",
+        "stream=codec_name,width,height,avg_frame_rate,r_frame_rate:stream_side_data=rotation",
         "-of",
         "csv=p=0:s=,",
         url,
@@ -634,6 +685,15 @@ fn resolve_video_meta(url: &str, fps_hint: Option<f32>) -> ProbedVideoMeta {
         .filter(|&f| f.is_finite() && (5.0..=120.0).contains(&f))
         .unwrap_or(30.0);
 
+    // Phones store upright video on its side: `ffmpeg` turns the pictures, the media engine does not.
+    let angle = parts.get(5).and_then(|angle| angle.trim().parse::<i32>().ok()).unwrap_or(0);
+    let (src_w, src_h) = if angle % 180 == 0 { (src_w, src_h) } else { (src_h, src_w) };
+    let mut route = decode_route(url, Some(codec_name));
+    if let (true, DecodeRoute::MediaEngine(_), Some(other)) = (angle != 0, route, route.fallback())
+    {
+        route = other;
+    }
+
     // Aspect-preserving even dimensions capped inside VIDEO_MAX_WIDTH x VIDEO_MAX_HEIGHT (never upscaling)
     let (out_w, out_h) = fit_video_dimensions(src_w, src_h);
 
@@ -643,7 +703,7 @@ fn resolve_video_meta(url: &str, fps_hint: Option<f32>) -> ProbedVideoMeta {
         fps,
         exact_scale_filter: true,
         force_fps_filter: false,
-        use_videotoolbox: url_supports_videotoolbox(url, Some(codec_name)),
+        route,
     }
 }
 
@@ -683,7 +743,6 @@ pub(crate) fn build_video_ffmpeg_args(
     start_sec: f64,
     meta: &ProbedVideoMeta,
     speed: f32,
-    use_videotoolbox: bool,
 ) -> Vec<String> {
     let mut args = vec![
         "-nostdin".to_string(),
@@ -697,12 +756,9 @@ pub(crate) fn build_video_ffmpeg_args(
         "2".to_string(),
     ];
 
-    #[cfg(target_os = "macos")]
-    if use_videotoolbox {
+    if meta.route == DecodeRoute::FfmpegHardware {
         args.extend(["-hwaccel".to_string(), "videotoolbox".to_string()]);
     }
-    #[cfg(not(target_os = "macos"))]
-    let _ = use_videotoolbox;
 
     if is_remote_http(url) {
         args.extend([
@@ -729,16 +785,20 @@ pub(crate) fn build_video_ffmpeg_args(
     }
 
     // Place `-ss` BEFORE `-i` for instant HTTP byte-range keyframe seeking!
-    if start_sec > 0.05 {
+    if start_sec > MIN_SEEK_SEC {
         args.push("-ss".to_string());
         args.push(format!("{start_sec:.3}"));
+    }
+    args.extend(["-i".to_string(), url.to_string()]);
+
+    if let DecodeRoute::MediaEngine(codec) = meta.route {
+        args.extend(codec.output_args().iter().map(|arg| arg.to_string()));
+        return args;
     }
 
     let vf = build_video_vf_filter(meta, speed);
 
     args.extend([
-        "-i".to_string(),
-        url.to_string(),
         "-an".to_string(),
         "-sws_flags".to_string(),
         "bilinear".to_string(),
@@ -758,17 +818,23 @@ fn spawn_video_ffmpeg(
     start_sec: f64,
     meta: &ProbedVideoMeta,
     speed: f32,
-    use_videotoolbox: bool,
 ) -> std::io::Result<Child> {
-    let args = build_video_ffmpeg_args(url, start_sec, meta, speed, use_videotoolbox);
+    let args = build_video_ffmpeg_args(url, start_sec, meta, speed);
     let mut cmd = Command::new(resolve_ffmpeg_bin());
     configure_background_command(&mut cmd);
+    if url.starts_with("http://127.0.0.1") {
+        // A proxy that the environment asks for cannot reach this computer.
+        cmd.env("no_proxy", "127.0.0.1");
+    }
     cmd.args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
 }
+
+/// Gives another address to read a stream from, or `None` to read it from its own.
+pub type Redirect = Box<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
 /// Manages hardware-accelerated video decoding, decoupled 3-frame prefetching, precision A/V clock sync,
 /// 16x9 Ambient Aura EMA, instant zero-stale `prepare_switch()`, and grace-window hard teardown.
@@ -782,6 +848,7 @@ pub struct VideoController {
     active_prefetch: Arc<Mutex<Option<Arc<VideoPrefetchQueue>>>>,
     video_active: Arc<AtomicBool>,
     surface_visible: Arc<AtomicBool>,
+    redirect: Arc<OnceLock<Redirect>>,
     stop_flag: Arc<AtomicBool>,
     handle: Mutex<Option<JoinHandle<()>>>,
 }
@@ -808,9 +875,11 @@ impl VideoController {
         let active_prefetch = Arc::new(Mutex::new(None));
         let video_active = Arc::new(AtomicBool::new(false));
         let surface_visible = Arc::new(AtomicBool::new(true));
+        let redirect = Arc::new(OnceLock::new());
         let stop_flag = Arc::new(AtomicBool::new(false));
 
         let slot_ref = Arc::clone(&frame_slot);
+        let redirect_ref = Arc::clone(&redirect);
         let has_frame_ref = Arc::clone(&has_frame);
         let aura_ref = Arc::clone(&aura_rgb);
         let target_ref = Arc::clone(&target);
@@ -833,6 +902,7 @@ impl VideoController {
                     child_ref,
                     prefetch_ref,
                     active_ref,
+                    redirect_ref,
                     stop_ref,
                 );
             })
@@ -852,9 +922,15 @@ impl VideoController {
             active_prefetch,
             video_active,
             surface_visible,
+            redirect,
             stop_flag,
             handle: Mutex::new(handle),
         }
+    }
+
+    /// Asks `redirect` for the address of every stream from now on. Only the first call counts.
+    pub fn set_redirect(&self, redirect: Redirect) {
+        let _ = self.redirect.set(redirect);
     }
 
     fn kill_active_child_now(&self) {
@@ -1083,10 +1159,10 @@ struct ActiveVideoProcess {
     meta: ProbedVideoMeta,
     start_sec: f64,
     speed: f32,
-    frames_presented: u64,
+    /// The time of the frame that came out of the queue last.
+    last_pts_sec: Option<f64>,
     dropped_streak: u32,
-    used_videotoolbox: bool,
-    hwaccel_failed: Arc<AtomicBool>,
+    decoder_failed: Arc<AtomicBool>,
     got_first_frame: Arc<AtomicBool>,
     stderr_tail: Arc<Mutex<String>>,
     prefetch: Arc<VideoPrefetchQueue>,
@@ -1124,29 +1200,113 @@ fn teardown_active_process(
     *active_prefetch.lock() = None;
 }
 
+/// Numbers the decoded frames and queues them for the supervisor.
+struct FrameOutput {
+    prefetch: Arc<VideoPrefetchQueue>,
+    got_first_frame: Arc<AtomicBool>,
+    generations: Arc<AtomicU64>,
+    next_index: u64,
+}
+
+impl FrameOutput {
+    fn next_generation(&self) -> u64 {
+        self.generations.fetch_add(1, Ordering::Relaxed).wrapping_add(1)
+    }
+
+    /// Returns `false` once nobody waits for frames any more.
+    fn push(&mut self, frame: VideoFrame, raw_aura: [f32; 3]) -> bool {
+        self.got_first_frame.store(true, Ordering::Release);
+        let frame_index = self.next_index;
+        self.next_index += 1;
+        self.prefetch.push(PrefetchedVideoFrame {
+            frame: Arc::new(frame),
+            raw_aura,
+            frame_index,
+        })
+    }
+}
+
+/// Decodes a compressed stream on the media engine until it ends. Fails when that cannot decode it.
+#[cfg(target_os = "macos")]
+fn read_compressed(
+    codec: Codec,
+    pipe: ChildStdout,
+    start_t: f64,
+    fps: f64,
+    speed: f64,
+    output: &mut FrameOutput,
+) -> Result<(), i32> {
+    let origin = if start_t > MIN_SEEK_SEC { start_t } else { 0.0 };
+    let frame_ms = 1000.0 / fps;
+    // Like the `fps` filter of the other routes, with room for times rounded to milliseconds.
+    let min_gap_ms = frame_ms * speed - 4.0;
+    let queue = Arc::clone(&output.prefetch);
+    let wanted = || !queue.is_closed();
+    let show = |at_ms, surface: VideoSurface| {
+        let aura = surface.read(|bytes| perimeter_aura(|x, y| bytes.rgb(x, y)));
+        let frame = VideoFrame {
+            width: surface.width(),
+            height: surface.height(),
+            pts_sec: origin + f64::from(at_ms) / 1000.0,
+            generation: output.next_generation(),
+            picture: VideoPicture::Surface(surface),
+        };
+        output.push(frame, aura.unwrap_or_default())
+    };
+    media_engine::play(codec, pipe, wanted, frame_ms.ceil() as i32, min_gap_ms as i32, show)
+}
+
+/// Reads BGRA frames of a fixed size until the pipe ends. They carry no times and are counted instead.
+fn read_pixels(
+    mut pipe: ChildStdout,
+    (width, height): (u32, u32),
+    start_t: f64,
+    fps: f64,
+    speed: f64,
+    output: &mut FrameOutput,
+) {
+    loop {
+        let mut bgra = vec![0u8; width as usize * height as usize * 4];
+        if pipe.read_exact(&mut bgra).is_err() {
+            return;
+        }
+        let aura = sample_perimeter_aura_bgra(&bgra, width, height);
+        let pts_sec = start_t + (output.next_index as f64 / fps) * speed;
+        let generation = output.next_generation();
+        let Some(frame) = VideoFrame::from_bgra(width, height, pts_sec, generation, bgra) else {
+            return;
+        };
+        if !output.push(frame, aura) {
+            return;
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn launch_video_process(
     url: &str,
+    redirect: &OnceLock<Redirect>,
     start_t: f64,
     meta: &ProbedVideoMeta,
     speed: f32,
-    use_videotoolbox: bool,
     expected_seq: u64,
     command_seq: &Arc<AtomicU64>,
-    stop_flag: &Arc<AtomicBool>,
     active_child: &Arc<Mutex<Option<Child>>>,
     active_prefetch: &Arc<Mutex<Option<Arc<VideoPrefetchQueue>>>>,
     frame_gen_counter: &Arc<AtomicU64>,
 ) -> Option<ActiveVideoProcess> {
     reap_shared_child(active_child);
-    let mut child = match spawn_video_ffmpeg(url, start_t, meta, speed, use_videotoolbox) {
+    let route = meta.route;
+    let elsewhere = redirect.get().and_then(|redirect| redirect(url));
+    let source = elsewhere.as_deref().unwrap_or(url);
+    let mut child = match spawn_video_ffmpeg(source, start_t, meta, speed) {
         Ok(c) => c,
         Err(e) => {
-            warn!(error = %e, use_videotoolbox, "failed to spawn video ffmpeg decoder");
+            warn!(error = %e, ?route, "failed to spawn video ffmpeg decoder");
             return None;
         }
     };
-    let Some(mut stdout) = child.stdout.take() else {
+    let Some(stdout) = child.stdout.take() else {
         let _ = child.kill();
         let _ = child.wait();
         return None;
@@ -1154,7 +1314,7 @@ fn launch_video_process(
     let stderr = child.stderr.take();
     *active_child.lock() = Some(child);
 
-    let hwaccel_failed = Arc::new(AtomicBool::new(false));
+    let decoder_failed = Arc::new(AtomicBool::new(false));
     let got_first_frame = Arc::new(AtomicBool::new(false));
     let stderr_tail = Arc::new(Mutex::new(String::new()));
     let prefetch = Arc::new(VideoPrefetchQueue::new(VIDEO_PREFETCH_FRAMES));
@@ -1164,7 +1324,7 @@ fn launch_video_process(
     // we detect VideoToolbox unsupported-codec failures (like AV1 on M1) in <200ms!
     if let Some(err_pipe) = stderr {
         let tail_ref = Arc::clone(&stderr_tail);
-        let hw_fail_ref = Arc::clone(&hwaccel_failed);
+        let hw_fail_ref = Arc::clone(&decoder_failed);
         let child_kill_ref = Arc::clone(active_child);
         let _ = thread::Builder::new()
             .name("zeflux-video-err".into())
@@ -1176,7 +1336,7 @@ fn launch_video_process(
                         continue;
                     }
                     let lower = trimmed.to_ascii_lowercase();
-                    if use_videotoolbox
+                    if route == DecodeRoute::FfmpegHardware
                         && (lower.contains("hwaccel initialisation returned error")
                             || lower.contains("doesn't support hardware accelerated")
                             || lower.contains("failed setup for format videotoolbox"))
@@ -1204,9 +1364,9 @@ fn launch_video_process(
 
     // First-frame watchdog for `-hwaccel videotoolbox`: if VideoToolbox stalls silently on frame 0
     // for >3.5s, abort and fall back cleanly to software NEON decode!
-    if use_videotoolbox {
+    if route == DecodeRoute::FfmpegHardware {
         let got_ref = Arc::clone(&got_first_frame);
-        let hw_fail_ref = Arc::clone(&hwaccel_failed);
+        let hw_fail_ref = Arc::clone(&decoder_failed);
         let seq_ref = Arc::clone(command_seq);
         let child_kill_ref = Arc::clone(active_child);
         let _ = thread::Builder::new()
@@ -1232,69 +1392,37 @@ fn launch_video_process(
             });
     }
 
-    // Spawn decoupled reader thread (`zeflux-vid-read`): continuously drains `ffmpeg` stdout,
-    // computes 16x9 perimeter aura, builds `Arc<VideoFrame>`, and pushes into the bounded
-    // 3-frame `VideoPrefetchQueue` so HTTP chunk jitter & pipe reads NEVER stall the pacer!
-    let reader_prefetch = Arc::clone(&prefetch);
-    let reader_got_first = Arc::clone(&got_first_frame);
-    let reader_stop = Arc::clone(stop_flag);
-    let reader_seq = Arc::clone(command_seq);
-    let reader_gen = Arc::clone(frame_gen_counter);
-    let out_w = meta.out_width;
-    let out_h = meta.out_height;
+    // The reader decodes ahead of the supervisor, up to the size of the queue, so that uneven HTTP
+    // delivery never holds up a frame that is due.
+    let mut output = FrameOutput {
+        prefetch: Arc::clone(&prefetch),
+        got_first_frame: Arc::clone(&got_first_frame),
+        generations: Arc::clone(frame_gen_counter),
+        next_index: 0,
+    };
+    #[cfg(target_os = "macos")]
+    let reader_failed = Arc::clone(&decoder_failed);
+    let size = (meta.out_width, meta.out_height);
     let fps = meta.fps;
     let speed_f64 = speed.clamp(0.5, 2.0) as f64;
 
     let reader_handle = thread::Builder::new()
         .name("zeflux-vid-read".into())
         .spawn(move || {
-            let frame_bytes = (out_w as usize) * (out_h as usize) * 4;
-            let mut frame_index = 0u64;
-            let mut reusable_buf: Vec<u8> = Vec::new();
-
-            loop {
-                if reader_stop.load(Ordering::Acquire)
-                    || reader_seq.load(Ordering::Acquire) != expected_seq
-                {
-                    break;
-                }
-                if reusable_buf.len() != frame_bytes {
-                    reusable_buf = vec![0u8; frame_bytes];
-                }
-                if !read_exact_interruptible(
-                    &mut stdout,
-                    &mut reusable_buf,
-                    &reader_stop,
-                    &reader_seq,
-                    expected_seq,
-                ) {
-                    break;
-                }
-                if frame_index == 0 {
-                    reader_got_first.store(true, Ordering::Release);
-                }
-
-                let raw_aura = sample_perimeter_aura_bgra(&reusable_buf, out_w, out_h);
-                let published_buf = std::mem::take(&mut reusable_buf);
-                let gen = reader_gen.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
-                let est_pts = start_t + (frame_index as f64 / fps) * speed_f64;
-
-                if let Some(frame) =
-                    VideoFrame::from_bgra(out_w, out_h, est_pts, gen, published_buf)
-                {
-                    let item = PrefetchedVideoFrame {
-                        frame: Arc::new(frame),
-                        raw_aura,
-                        frame_index,
-                    };
-                    if !reader_prefetch.push(item) {
-                        break;
+            // Ends when the stream does, or once the queue is closed and `ffmpeg` stopped.
+            match route {
+                #[cfg(target_os = "macos")]
+                DecodeRoute::MediaEngine(codec) => {
+                    let result =
+                        read_compressed(codec, stdout, start_t, fps, speed_f64, &mut output);
+                    if let Err(status) = result {
+                        warn!(status, "the media engine cannot decode this video");
+                        reader_failed.store(true, Ordering::Release);
                     }
                 }
-                frame_index = frame_index.wrapping_add(1);
+                _ => read_pixels(stdout, size, start_t, fps, speed_f64, &mut output),
             }
-
-            reader_prefetch.mark_eof();
+            output.prefetch.mark_eof();
         })
         .map_err(|e| {
             error!(error = %e, "failed to spawn zeflux-vid-read thread");
@@ -1310,23 +1438,21 @@ fn launch_video_process(
     }
 
     info!(
-        width = meta.out_width,
-        height = meta.out_height,
         fps = meta.fps,
         start_sec = start_t,
         speed,
-        hwaccel = use_videotoolbox,
-        "CinemaVideo ffmpeg decoder spawned"
+        ?route,
+        relayed = elsewhere.is_some(),
+        "video decoder started"
     );
     Some(ActiveVideoProcess {
         url: url.to_string(),
         meta: meta.clone(),
         start_sec: start_t,
         speed,
-        frames_presented: 0,
+        last_pts_sec: None,
         dropped_streak: 0,
-        used_videotoolbox: use_videotoolbox,
-        hwaccel_failed,
+        decoder_failed,
         got_first_frame,
         stderr_tail,
         prefetch,
@@ -1347,6 +1473,7 @@ fn run_video_supervisor(
     active_child: Arc<Mutex<Option<Child>>>,
     active_prefetch: Arc<Mutex<Option<Arc<VideoPrefetchQueue>>>>,
     video_active: Arc<AtomicBool>,
+    redirect: Arc<OnceLock<Redirect>>,
     stop_flag: Arc<AtomicBool>,
 ) {
     let mut active: Option<ActiveVideoProcess> = None;
@@ -1397,13 +1524,16 @@ fn run_video_supervisor(
                 (Some(url), true) => {
                     // Check if we already have a warm process for the exact same URL & speed near current clock
                     let can_reuse = active.as_ref().is_some_and(|proc| {
-                        let proc_pts = proc.start_sec
-                            + (proc.frames_presented as f64 / proc.meta.fps) * (proc.speed as f64);
-                        let drift = (proc_pts - spec.seek_sec).abs();
+                        let behind = spec.seek_sec - proc.last_pts_sec.unwrap_or(proc.start_sec);
+                        // The media engine decodes what was missed much faster than `ffmpeg` starts.
+                        let most = match proc.meta.route {
+                            DecodeRoute::MediaEngine(_) => 2.5,
+                            _ => 0.45,
+                        };
                         proc.url == *url
                             && proc.grace_started.is_some()
                             && (proc.speed - spec.speed).abs() <= 0.005
-                            && drift < 0.45
+                            && (-0.45..most).contains(&behind)
                     });
 
                     if can_reuse {
@@ -1418,40 +1548,19 @@ fn run_video_supervisor(
                         let meta = resolve_video_meta(url, spec.fps_hint);
                         // Sample live audio clock AFTER metadata prep so initial lag is minimized
                         let start_t = audio_state.position_sec().max(spec.seek_sec);
-                        let try_hw = meta.use_videotoolbox;
 
                         active = launch_video_process(
                             url,
+                            &redirect,
                             start_t,
                             &meta,
                             spec.speed,
-                            try_hw,
                             last_seen_seq,
                             &command_seq,
-                            &stop_flag,
                             &active_child,
                             &active_prefetch,
                             &frame_gen_counter,
-                        )
-                        .or_else(|| {
-                            if try_hw {
-                                launch_video_process(
-                                    url,
-                                    start_t,
-                                    &meta,
-                                    spec.speed,
-                                    false,
-                                    last_seen_seq,
-                                    &command_seq,
-                                    &stop_flag,
-                                    &active_child,
-                                    &active_prefetch,
-                                    &frame_gen_counter,
-                                )
-                            } else {
-                                None
-                            }
-                        });
+                        );
                         video_active.store(active.is_some(), Ordering::Release);
                     }
                 }
@@ -1496,7 +1605,7 @@ fn run_video_supervisor(
         }
 
         // If paused (after first frame is shown), park cleanly (~0.0% CPU) with <0.05ms Condvar wakeup on play/seek/stop.
-        if !audio_state.is_playing.load(Ordering::Relaxed) && proc.frames_presented > 0 {
+        if !audio_state.is_playing.load(Ordering::Relaxed) && proc.last_pts_sec.is_some() {
             let (lock, cvar) = &*target;
             let mut guard = lock.lock();
             if !stop_flag.load(Ordering::Acquire)
@@ -1514,18 +1623,9 @@ fn run_video_supervisor(
             .pop_wait(&stop_flag, &command_seq, last_seen_seq)
         {
             PrefetchPop::Frame(item) => {
-                if item.frame_index == 0 {
-                    // Re-anchor initial PTS if audio already moved slightly during HTTP handshake
-                    let audio_now = audio_state.position_sec();
-                    if (audio_now - proc.start_sec).abs() > 0.35 && audio_now > proc.start_sec {
-                        proc.start_sec = audio_now;
-                    }
-                }
-
                 let speed = proc.speed.clamp(0.5, 2.0) as f64;
-                let pts_sec =
-                    proc.start_sec + (item.frame_index as f64 / proc.meta.fps) * speed;
-                proc.frames_presented = item.frame_index.wrapping_add(1);
+                let pts_sec = item.frame.pts_sec;
+                proc.last_pts_sec = Some(pts_sec);
 
                 // Non-starving A/V clock pacing scaled cleanly for 0.5x..=2.0x speed:
                 // - Frame 0 is emitted immediately for <1s time-to-first-frame.
@@ -1590,36 +1690,32 @@ fn run_video_supervisor(
                     && !stop_flag.load(Ordering::Acquire)
                 {
                     let err_text = proc.stderr_tail.lock().clone();
-                    let hw_failed = proc.hwaccel_failed.load(Ordering::Acquire);
-                    let got_any = proc.got_first_frame.load(Ordering::Acquire)
-                        || proc.frames_presented > 0;
-                    let should_fallback_sw = proc.used_videotoolbox && (!got_any || hw_failed);
+                    let got_any = proc.got_first_frame.load(Ordering::Acquire);
+                    let failed = !got_any || proc.decoder_failed.load(Ordering::Acquire);
 
                     if !got_any && !err_text.is_empty() {
                         warn!(
-                            hwaccel = proc.used_videotoolbox,
+                            route = ?proc.meta.route,
                             stderr = %err_text,
                             "CinemaVideo ffmpeg exited with 0 frames"
                         );
                     }
 
-                    if should_fallback_sw {
+                    if let Some(route) = proc.meta.route.fallback().filter(|_| failed) {
                         let retry_url = proc.url.clone();
                         let retry_start = audio_state.position_sec().max(proc.start_sec);
                         let retry_speed = proc.speed;
-                        let mut retry_meta = proc.meta.clone();
-                        retry_meta.use_videotoolbox = false;
+                        let retry_meta = ProbedVideoMeta { route, ..proc.meta.clone() };
                         teardown_active_process(&mut active, &active_child, &active_prefetch);
-                        info!("retrying CinemaVideo ffmpeg with NEON software decode");
+                        info!(?route, "retrying CinemaVideo");
                         active = launch_video_process(
                             &retry_url,
+                            &redirect,
                             retry_start,
                             &retry_meta,
                             retry_speed,
-                            false,
                             last_seen_seq,
                             &command_seq,
-                            &stop_flag,
                             &active_child,
                             &active_prefetch,
                             &frame_gen_counter,
@@ -1640,71 +1736,93 @@ fn run_video_supervisor(
     video_active.store(false, Ordering::Release);
 }
 
-fn read_exact_interruptible<R: Read>(
-    reader: &mut R,
-    buf: &mut [u8],
-    stop_flag: &AtomicBool,
-    command_seq: &AtomicU64,
-    expected_seq: u64,
-) -> bool {
-    let mut filled = 0usize;
-    while filled < buf.len() {
-        if stop_flag.load(Ordering::Acquire) || command_seq.load(Ordering::Acquire) != expected_seq
-        {
-            return false;
-        }
-        match reader.read(&mut buf[filled..]) {
-            Ok(0) => return false,
-            Ok(n) => filled += n,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => return false,
-        }
-    }
-    true
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn videotoolbox_codec_selector_skips_av1_and_vp9_on_apple_silicon() {
-        assert!(!url_supports_videotoolbox(
-            "https://rr1.googlevideo.com/videoplayback?itag=401&mime=video%2Fmp4",
-            None
-        ));
-        assert!(!url_supports_videotoolbox(
-            "https://rr1.googlevideo.com/videoplayback?itag=399&mime=video%2Fmp4",
-            None
-        ));
-        assert!(!url_supports_videotoolbox(
-            "https://rr1.googlevideo.com/videoplayback?itag=313&mime=video%2Fwebm",
-            None
-        ));
-        assert!(!url_supports_videotoolbox("local.webm", Some("vp9")));
-        assert!(!url_supports_videotoolbox("local.mp4", Some("av1")));
-
-        #[cfg(target_os = "macos")]
-        {
-            assert!(url_supports_videotoolbox(
-                "https://rr1.googlevideo.com/videoplayback?itag=137&mime=video%2Fmp4",
-                None
-            ));
-            assert!(url_supports_videotoolbox(
-                "https://rr1.googlevideo.com/videoplayback?itag=136&mime=video%2Fmp4",
-                None
-            ));
-            assert!(url_supports_videotoolbox("local.mp4", Some("h264")));
-            assert!(url_supports_videotoolbox("local.mov", Some("hevc")));
+    fn a_phone_video_stored_on_its_side_keeps_its_proportions() {
+        let file = |name: &str| {
+            let name = format!("zeflux_turned_{}_{name}.mp4", std::process::id());
+            std::env::temp_dir().join(name).to_str().unwrap().to_string()
+        };
+        let (flat, turned) = (file("flat"), file("turned"));
+        let ffmpeg = |args: &str| {
+            let args = args.split(' ').map(|arg| match arg {
+                "FLAT" => flat.as_str(),
+                "TURNED" => turned.as_str(),
+                _ => arg,
+            });
+            Command::new(resolve_ffmpeg_bin())
+                .args(["-y", "-nostdin", "-loglevel", "error"])
+                .args(args)
+                .status()
+                .is_ok_and(|status| status.success())
+        };
+        let made = ffmpeg("-f lavfi -i testsrc=s=320x180:d=0.2:r=24 -pix_fmt yuv420p FLAT")
+            && ffmpeg("-display_rotation 90 -i FLAT -c copy TURNED");
+        let sizes = [&flat, &turned].map(|path| {
+            let meta = resolve_video_meta(path, None);
+            let _ = std::fs::remove_file(path);
+            (meta.out_width, meta.out_height)
+        });
+        // Without `ffmpeg`, or with one that cannot mark a video as turned, there is nothing to see.
+        if made {
+            assert_eq!(sizes, [(320, 180), (180, 320)]);
         }
+    }
 
-        #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn each_codec_takes_the_lightest_route_that_can_decode_it() {
+        use DecodeRoute::{FfmpegHardware, FfmpegSoftware, MediaEngine};
+        let stream = |itag: u32, kind: &str| {
+            format!("https://rr1.googlevideo.com/videoplayback?itag={itag}&mime=video%2F{kind}")
+        };
+        for (url, codec, on_mac) in [
+            (stream(137, "mp4"), None, MediaEngine(Codec::H264)),
+            (stream(136, "mp4"), None, MediaEngine(Codec::H264)),
+            (stream(299, "mp4"), None, MediaEngine(Codec::H264)),
+            (stream(313, "webm"), None, MediaEngine(Codec::Vp9)),
+            ("local.mp4".to_string(), Some("h264"), MediaEngine(Codec::H264)),
+            ("local.webm".to_string(), Some("vp9"), MediaEngine(Codec::Vp9)),
+            ("local.mov".to_string(), Some("hevc"), FfmpegHardware),
+            ("https://example.com/live.m3u8".to_string(), None, FfmpegHardware),
+            (stream(337, "webm"), None, FfmpegSoftware),
+            (stream(401, "mp4"), None, FfmpegSoftware),
+            (stream(399, "mp4"), None, FfmpegSoftware),
+            ("local.webm".to_string(), Some("vp8"), FfmpegSoftware),
+            ("local.mp4".to_string(), Some("av1"), FfmpegSoftware),
+        ] {
+            let expected = if cfg!(target_os = "macos") { on_mac } else { FfmpegSoftware };
+            assert_eq!(decode_route(&url, codec), expected, "{url} {codec:?}");
+        }
+    }
+
+    #[test]
+    fn the_media_engine_gets_the_stream_untouched_and_the_other_routes_get_pixels() {
+        let args = |route| {
+            let meta = ProbedVideoMeta {
+                out_width: 1280,
+                out_height: 720,
+                fps: 24.0,
+                exact_scale_filter: false,
+                force_fps_filter: true,
+                route,
+            };
+            build_video_ffmpeg_args("https://example.com/v?itag=137", 12.5, &meta, 1.5)
+        };
+        for codec in [Codec::H264, Codec::Vp9] {
+            let compressed = args(DecodeRoute::MediaEngine(codec));
+            assert!(compressed.windows(2).any(|w| w == ["-ss", "12.500"]));
+            assert!(compressed.windows(2).any(|w| w == ["-c:v", "copy"]));
+            assert!(!compressed.iter().any(|a| a == "-vf" || a == "rawvideo" || a == "-hwaccel"));
+        }
+        for (route, hardware) in
+            [(DecodeRoute::FfmpegHardware, true), (DecodeRoute::FfmpegSoftware, false)]
         {
-            assert!(!url_supports_videotoolbox(
-                "https://rr1.googlevideo.com/videoplayback?itag=137&mime=video%2Fmp4",
-                None
-            ));
-            assert!(!url_supports_videotoolbox("local.mp4", Some("h264")));
+            let pixels = args(route);
+            assert!(pixels.windows(2).any(|w| w == ["-f", "rawvideo"]));
+            assert_eq!(pixels.iter().any(|a| a == "-hwaccel"), hardware);
         }
     }
 
@@ -1845,7 +1963,7 @@ mod tests {
             fps: 24.0,
             exact_scale_filter: false,
             force_fps_filter: true,
-            use_videotoolbox: true,
+            route: DecodeRoute::FfmpegHardware,
         };
 
         let remote_args = build_video_ffmpeg_args(
@@ -1853,7 +1971,6 @@ mod tests {
             0.0,
             &meta,
             1.0,
-            true,
         );
         let input_idx = remote_args
             .iter()
@@ -1875,7 +1992,7 @@ mod tests {
             .any(|w| w[0] == "-vf" && w[1].starts_with("fps=24,scale=1280:720")));
 
         for local in ["/Users/demo/video.mp4", r"C:\Users\demo\video.mp4"] {
-            let local_args = build_video_ffmpeg_args(local, 0.0, &meta, 1.0, true);
+            let local_args = build_video_ffmpeg_args(local, 0.0, &meta, 1.0);
             assert!(!local_args.iter().any(|a| a == "-probesize"));
             assert!(!local_args.iter().any(|a| a == "-analyzeduration"));
             assert!(!local_args.iter().any(|a| a == "-fflags"));

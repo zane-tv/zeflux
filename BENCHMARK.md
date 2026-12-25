@@ -193,6 +193,40 @@ Measured on one Apple M1 (16 GB, `macOS 26.5`) in alternating rounds, muted, in 
 | **Processes** | **2–3** | 5–6 | 12–14 |
 | **macOS download** | **`49.7 MiB`** | `115.6 MiB` (the bare runtime, zipped) | `277.6 MiB` |
 
-**Zeflux needs more CPU than a browser for 1080p video.** Its `ffmpeg` copies every decoded frame out of the video chip and pipes it to the app, while a browser leaves the frame on the graphics chip.
+**Zeflux `v0.8.1` needs more CPU than a browser for 1080p video.** Its `ffmpeg` copies every decoded frame out of the video chip and pipes it to the app, while a browser leaves the frame on the graphics chip. [Chapter 8](#8-video-on-the-graphics-chip-after-v081) is about the change to that.
+
+Two things came to light after these rounds. `v0.8.1` shows a 1080p video at `1280×720`. And its clock for muted playback ran at about `0.8×` of real time, which made its CPU shares look lower. Five more rounds with the right clock gave `30%` for video and `2.0%` for music, no more than in the table.
 
 Other programs were running on the machine, so the CPU shares varied between rounds: during video `25–46%` for Zeflux, `19–42%` for Electron and `23–29%` for Chrome.
+
+---
+
+## 8. Video on the Graphics Chip (after `v0.8.1`)
+
+On macOS the app now decodes H.264 and VP9 on the video chip itself and paints the picture from where the chip left it. `ffmpeg` only fetches the stream. A relay inside the app asks YouTube for it in pieces of `1–8 MB`, because a request for a whole file is slowed down: `0.82 MB/s` against `10.9 MB/s` for the same video.
+
+Same Apple M1, video, song and window as in chapter 7, with the two versions in turn and the clock of `v0.8.1` corrected. CPU is the share of one core for the app and its `ffmpeg`. macOS spends another `2–3%` in its decoder service, with either version. Power is what macOS attributes to the two on the processor, without the video and graphics chips. Medians of 5 rounds, ranges in brackets.
+
+| 1080p24 video (`kJQP7kiw5Fk`) | `v0.8.1` | **Now** |
+|---|---|---|
+| **Size of the picture** | `1280×720` | **`1920×1080`** |
+| **CPU** | `30%` (`26–41%`) | **`12%`** (`11–13%`) |
+| **CPU, Dynamic Island on** | `34%` (`32–43%`) | **`14%`** (`13–18%`) |
+| **Power** | `589 mW` | **`68 mW`** |
+| **Memory** | `251 MB` | **`219 MB`** |
+
+| 4K60 video (`LXb3EKWsInQ`), one run | `v0.8.1` | **Now** |
+|---|---|---|
+| **Stream and size of the picture** | AV1 HDR, `1280×720` | **VP9, `2560×1440`** |
+| **Pictures shown** | `0.9` of 30 per second | **30 of 30 per second** |
+| **CPU** | `215%` | **`13.5%`** |
+| **Memory** | `736 MB` | **`232 MB`** |
+
+| Sound and picture | `v0.8.1` | **Now** |
+|---|---|---|
+| **Seek → picture** (15 seeks) | `2.1 s` (`0.7–5.5 s`) | **`0.44 s`** (`0.2–0.7 s`) |
+| **Seek → picture within `80 ms` of the sound** | not once in `15 s` | **`0.46 s`** (`0.2–0.8 s`) |
+| **Picture behind the sound, live streams** (2 streams) | `2.9 s` and `4.2 s` | **`3 ms`** |
+| **Pictures shown at `2×`** | `7` per second | **`24` per second** |
+
+Music with the Dynamic Island on went from `8.2%` to `5.8%`, because the small island draws 30 frames per second instead of 60. With the island off it stays at `2.0%`.

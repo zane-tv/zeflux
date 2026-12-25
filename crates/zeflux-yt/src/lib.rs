@@ -7,9 +7,11 @@ mod json;
 pub mod local;
 pub mod lyrics;
 pub mod sponsorblock;
+pub mod stream_relay;
 pub mod sync;
 pub mod text;
 pub mod updater;
+mod video_choice;
 pub mod ytdlp;
 
 use anyhow::Result;

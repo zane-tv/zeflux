@@ -4,6 +4,7 @@ use crate::http::{
     validate_ytdlp_target, MAX_SUBPROCESS_STDERR_BYTES, MAX_SUBPROCESS_STDOUT_BYTES,
 };
 use crate::text::sanitize_display_text;
+use crate::video_choice::codec_worth;
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Deserializer};
 use std::collections::HashMap;
@@ -384,8 +385,8 @@ fn select_best_audio_format(formats: &[YtDlpFormat]) -> Option<StreamFormat> {
 /// Honors an optional `max_height` cap (`720` / `1080` / `2160`):
 /// - When `max_height` is `None` or `<= 1080`, strictly prefers direct HTTPS hardware-decodable
 ///   MP4 H.264 (`avc1`) / HEVC (`hvc1`/`hev1`) up to `max_height` (avoiding 4K AV1/VP9 stalls on M1).
-/// - When `max_height > 1080` (user explicitly chose 4K), prefers highest resolution up to `max_height`
-///   with MP4 / H.264 / HEVC / VP9 / AV1 preference.
+/// - When `max_height > 1080` (user explicitly chose 4K), prefers highest resolution up to `max_height`,
+///   then the codec by [`codec_worth`].
 fn select_best_video_format(
     formats: &[YtDlpFormat],
     max_height: Option<u32>,
@@ -409,73 +410,22 @@ fn select_best_video_format(
             continue;
         }
 
-        let vcodec = fmt.vcodec.as_deref().unwrap_or("").to_ascii_lowercase();
+        let vcodec = fmt.vcodec.as_deref().unwrap_or("");
         let ext = fmt.ext.as_deref().unwrap_or("").to_ascii_lowercase();
         let direct = is_direct_http_protocol(fmt.protocol.as_deref(), url);
         let fps = fmt.fps.unwrap_or(30.0);
         let kbps = fmt.vbr.or(fmt.tbr).unwrap_or(0.0).min(50_000.0) as i64;
 
-        let is_h264 = vcodec.starts_with("avc1") || vcodec.contains("h264");
-        let is_hevc = vcodec.starts_with("hvc1")
-            || vcodec.starts_with("hev1")
-            || vcodec.contains("hevc");
-        let is_vp9 = vcodec.starts_with("vp9") || vcodec.starts_with("vp09");
-        let is_av1 = vcodec.starts_with("av01") || vcodec.contains("av1");
-
-        let mut score: i64 = 0;
+        let mut score = codec_worth(vcodec, height, allow_explicit_4k);
         if direct {
             score += 500_000;
         }
-
-        if allow_explicit_4k {
-            score += (height as i64) * 30;
-            if is_h264 {
-                score += 6_000;
-            } else if is_hevc {
-                score += 5_500;
-            } else if is_vp9 {
-                score += 3_500;
-            } else if is_av1 {
-                score += 2_500;
-            }
-        } else if (720..=1080).contains(&height) {
-            if is_h264 {
-                score += 120_000;
-            } else if is_hevc {
-                score += 110_000;
-            } else if is_vp9 {
-                score += 60_000;
-            } else if is_av1 {
-                score += 35_000;
-            } else {
-                score += 20_000;
-            }
-            score += (height as i64) * 10;
-        } else if height > 1080 {
-            if is_h264 {
-                score += 115_000;
-            } else if is_hevc {
-                score += 112_000;
-            } else if is_vp9 {
-                score += 25_000;
-            } else if is_av1 {
-                score += 15_000;
-            } else {
-                score += 10_000;
-            }
-            score += (height as i64) * 4;
-        } else {
-            if is_h264 {
-                score += 30_000;
-            } else if is_hevc {
-                score += 28_000;
-            } else if is_vp9 {
-                score += 20_000;
-            } else {
-                score += 15_000;
-            }
-            score += (height as i64) * 10;
-        }
+        score += i64::from(height)
+            * match height {
+                _ if allow_explicit_4k => 30,
+                0..=1080 => 10,
+                _ => 4,
+            };
 
         if ext == "mp4" {
             score += 2_000;

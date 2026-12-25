@@ -569,6 +569,14 @@ struct ActivePeek {
     started_at: Instant,
 }
 
+/// What the island does between two ticks of its loop, and the milliseconds between them.
+enum Pace {
+    /// Its picture moves on its own, so every tick draws it.
+    Moving(u64),
+    /// Its picture rests, so a tick only looks for something that changed it.
+    Resting(u64),
+}
+
 /// Everything a resting island draws. While it stays equal, the last painted frame is still right.
 #[derive(Clone, Debug, PartialEq)]
 struct StillPicture {
@@ -694,7 +702,9 @@ impl DynamicIslandWindow {
         cx.spawn_in(window, async move |this, cx| {
             loop {
                 let sleep_ms = this
-                    .read_with(cx, |island, _| island.recommended_tick_interval_ms())
+                    .read_with(cx, |island, _| match island.pace() {
+                        Pace::Moving(ms) | Pace::Resting(ms) => ms,
+                    })
                     .unwrap_or(100);
                 cx.background_executor()
                     .timer(Duration::from_millis(sleep_ms))
@@ -769,6 +779,8 @@ impl DynamicIslandWindow {
         }
     }
 
+    /// Whether the island changes its shape or what it shows. Its tint is left out: that follows the
+    /// colours of a playing video and never comes to rest.
     fn is_any_spring_animating(&self) -> bool {
         self.width_spring.is_animating()
             || self.height_spring.is_animating()
@@ -784,21 +796,18 @@ impl DynamicIslandWindow {
             || self.tab_spring.is_animating()
             || self.hud_bar_spring.is_animating()
             || self.scroll_swell_spring.is_animating()
-            || self.ambient_rgb_spring.is_animating()
     }
 
-    /// Adaptive Eco frame pacing:
-    /// - `8ms` (120Hz ProMotion) while springs are morphing or scrubbing
-    /// - `16ms` (60Hz) while actively rendering live Compact/Expanded spectrum & marquee
-    /// - `45ms` (~22Hz) lightweight wake poll when Dormant & idle
-    /// - `180ms` (~5Hz) when Hidden (fullscreen / disabled)
-    fn recommended_tick_interval_ms(&self) -> u64 {
+    /// How often the island draws or looks around, which depends on what there is to see:
+    /// springs and drags at 120Hz, an open island at 60Hz, and at 30Hz the bars and the title of the
+    /// small one, which shows them for as long as something plays.
+    fn pace(&self) -> Pace {
         if self.is_any_spring_animating()
             || self.scrubber_dragging
             || self.volume_dragging
             || self.shimmer_burst_start.is_some_and(|t| t.elapsed() < Duration::from_millis(650))
         {
-            return 8;
+            return Pace::Moving(8);
         }
         let playing = self.services.media.snapshot().is_playing;
         let (has_track, marquee_active) = {
@@ -808,28 +817,16 @@ impl DynamicIslandWindow {
             let title_shown = !self.display_geom.has_notch;
             (has_track, title_shown && b.marquee_enabled && !b.reduced_motion && has_track)
         };
+        let drifts = playing || marquee_active || self.ambient_rgb_spring.is_animating();
         match self.mode {
-            IslandMode::Hidden => 180,
-            IslandMode::Dormant => {
-                if self.hover_entered_at.is_some() {
-                    16
-                } else {
-                    45
-                }
-            }
-            IslandMode::Compact | IslandMode::Peek => {
-                if playing
-                    || marquee_active
-                    || self.active_peek.is_some()
-                    || self.hover_entered_at.is_some()
-                    || has_track && self.mode == IslandMode::Peek
-                {
-                    16
-                } else {
-                    45
-                }
-            }
-            IslandMode::Expanded | IslandMode::DropZone => 16,
+            IslandMode::Hidden => Pace::Resting(180),
+            IslandMode::Expanded | IslandMode::DropZone => Pace::Moving(16),
+            _ if self.hover_entered_at.is_some() => Pace::Moving(16),
+            IslandMode::Peek if has_track || self.active_peek.is_some() => Pace::Moving(16),
+            IslandMode::Compact if self.active_peek.is_some() => Pace::Moving(16),
+            IslandMode::Compact | IslandMode::Peek if drifts => Pace::Moving(33),
+            IslandMode::Dormant if self.ambient_rgb_spring.is_animating() => Pace::Moving(33),
+            IslandMode::Compact | IslandMode::Peek | IslandMode::Dormant => Pace::Resting(45),
         }
     }
 
@@ -848,7 +845,7 @@ impl DynamicIslandWindow {
 
     /// The picture at rest, or `None` while a spring, playback, a marquee or a gesture moves it.
     fn still_picture(&self) -> Option<StillPicture> {
-        if self.recommended_tick_interval_ms() <= 16 {
+        if let Pace::Moving(_) = self.pace() {
             return None;
         }
         let metrics = self.services.media.latest_metrics();

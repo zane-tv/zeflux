@@ -2,9 +2,11 @@ use crate::macos_window;
 use crate::marquee::{render_marquee, MarqueeConfig};
 use crate::state::ZefluxServices;
 use crate::tooltip::zeflux_tooltip;
+use crate::video_picture::{replace_shown_frame, ShownFrame};
+use crate::views::stage::fit_aspect_bounds;
 use gpui::{
     canvas, div, img, prelude::*, px, Bounds, Context, FontWeight, MouseButton, ObjectFit, Pixels,
-    Render, RenderImage, Window,
+    Render, Window,
 };
 use std::cell::Cell;
 use std::rc::Rc;
@@ -12,14 +14,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use zeflux_core::{lerp_palette, model::format_duration, PlaybackMode};
 use zeflux_gpu::{
-    paint_brand_mark, paint_mini_orb_with_phase, paint_shader_image,
-    paint_waveform_scrubber_with_duration, replace_render_image_slot,
+    paint_brand_mark, paint_mini_orb_with_phase, paint_waveform_scrubber_with_duration,
 };
 
 /// Native floating always-on-top macOS GPUI Mini-Player / Picture-in-Picture window.
 pub struct PipWindow {
     services: Arc<ZefluxServices>,
-    video_slot: Option<Arc<RenderImage>>,
+    video_slot: Option<Rc<ShownFrame>>,
     video_gen: u64,
     started_at: Instant,
 }
@@ -61,11 +62,7 @@ impl Render for PipWindow {
             if let Some(frame) = self.services.media.latest_video_frame() {
                 if frame.generation != self.video_gen {
                     self.video_gen = frame.generation;
-                    replace_render_image_slot(
-                        window,
-                        &mut self.video_slot,
-                        Some(Arc::clone(&frame.render_image)),
-                    );
+                    replace_shown_frame(window, &mut self.video_slot, Some(frame));
                 }
             }
         }
@@ -257,18 +254,17 @@ impl Render for PipWindow {
                     ),
             )
             // Center: Live Video surface or Compact Audio Orb + Transport
-            .child(if let Some(img_ref) = video_img.filter(|_| is_video) {
+            .child(if let Some(frame) = video_img.filter(|_| is_video) {
                 div()
                     .flex_1()
                     .w_full()
-                    .rounded(px(10.0))
-                    .overflow_hidden()
-                    .bg(palette.panel)
                     .child(
                         canvas(
                             |_, _, _| {},
                             move |bounds, _, window, _| {
-                                paint_shader_image(window, bounds, px(10.0), &img_ref);
+                                let (width, height) = frame.size();
+                                let fitted = fit_aspect_bounds(bounds, width, height);
+                                frame.paint(window, fitted, px(10.0));
                             },
                         )
                         .size_full(),
